@@ -1,0 +1,85 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #F6F7F9;
+    color: #0F172A;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle horizontal scrollbar for category scroller */
+.ks-scroll-x {
+  scrollbar-width: thin;
+  scrollbar-color: #CBD5E1 transparent;
+}
+
+.ks-scroll-x::-webkit-scrollbar {
+  height: 5px;
+}
+
+.ks-scroll-x::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ks-scroll-x::-webkit-scrollbar-thumb {
+  background-color: #CBD5E1;
+  border-radius: 9999px;
+}
+
+/* Clean vertical scrollbar for POS panels */
+.ks-scroll-y {
+  scrollbar-width: thin;
+  scrollbar-color: #CBD5E1 transparent;
+}
+
+.ks-scroll-y::-webkit-scrollbar {
+  width: 6px;
+}
+
+.ks-scroll-y::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ks-scroll-y::-webkit-scrollbar-thumb {
+  background-color: #CBD5E1;
+  border-radius: 9999px;
+}
+
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  #ks-printable-receipt,
+  #ks-printable-receipt * {
+    visibility: visible;
+  }
+  #ks-printable-receipt {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 100%;
+    background: #FFFFFF;
+    padding: 16px;
+    box-shadow: none !important;
+    border: none !important;
+  }
+}

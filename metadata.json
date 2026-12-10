@@ -1,0 +1,6 @@
+{
+  "name": "KS Billing",
+  "description": "One Platform. Every Business. Every Device. Fast, universal interactive POS billing interface with Touch, Machine, Normal, and Scan billing modes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
