@@ -5,6 +5,8 @@ import {
   Clock,
   Grid2x2,
   LayoutGrid,
+  Mic,
+  Network,
   Package,
   PauseCircle,
   ScanBarcode,
@@ -29,6 +31,7 @@ interface BillingHeaderProps {
   onOpenBillsDrawer: (tab: 'held' | 'recent') => void;
   onOpenAdminSettings: () => void;
   onOpenWorkspace: (view: Exclude<WorkspaceView, 'billing'>) => void;
+  onOpenVoiceBilling: () => void;
 }
 
 const MODES: { id: BillingMode; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -51,6 +54,7 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
   onOpenBillsDrawer,
   onOpenAdminSettings,
   onOpenWorkspace,
+  onOpenVoiceBilling,
 }) => {
   const holdTimerRef = useRef<number | null>(null);
   const longPressFiredRef = useRef<boolean>(false);
@@ -106,7 +110,7 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
 
   return (
     <header className="sticky top-0 z-30 bg-white border-b border-slate-200">
-      <div className="max-w-[1600px] mx-auto px-2 sm:px-5 h-11 sm:h-14 flex items-center justify-between gap-1 sm:gap-4">
+      <div className="max-w-[1600px] mx-auto px-2 sm:px-5 h-11 sm:h-14 flex items-center justify-between gap-1 sm:gap-3">
         {/* KS Logo */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <div
@@ -115,7 +119,7 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
           >
             KS
           </div>
-          <span className="font-bold text-sm sm:text-lg tracking-tight text-slate-900 whitespace-nowrap">
+          <span className="font-bold text-xs sm:text-lg tracking-tight text-slate-900 whitespace-nowrap">
             KS Billing
           </span>
         </div>
@@ -147,17 +151,29 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
           })}
         </nav>
 
-        {/* Right Controls: Customer, Hold (Tap = Hold, Long Press = List), Recent Bills, Modules, Admin */}
-        <div className="flex items-center gap-1 sm:gap-2 shrink-0 min-w-0">
+        {/* Right Controls: Voice Mic, Customer, Hold, Recent, Modules, Admin */}
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 min-w-0">
+          <button
+            type="button"
+            data-testid="header-voice-btn"
+            onClick={onOpenVoiceBilling}
+            title="Voice Billing (Tamil · English · Tanglish)"
+            aria-label="Open Voice Billing microphone"
+            className="flex items-center justify-center gap-1 h-8 w-8 sm:h-9 sm:w-auto sm:px-2.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
+          >
+            <Mic className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span className="hidden sm:inline">Voice</span>
+          </button>
+
           <button
             type="button"
             onClick={onOpenCustomerModal}
             aria-label={`Customer entry, currently ${customer.name}`}
-            className="flex items-center gap-1 h-8 sm:h-9 px-1.5 sm:px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-[11px] sm:text-xs font-medium transition-colors max-w-[76px] sm:max-w-[175px] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
+            className="flex items-center gap-1 h-8 sm:h-9 px-1.5 sm:px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-[11px] sm:text-xs font-medium transition-colors max-w-[66px] sm:max-w-[165px] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
           >
             <User className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
             <span className="truncate">{customer.name}</span>
-            <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" aria-hidden="true" />
+            <ChevronDown className="hidden sm:inline w-3 h-3 text-slate-400 shrink-0" aria-hidden="true" />
           </button>
 
           <button
@@ -192,14 +208,14 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
             className="flex items-center gap-1 h-8 sm:h-9 px-1.5 sm:px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
           >
             <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
-            <span className="hidden sm:inline lg:hidden xl:inline">Recent Bills</span>
-            <span className="hidden lg:inline xl:hidden">Recent</span>
+            <span className="hidden xl:inline">Recent Bills</span>
+            <span className="hidden sm:inline xl:hidden">Recent</span>
             <span className="font-mono tabular-nums text-[11px] font-semibold text-slate-900">
               {recentCount}
             </span>
           </button>
 
-          {/* Modules Dropdown: Products & Inventory, Customer Directory, Vendor Directory, Admin Settings */}
+          {/* Modules Dropdown */}
           <div className="relative" ref={modulesRef}>
             <button
               type="button"
@@ -207,7 +223,7 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
               onClick={() => setModulesOpen((o) => !o)}
               aria-expanded={modulesOpen}
               aria-haspopup="menu"
-              title="Manage Products, Customers & Vendors"
+              title="Manage Products, Customers, Vendors & Hybrid Sync"
               aria-label="Open management modules menu"
               className={`flex items-center justify-center gap-1 h-8 w-8 sm:h-9 sm:w-auto sm:px-2.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600 ${
                 modulesOpen
@@ -224,7 +240,7 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
               <div
                 role="menu"
                 aria-label="KS Billing modules"
-                className="absolute right-0 mt-1.5 w-60 rounded-xl border border-slate-200 bg-white shadow-xl py-1.5 z-50"
+                className="absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white shadow-xl py-1.5 z-50"
               >
                 <div className="px-3 py-1.5 border-b border-slate-100">
                   <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
@@ -277,6 +293,22 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
                   <div>
                     <div className="text-xs font-semibold text-slate-900">Vendor Directory</div>
                     <div className="text-[11px] text-slate-500">Suppliers, Purchases &amp; Payable</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="menu-hybrid"
+                  onClick={() => {
+                    setModulesOpen(false);
+                    onOpenWorkspace('hybrid');
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
+                >
+                  <Network className="w-4 h-4 text-amber-700 shrink-0" aria-hidden="true" />
+                  <div>
+                    <div className="text-xs font-semibold text-slate-900">Hybrid &amp; Device Sync</div>
+                    <div className="text-[11px] text-slate-500">LAN Server, Offline Queue &amp; Conflicts</div>
                   </div>
                 </button>
                 <div className="my-1 border-t border-slate-100" />

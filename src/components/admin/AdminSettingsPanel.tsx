@@ -22,6 +22,7 @@ import {
   InvoiceFormat,
   InvoiceLanguage,
 } from '../../types/adminSettings';
+import { HybridSyncStatus } from '../../types/hybrid';
 import {
   createSamplePreviewInvoice,
   detectDeviceCapabilities,
@@ -44,6 +45,10 @@ interface AdminSettingsPanelProps {
   store: AdminSettingsStore;
   onSaveStore: (nextStore: AdminSettingsStore) => void;
   onBackToBilling: () => void;
+  hybridStatus?: HybridSyncStatus;
+  pendingSyncCount?: number;
+  unresolvedConflictCount?: number;
+  onOpenHybridManager?: () => void;
 }
 
 const NAV_ITEMS: {
@@ -63,6 +68,10 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
   store,
   onSaveStore,
   onBackToBilling,
+  hybridStatus,
+  pendingSyncCount = 0,
+  unresolvedConflictCount = 0,
+  onOpenHybridManager,
 }) => {
   const [draftStore, setDraftStore] = useState<AdminSettingsStore>(() =>
     JSON.parse(JSON.stringify(store)) as AdminSettingsStore,
@@ -433,6 +442,10 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
                 config={activeConfig}
                 capabilities={capabilities}
                 onUpdateConfig={updateActiveBusiness}
+                hybridStatus={hybridStatus}
+                pendingSyncCount={pendingSyncCount}
+                unresolvedConflictCount={unresolvedConflictCount}
+                onOpenHybridManager={onOpenHybridManager}
               />
             )}
           </section>

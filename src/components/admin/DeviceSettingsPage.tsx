@@ -1,22 +1,31 @@
 import React from 'react';
-import { Laptop, MonitorSmartphone, ShieldCheck } from 'lucide-react';
+import { Laptop, MonitorSmartphone, Network, ShieldCheck } from 'lucide-react';
 import {
   BusinessInvoiceConfig,
   DetectedDeviceCapabilities,
 } from '../../types/adminSettings';
 import { BillingMode } from '../../types/billing';
+import { HybridSyncStatus } from '../../types/hybrid';
 import { PRINTER_OPTIONS } from '../../utils/adminSettings';
 
 interface DeviceSettingsPageProps {
   config: BusinessInvoiceConfig;
   capabilities: DetectedDeviceCapabilities;
   onUpdateConfig: (updater: (prev: BusinessInvoiceConfig) => BusinessInvoiceConfig) => void;
+  hybridStatus?: HybridSyncStatus;
+  pendingSyncCount?: number;
+  unresolvedConflictCount?: number;
+  onOpenHybridManager?: () => void;
 }
 
 export const DeviceSettingsPage: React.FC<DeviceSettingsPageProps> = ({
   config,
   capabilities,
   onUpdateConfig,
+  hybridStatus,
+  pendingSyncCount = 0,
+  unresolvedConflictCount = 0,
+  onOpenHybridManager,
 }) => {
   const { device } = config;
   const allPrinters = [
@@ -34,6 +43,36 @@ export const DeviceSettingsPage: React.FC<DeviceSettingsPageProps> = ({
 
   return (
     <div className="space-y-4">
+      {onOpenHybridManager && (
+        <section className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Network className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" aria-hidden="true" />
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">
+                Hybrid Network, Registered Devices &amp; Offline Sync
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Status:{' '}
+                <span className="font-mono font-bold text-slate-900">
+                  {hybridStatus || 'ONLINE'}
+                </span>{' '}
+                · Pending Offline Queue: <span className="font-mono font-bold">{pendingSyncCount}</span>{' '}
+                · Conflicts:{' '}
+                <span className="font-mono font-bold">{unresolvedConflictCount}</span>
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="device-settings-open-hybrid"
+            onClick={onOpenHybridManager}
+            className="h-8 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+          >
+            Open Hybrid Device Manager
+          </button>
+        </section>
+      )}
+
       <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-4">
         <div className="flex items-center gap-2">
           <MonitorSmartphone className="w-4 h-4 text-blue-700 shrink-0" aria-hidden="true" />

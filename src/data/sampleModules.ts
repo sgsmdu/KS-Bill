@@ -28,7 +28,7 @@ const BRAND_BY_CATEGORY: Record<string, string> = {
 };
 
 export function createInitialManagedProducts(): ManagedProduct[] {
-  return PRODUCTS.map((p, idx) => {
+  const baseProducts: ManagedProduct[] = PRODUCTS.map((p, idx) => {
     // Keep realistic mix including Low Stock & 1 Out-of-Stock item for inventory overview
     const stockOverride = idx === 6 ? 3 : idx === 14 ? 0 : idx === 25 ? 4 : p.stock;
     const minStock = p.categoryId === 'service' ? 0 : idx % 4 === 0 ? 10 : 6;
@@ -55,6 +55,38 @@ export function createInitialManagedProducts(): ManagedProduct[] {
       updatedAt: '10 Dec 2026',
     };
   });
+
+  // Include Samsung 4GB RAM so Tamil/English/Tanglish voice billing examples match live catalog
+  const samsungRam: ManagedProduct = {
+    id: 'p-136',
+    plu: '136',
+    shortcutCode: 'SR',
+    sku: 'CMP-SAM4G',
+    barcode: '8901036',
+    name: 'Samsung 4GB DDR4 RAM Module (2666MHz Laptop/PC)',
+    shortName: 'Samsung 4GB RAM',
+    tamilName: 'சாம்சங் 4ஜிபி ரேம்',
+    categoryId: 'components',
+    price: 1450,
+    purchasePrice: 1120,
+    taxRate: 18,
+    unit: 'Nos',
+    stock: 14,
+    minStock: 5,
+    brand: 'Samsung',
+    rackNumber: 'R-08A',
+    marginType: 'percent',
+    marginValue: 29.46,
+    gstMode: 'exclusive',
+    description: 'Samsung 4GB DDR4 memory module for laptops and desktops.',
+    supplierId: 'vend-1',
+    supplierName: 'Apex Tech Wholesale Distributors',
+    status: 'active',
+    createdAt: '01 Dec 2026',
+    updatedAt: '10 Dec 2026',
+  };
+
+  return [...baseProducts, samsungRam];
 }
 
 export function createInitialStockMovements(): StockMovement[] {

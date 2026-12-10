@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ReceiptText, RotateCcw, ShoppingBag } from 'lucide-react';
+import {
+  AlertTriangle,
+  Mic,
+  Network,
+  ReceiptText,
+  RotateCcw,
+  ShoppingBag,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
 import { BillingHeader, MobileModeSwitcher } from './components/BillingHeader';
 import { BillsDrawer } from './components/BillsDrawer';
 import { CartPanel } from './components/CartPanel';
@@ -14,7 +23,9 @@ import { TouchBillingView } from './components/TouchBillingView';
 import { WorkspaceShell, WorkspaceView } from './components/WorkspaceShell';
 import { AdminSettingsPanel } from './components/admin/AdminSettingsPanel';
 import { DirectoryModule } from './components/directory/DirectoryModule';
+import { HybridSyncWorkspace } from './components/hybrid/HybridSyncWorkspace';
 import { InventoryModule } from './components/inventory/InventoryModule';
+import { VoiceBillingModal } from './components/voice/VoiceBillingModal';
 import { AdminSettingsStore } from './types/adminSettings';
 import { loadAdminSettings, saveAdminSettings } from './utils/adminSettings';
 import {
@@ -56,6 +67,12 @@ import {
   VendorRecord,
 } from './types/directory';
 import {
+  FailureScenarioId,
+  HybridOperatingCondition,
+  HybridState,
+  SyncConflictRecord,
+} from './types/hybrid';
+import {
   ManagedProduct,
   OcrInvoiceDraft,
   StockMovement,
@@ -79,6 +96,15 @@ import {
   linkCustomerAndVendor,
   unlinkCustomerAndVendor,
 } from './utils/directoryLogic';
+import {
+  createInitialHybridState,
+  deriveHybridStatus,
+  enqueueOfflineTransaction,
+  formatHybridTimestamp,
+  generateOfflineInvoiceNumber,
+  reconcileOfflineQueue,
+  setHybridCondition,
+} from './utils/hybridLogic';
 import {
   applyStockMovement,
   calculateOcrTotals,
@@ -233,7 +259,11 @@ export default function App() {
   const [billsDrawerOpen, setBillsDrawerOpen] = useState(false);
   const [billsDrawerTab, setBillsDrawerTab] = useState<'held' | 'recent'>('held');
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
+  const [voiceModalOpen, setVoiceModalOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // Hybrid Architecture & Sync State
+  const [hybridState, setHybridState] = useState<HybridState>(createInitialHybridState);
 
   // Workspace view & cross-profile jump target
   const [activeView, setActiveView] = useState<WorkspaceView>('billing');
@@ -258,7 +288,31 @@ export default function App() {
 
   const normalSearchRef = useRef<HTMLInputElement | null>(null);
 
-  const invoiceNumber = useMemo(() => generateInvoiceNumber(invoiceSeq), [invoiceSeq]);
+  const liveHybridStatus = useMemo(() => deriveHybridStatus(hybridState), [hybridState]);
+  const pendingOfflineCount = useMemo(
+    () => hybridState.pendingQueue.filter((q) => q.status === 'Pending Sync').length,
+    [hybridState.pendingQueue],
+  );
+  const unresolvedConflictCount = useMemo(
+    () => hybridState.conflicts.filter((c) => c.status === 'Needs Review').length,
+    [hybridState.conflicts],
+  );
+  const currentHybridDevice = useMemo(
+    () =>
+      hybridState.devices.find((d) => d.deviceId === hybridState.currentDeviceId) ??
+      hybridState.devices[1] ??
+      hybridState.devices[0],
+    [hybridState.currentDeviceId, hybridState.devices],
+  );
+
+  // Collision-proof offline invoice numbering when Main PC is unavailable (Condition C)
+  const invoiceNumber = useMemo(() => {
+    if (hybridState.condition === 'OFFLINE_INDEPENDENT' && currentHybridDevice) {
+      const nextOfflineSeq = hybridState.offlineSeqByDevice[currentHybridDevice.deviceCode] ?? 1;
+      return generateOfflineInvoiceNumber(currentHybridDevice.deviceCode, nextOfflineSeq);
+    }
+    return generateInvoiceNumber(invoiceSeq);
+  }, [currentHybridDevice, hybridState.condition, hybridState.offlineSeqByDevice, invoiceSeq]);
 
   const summary = useMemo(
     () => calculateBillSummary(cart, billDiscount, taxEnabled, roundOffEnabled),
@@ -503,7 +557,7 @@ export default function App() {
     [activePermissions.label, actorName, showToast],
   );
 
-  // Confirm Sales Invoice -> immutably deduct stock + post exclusively to Customer Ledger
+  // Confirm Sales Invoice -> Online/LAN updates Main PC stock immediately; Offline queues collision-proof bill safely
   const handleCompletePayment = useCallback(
     (paymentMethod: PaymentMethod, amountTendered: number) => {
       const effectiveCustomer = selectedCustomer.name.trim()
@@ -525,25 +579,77 @@ export default function App() {
         modeUsed: mode,
       };
 
-      // 1. Update stock immutably via Confirmed Sales Invoice movements
-      let nextProducts = managedProducts;
-      let nextMovements = stockMovements;
-      for (const item of cart) {
-        const res = applyStockMovement(nextProducts, nextMovements, {
-          productId: item.productId,
-          type: 'Confirmed Sales Invoice',
-          deltaQty: -item.qty,
-          reference: invoiceNumber,
-          employee: actorName,
-          notes: `POS ${mode.toUpperCase()} sale to ${effectiveCustomer.name}`,
-        });
-        nextProducts = res.products;
-        nextMovements = res.movements;
-      }
-      setManagedProducts(nextProducts);
-      setStockMovements(nextMovements);
+      if (hybridState.condition === 'OFFLINE_INDEPENDENT' && currentHybridDevice) {
+        // Condition C: Main PC unavailable — store locally in device queue without faking server sync
+        const queued = enqueueOfflineTransaction(
+          hybridState,
+          {
+            deviceId: currentHybridDevice.deviceId,
+            deviceCode: currentHybridDevice.deviceCode,
+            deviceName: currentHybridDevice.deviceName,
+            type: 'Offline Invoice',
+            customer: effectiveCustomer,
+            paymentMethod,
+            amountTendered,
+            grandTotal: summary.grandTotal,
+            createdAt: formatNowTimestamp(),
+            items: cart.map((item) => {
+              const prod = managedProducts.find((p) => p.id === item.productId);
+              return {
+                productId: item.productId,
+                productName: item.shortName || item.name,
+                qty: item.qty,
+                rate: item.rate,
+                snapshotStockAtSale: prod?.stock ?? 0,
+              };
+            }),
+          },
+          invoiceNumber,
+        );
+        setHybridState(queued.nextState);
+        showToast(
+          `Saved offline invoice ${invoiceNumber} locally — queued for Main PC sync`,
+        );
+      } else {
+        // Condition A (Main PC + Internet) or Condition B (LAN Only) — Main PC is live authority
+        let nextProducts = managedProducts;
+        let nextMovements = stockMovements;
+        for (const item of cart) {
+          const res = applyStockMovement(nextProducts, nextMovements, {
+            productId: item.productId,
+            type: 'Confirmed Sales Invoice',
+            deltaQty: -item.qty,
+            reference: invoiceNumber,
+            employee: actorName,
+            notes: `POS ${mode.toUpperCase()} sale to ${effectiveCustomer.name}`,
+            syncStatus: 'Synced',
+          });
+          nextProducts = res.products;
+          nextMovements = res.movements;
+        }
+        setManagedProducts(nextProducts);
+        setStockMovements(nextMovements);
+        setInvoiceSeq((s) => s + 1);
 
-      // 2. Post to Customer Ledger ONLY (never touches Vendor Ledger)
+        if (hybridState.condition === 'LAN_ONLY') {
+          setHybridState((prev) => ({
+            ...prev,
+            cloudSyncPendingCount: prev.cloudSyncPendingCount + 1,
+            syncLog: [
+              {
+                id: `slog-lan-${Date.now()}`,
+                timestamp: formatHybridTimestamp(),
+                event: 'LAN Sale Saved (Cloud Queued)',
+                detail: `Invoice ${invoiceNumber} saved on Main PC over local LAN. Cloud backup will run when internet returns.`,
+                outcome: 'info',
+              },
+              ...prev.syncLog.slice(0, 29),
+            ],
+          }));
+        }
+      }
+
+      // Post to Customer Ledger ONLY (never touches Vendor Ledger)
       if (effectiveCustomer.id !== CASH_BILL_CUSTOMER.id) {
         const today = formatTodayDate();
         const invoiceEntry: CustomerLedgerEntry = {
@@ -580,7 +686,6 @@ export default function App() {
       }
 
       setRecentBills((prev) => [completed, ...prev]);
-      setInvoiceSeq((s) => s + 1);
       setCheckoutOpen(false);
       setMobileCartOpen(false);
       setActiveReceipt(completed);
@@ -591,16 +696,584 @@ export default function App() {
       billDiscount,
       billNote,
       cart,
+      currentHybridDevice,
+      hybridState,
       invoiceNumber,
       managedProducts,
       mode,
       resetActiveBill,
       selectedCustomer,
+      showToast,
       stockMovements,
       summary,
       taxEnabled,
     ],
   );
+
+  // =========================================================================
+  // HYBRID ARCHITECTURE & SYNC HANDLERS (All 3 Conditions + 9 Failure Tests)
+  // =========================================================================
+  const handleSetHybridCondition = useCallback(
+    (nextCondition: HybridOperatingCondition, reason?: string) => {
+      setHybridState((prev) => setHybridCondition(prev, nextCondition, reason));
+      const label =
+        nextCondition === 'MAIN_PC_ONLINE'
+          ? 'Condition A: Main PC + Internet Online'
+          : nextCondition === 'LAN_ONLY'
+            ? 'Condition B: Internet Unavailable (LAN Active)'
+            : 'Condition C: Independent Offline Billing';
+      showToast(label);
+    },
+    [showToast],
+  );
+
+  const handleRunHybridSync = useCallback(() => {
+    const pendingOfflineInvSet = new Set(
+      hybridState.pendingQueue
+        .filter((q) => q.status === 'Pending Sync')
+        .map((q) => q.offlineInvoiceNumber.toUpperCase()),
+    );
+    const existingInvoices = recentBills
+      .map((b) => b.invoiceNumber)
+      .filter((num) => !pendingOfflineInvSet.has(num.toUpperCase()));
+    const result = reconcileOfflineQueue({
+      hybridState,
+      products: managedProducts,
+      movements: stockMovements,
+      existingInvoiceNumbers: existingInvoices,
+    });
+
+    setHybridState(result.nextHybridState);
+    if (result.blockedReason) {
+      showToast(result.blockedReason);
+      return;
+    }
+
+    setManagedProducts(result.nextProducts);
+    setStockMovements(result.nextMovements);
+
+    if (result.newConflicts.length > 0) {
+      showToast(
+        `Sync finished with ${result.newConflicts.length} conflict(s) — Admin review required`,
+      );
+    } else if (result.skippedDuplicates > 0 && result.processedCount === 0) {
+      showToast(`Idempotent guard: skipped ${result.skippedDuplicates} duplicate transaction(s)`);
+    } else {
+      showToast(
+        `Synchronized ${result.processedCount} transaction(s) cleanly${
+          result.skippedDuplicates > 0 ? ` (${result.skippedDuplicates} duplicate skipped)` : ''
+        }`,
+      );
+    }
+  }, [hybridState, managedProducts, recentBills, showToast, stockMovements]);
+
+  const handleToggleDeviceAuth = useCallback(
+    (deviceId: string) => {
+      setHybridState((prev) => {
+        const nextDevices = prev.devices.map((d) =>
+          d.deviceId === deviceId
+            ? {
+                ...d,
+                authStatus: (d.authStatus === 'Authorized' ? 'Revoked' : 'Authorized') as
+                  | 'Authorized'
+                  | 'Revoked',
+              }
+            : d,
+        );
+        const target = nextDevices.find((d) => d.deviceId === deviceId);
+        return {
+          ...prev,
+          devices: nextDevices,
+          syncLog: [
+            {
+              id: `slog-auth-${Date.now()}`,
+              timestamp: formatHybridTimestamp(),
+              event: `Device ${target?.authStatus ?? 'Updated'}`,
+              detail: `${target?.deviceName ?? deviceId} authorization set to ${target?.authStatus ?? 'Updated'}.`,
+              outcome: target?.authStatus === 'Revoked' ? 'warning' : 'success',
+            },
+            ...prev.syncLog.slice(0, 29),
+          ],
+        };
+      });
+      showToast('Updated device authorization status');
+    },
+    [showToast],
+  );
+
+  const handleResolveConflict = useCallback(
+    (conflictId: string, resolution: SyncConflictRecord['status'], note: string) => {
+      setHybridState((prev) => {
+        const nextConflicts = prev.conflicts.map((c) =>
+          c.id === conflictId ? { ...c, status: resolution, resolutionNote: note } : c,
+        );
+        const remaining = nextConflicts.filter((c) => c.status === 'Needs Review').length;
+        return {
+          ...prev,
+          conflicts: nextConflicts,
+          syncLog: [
+            {
+              id: `slog-res-${Date.now()}`,
+              timestamp: formatHybridTimestamp(),
+              event: `Conflict ${resolution}`,
+              detail: `${note} (${remaining} unresolved remaining).`,
+              outcome: 'success',
+            },
+            ...prev.syncLog.slice(0, 29),
+          ],
+        };
+      });
+      showToast(`Conflict marked "${resolution}"`);
+    },
+    [showToast],
+  );
+
+  const handleResetHybridDemo = useCallback(() => {
+    setHybridState(createInitialHybridState());
+    showToast('Reset Hybrid Network & Sync prototype state');
+  }, [showToast]);
+
+  const handleRunFailureScenario = useCallback(
+    (scenarioId: FailureScenarioId) => {
+      const pendingOfflineInvSet = new Set(
+        hybridState.pendingQueue
+          .filter((q) => q.status === 'Pending Sync')
+          .map((q) => q.offlineInvoiceNumber.toUpperCase()),
+      );
+      const existingInvoices = recentBills
+        .map((b) => b.invoiceNumber)
+        .filter((num) => !pendingOfflineInvSet.has(num.toUpperCase()));
+      const nowLabel = formatNowTimestamp();
+
+      const findProd = (id: string, fallbackIdx = 0) =>
+        managedProducts.find((p) => p.id === id) ?? managedProducts[fallbackIdx];
+
+      const pRam = findProd('p-136', 0);
+      const pMouse = findProd('p-112', 1);
+      const pCctv = findProd('p-102', 2);
+      const pHpLaptop = findProd('p-107', 0);
+
+      if (scenarioId === 'internet_failure') {
+        const next = setHybridCondition(
+          hybridState,
+          'LAN_ONLY',
+          'Scenario 1 (Internet Failure): WAN disconnected. Main PC continues serving local LAN counters; cloud sync queued.',
+        );
+        setHybridState({
+          ...next,
+          cloudSyncPendingCount: next.cloudSyncPendingCount + 1,
+        });
+        showToast('Scenario 1: Internet offline — LAN billing continues seamlessly');
+        return;
+      }
+
+      if (scenarioId === 'main_pc_failure') {
+        const next = setHybridCondition(
+          hybridState,
+          'OFFLINE_INDEPENDENT',
+          'Scenario 2 (Main PC Failure): Main Counter PC unreachable. Authorized devices switched to independent offline billing.',
+        );
+        setHybridState(next);
+        showToast('Scenario 2: Main PC offline — independent offline billing active');
+        return;
+      }
+
+      if (scenarioId === 'router_wifi_failure') {
+        let next = setHybridCondition(
+          hybridState,
+          'OFFLINE_INDEPENDENT',
+          'Scenario 3 (Router / Wi-Fi Failure): Shop LAN router dropped. Floor Sales Tablet continues billing on local storage.',
+        );
+        const tabDev = next.devices.find((d) => d.deviceId === 'KS-TAB-03') ?? next.devices[2];
+        const totalAmt = pMouse.price * 2;
+        const queued = enqueueOfflineTransaction(next, {
+          deviceId: tabDev.deviceId,
+          deviceCode: tabDev.deviceCode,
+          deviceName: tabDev.deviceName,
+          type: 'Offline Invoice',
+          customer: CASH_BILL_CUSTOMER,
+          paymentMethod: 'Cash',
+          amountTendered: totalAmt,
+          grandTotal: totalAmt,
+          createdAt: nowLabel,
+          items: [
+            {
+              productId: pMouse.id,
+              productName: pMouse.shortName,
+              qty: 2,
+              rate: pMouse.price,
+              snapshotStockAtSale: pMouse.stock,
+            },
+          ],
+        });
+        next = queued.nextState;
+        setHybridState(next);
+        showToast(`Scenario 3: Wi-Fi lost — Tablet queued ${queued.transaction.offlineInvoiceNumber}`);
+        return;
+      }
+
+      if (scenarioId === 'power_failure') {
+        let next = setHybridCondition(
+          hybridState,
+          'OFFLINE_INDEPENDENT',
+          'Scenario 4 (Power Failure): Mains power lost; Main PC shut down. Battery mobile terminal continues billing safely.',
+        );
+        const mobDev = next.devices.find((d) => d.deviceId === 'KS-MOB-04') ?? next.devices[3];
+        const queued = enqueueOfflineTransaction(next, {
+          deviceId: mobDev.deviceId,
+          deviceCode: mobDev.deviceCode,
+          deviceName: mobDev.deviceName,
+          type: 'Offline Invoice',
+          customer: CASH_BILL_CUSTOMER,
+          paymentMethod: 'UPI',
+          amountTendered: pRam.price,
+          grandTotal: pRam.price,
+          createdAt: nowLabel,
+          items: [
+            {
+              productId: pRam.id,
+              productName: pRam.shortName,
+              qty: 1,
+              rate: pRam.price,
+              snapshotStockAtSale: pRam.stock,
+            },
+          ],
+        });
+        next = queued.nextState;
+        setHybridState(next);
+        showToast(`Scenario 4: Power out — Mobile saved ${queued.transaction.offlineInvoiceNumber}`);
+        return;
+      }
+
+      if (scenarioId === 'multi_device_offline') {
+        let next = setHybridCondition(
+          hybridState,
+          'OFFLINE_INDEPENDENT',
+          'Scenario 5 (Multiple Devices Offline): Counter 2, Tablet 3, and Mobile 4 each bill independently with unique device prefixes.',
+        );
+        const targets = [
+          { devId: 'KS-CTR-PC-02', prod: pRam, qty: 1, cust: INITIAL_CUSTOMERS[0] ?? CASH_BILL_CUSTOMER },
+          { devId: 'KS-TAB-03', prod: pMouse, qty: 2, cust: CASH_BILL_CUSTOMER },
+          { devId: 'KS-MOB-04', prod: pCctv, qty: 1, cust: INITIAL_CUSTOMERS[1] ?? CASH_BILL_CUSTOMER },
+        ];
+        for (const t of targets) {
+          const dev = next.devices.find((d) => d.deviceId === t.devId);
+          if (!dev) continue;
+          const totalAmt = t.prod.price * t.qty;
+          next = enqueueOfflineTransaction(next, {
+            deviceId: dev.deviceId,
+            deviceCode: dev.deviceCode,
+            deviceName: dev.deviceName,
+            type: 'Offline Invoice',
+            customer: t.cust,
+            paymentMethod: 'Cash',
+            amountTendered: totalAmt,
+            grandTotal: totalAmt,
+            createdAt: nowLabel,
+            items: [
+              {
+                productId: t.prod.id,
+                productName: t.prod.shortName,
+                qty: t.qty,
+                rate: t.prod.price,
+                snapshotStockAtSale: t.prod.stock,
+              },
+            ],
+          }).nextState;
+        }
+        setHybridState(next);
+        showToast('Scenario 5: 3 devices queued unique collision-free offline invoices');
+        return;
+      }
+
+      if (scenarioId === 'duplicate_sync') {
+        let working = setHybridCondition(
+          hybridState,
+          'MAIN_PC_ONLINE',
+          'Scenario 6 (Duplicate Synchronization): Testing idempotent guard against replayed transaction upload.',
+        );
+        const dev = working.devices.find((d) => d.deviceId === 'KS-CTR-PC-02') ?? working.devices[1];
+        const replayTxnId = `TXN-IDEMP-${Date.now().toString(36).toUpperCase()}`;
+        const firstQueued = enqueueOfflineTransaction(
+          working,
+          {
+            deviceId: dev.deviceId,
+            deviceCode: dev.deviceCode,
+            deviceName: dev.deviceName,
+            type: 'Offline Invoice',
+            customer: INITIAL_CUSTOMERS[0] ?? CASH_BILL_CUSTOMER,
+            paymentMethod: 'UPI',
+            amountTendered: pMouse.price,
+            grandTotal: pMouse.price,
+            createdAt: nowLabel,
+            items: [
+              {
+                productId: pMouse.id,
+                productName: pMouse.shortName,
+                qty: 1,
+                rate: pMouse.price,
+                snapshotStockAtSale: pMouse.stock,
+              },
+            ],
+          },
+          undefined,
+          replayTxnId,
+        );
+        const pass1 = reconcileOfflineQueue({
+          hybridState: firstQueued.nextState,
+          products: managedProducts,
+          movements: stockMovements,
+          existingInvoiceNumbers: existingInvoices,
+        });
+        const replayQueued = enqueueOfflineTransaction(
+          pass1.nextHybridState,
+          {
+            deviceId: dev.deviceId,
+            deviceCode: dev.deviceCode,
+            deviceName: dev.deviceName,
+            type: 'Offline Invoice',
+            customer: INITIAL_CUSTOMERS[0] ?? CASH_BILL_CUSTOMER,
+            paymentMethod: 'UPI',
+            amountTendered: pMouse.price,
+            grandTotal: pMouse.price,
+            createdAt: nowLabel,
+            items: [
+              {
+                productId: pMouse.id,
+                productName: pMouse.shortName,
+                qty: 1,
+                rate: pMouse.price,
+                snapshotStockAtSale: pMouse.stock,
+              },
+            ],
+          },
+          firstQueued.transaction.offlineInvoiceNumber,
+          replayTxnId,
+        );
+        const pass2 = reconcileOfflineQueue({
+          hybridState: replayQueued.nextState,
+          products: pass1.nextProducts,
+          movements: pass1.nextMovements,
+          existingInvoiceNumbers: existingInvoices,
+        });
+        setManagedProducts(pass2.nextProducts);
+        setStockMovements(pass2.nextMovements);
+        setHybridState(pass2.nextHybridState);
+        showToast('Scenario 6: Replayed transaction skipped cleanly (zero duplicate stock deduction)');
+        return;
+      }
+
+      if (scenarioId === 'last_stock_simultaneous') {
+        const targetStock = Math.max(1, pHpLaptop.stock);
+        const eachQty = Math.max(2, Math.ceil((targetStock + 1) / 2));
+        const totalAmt = pHpLaptop.price * eachQty;
+        let working = setHybridCondition(
+          hybridState,
+          'OFFLINE_INDEPENDENT',
+          `Scenario 7 (Simultaneous Last Stock): Two offline terminals sell ${eachQty} + ${eachQty} of ${pHpLaptop.shortName} against snapshot stock ${targetStock}.`,
+        );
+        const devA = working.devices.find((d) => d.deviceId === 'KS-CTR-PC-02') ?? working.devices[1];
+        const devB = working.devices.find((d) => d.deviceId === 'KS-MOB-04') ?? working.devices[3];
+        working = enqueueOfflineTransaction(working, {
+          deviceId: devA.deviceId,
+          deviceCode: devA.deviceCode,
+          deviceName: devA.deviceName,
+          type: 'Offline Invoice',
+          customer: INITIAL_CUSTOMERS[0] ?? CASH_BILL_CUSTOMER,
+          paymentMethod: 'Card',
+          amountTendered: totalAmt,
+          grandTotal: totalAmt,
+          createdAt: nowLabel,
+          items: [
+            {
+              productId: pHpLaptop.id,
+              productName: pHpLaptop.shortName,
+              qty: eachQty,
+              rate: pHpLaptop.price,
+              snapshotStockAtSale: targetStock,
+            },
+          ],
+        }).nextState;
+        working = enqueueOfflineTransaction(working, {
+          deviceId: devB.deviceId,
+          deviceCode: devB.deviceCode,
+          deviceName: devB.deviceName,
+          type: 'Offline Invoice',
+          customer: INITIAL_CUSTOMERS[1] ?? CASH_BILL_CUSTOMER,
+          paymentMethod: 'UPI',
+          amountTendered: totalAmt,
+          grandTotal: totalAmt,
+          createdAt: nowLabel,
+          items: [
+            {
+              productId: pHpLaptop.id,
+              productName: pHpLaptop.shortName,
+              qty: eachQty,
+              rate: pHpLaptop.price,
+              snapshotStockAtSale: targetStock,
+            },
+          ],
+        }).nextState;
+        working = setHybridCondition(
+          working,
+          'MAIN_PC_ONLINE',
+          'Main PC restored — reconciling simultaneous offline last-stock sales.',
+        );
+        const reconciled = reconcileOfflineQueue({
+          hybridState: working,
+          products: managedProducts,
+          movements: stockMovements,
+          existingInvoiceNumbers: existingInvoices,
+        });
+        setManagedProducts(reconciled.nextProducts);
+        setStockMovements(reconciled.nextMovements);
+        setHybridState(reconciled.nextHybridState);
+        showToast('Scenario 7: Both sales preserved & LAST_STOCK_OVERSOLD flagged for Admin review');
+        return;
+      }
+
+      if (scenarioId === 'main_server_recovery') {
+        const restored = setHybridCondition(
+          hybridState,
+          'MAIN_PC_ONLINE',
+          'Scenario 8 (Main Server Recovery): Main PC online again — running idempotent queue reconciliation.',
+        );
+        const reconciled = reconcileOfflineQueue({
+          hybridState: restored,
+          products: managedProducts,
+          movements: stockMovements,
+          existingInvoiceNumbers: existingInvoices,
+        });
+        setManagedProducts(reconciled.nextProducts);
+        setStockMovements(reconciled.nextMovements);
+        setHybridState(reconciled.nextHybridState);
+        showToast(
+          `Scenario 8: Main PC recovered — synced ${reconciled.processedCount} queued transaction(s)`,
+        );
+        return;
+      }
+
+      if (scenarioId === 'conflicting_offline_txns') {
+        let working: HybridState = {
+          ...hybridState,
+          devices: hybridState.devices.map((d) =>
+            d.deviceId === 'KS-MOB-04' ? { ...d, authStatus: 'Revoked' } : d,
+          ),
+        };
+        const mobDev = working.devices.find((d) => d.deviceId === 'KS-MOB-04') ?? working.devices[3];
+        const tabDev = working.devices.find((d) => d.deviceId === 'KS-TAB-03') ?? working.devices[2];
+
+        working = enqueueOfflineTransaction(working, {
+          deviceId: mobDev.deviceId,
+          deviceCode: mobDev.deviceCode,
+          deviceName: mobDev.deviceName,
+          type: 'Offline Invoice',
+          customer: CASH_BILL_CUSTOMER,
+          paymentMethod: 'Cash',
+          amountTendered: pRam.price,
+          grandTotal: pRam.price,
+          createdAt: nowLabel,
+          items: [
+            {
+              productId: pRam.id,
+              productName: pRam.shortName,
+              qty: 1,
+              rate: pRam.price,
+              snapshotStockAtSale: pRam.stock,
+            },
+          ],
+        }).nextState;
+
+        working = enqueueOfflineTransaction(
+          working,
+          {
+            deviceId: tabDev.deviceId,
+            deviceCode: tabDev.deviceCode,
+            deviceName: tabDev.deviceName,
+            type: 'Offline Invoice',
+            customer: CASH_BILL_CUSTOMER,
+            paymentMethod: 'UPI',
+            amountTendered: pMouse.price,
+            grandTotal: pMouse.price,
+            createdAt: nowLabel,
+            items: [
+              {
+                productId: pMouse.id,
+                productName: pMouse.shortName,
+                qty: 1,
+                rate: pMouse.price,
+                snapshotStockAtSale: pMouse.stock,
+              },
+            ],
+          },
+          'KS-2026-0001',
+        ).nextState;
+
+        working = setHybridCondition(
+          working,
+          'MAIN_PC_ONLINE',
+          'Scenario 9 (Conflicting Offline Transactions): Reconciling revoked-device & invoice-collision entries without overwriting history.',
+        );
+        const reconciled = reconcileOfflineQueue({
+          hybridState: working,
+          products: managedProducts,
+          movements: stockMovements,
+          existingInvoiceNumbers: existingInvoices,
+        });
+        setManagedProducts(reconciled.nextProducts);
+        setStockMovements(reconciled.nextMovements);
+        setHybridState(reconciled.nextHybridState);
+        showToast(
+          'Scenario 9: Revoked device & invoice collision flagged (CONFLICT NEEDS REVIEW)',
+        );
+      }
+    },
+    [hybridState, managedProducts, recentBills, showToast, stockMovements],
+  );
+
+  // =========================================================================
+  // VOICE BILLING SHARED-CART CALLBACKS (Never auto-finalizes payment/invoice)
+  // =========================================================================
+  const handleVoiceAddItems = useCallback(
+    (entries: { product: Product; qty: number }[]) => {
+      if (entries.length === 0) return;
+      setCart((prev) => {
+        let next = prev;
+        for (const entry of entries) {
+          next = addProductToCart(next, entry.product, entry.qty);
+        }
+        return next;
+      });
+      const totalQtyAdded = entries.reduce((sum, e) => sum + e.qty, 0);
+      showToast(
+        `Voice added ${entries.length} item(s) (${totalQtyAdded} qty) to shared cart`,
+      );
+    },
+    [showToast],
+  );
+
+  const handleVoiceRemoveLastItem = useCallback(() => {
+    if (cart.length === 0) return;
+    const last = cart[cart.length - 1];
+    handleRemoveItem(last.productId, last.rate);
+  }, [cart, handleRemoveItem]);
+
+  const handleVoiceSelectCustomer = useCallback(
+    (customer: Customer) => {
+      setSelectedCustomer(customer);
+      showToast(`Customer set via Voice: ${customer.name}`);
+    },
+    [showToast],
+  );
+
+  const handleVoiceOpenPayment = useCallback(() => {
+    if (cart.length === 0) {
+      showToast('Add items to the cart before opening payment');
+      return;
+    }
+    setVoiceModalOpen(false);
+    setCheckoutOpen(true);
+  }, [cart.length, showToast]);
 
   // =========================================================================
   // MODULE 1 HANDLERS: Products, CSV Import, Stock Movements, OCR Purchase
@@ -1123,13 +1796,22 @@ export default function App() {
           store={adminSettings}
           onSaveStore={handleSaveAdminSettings}
           onBackToBilling={() => setActiveView('billing')}
+          hybridStatus={liveHybridStatus}
+          pendingSyncCount={pendingOfflineCount}
+          unresolvedConflictCount={unresolvedConflictCount}
+          onOpenHybridManager={() => setActiveView('hybrid')}
         />
         <OfflineIndicator />
       </>
     );
   }
 
-  if (activeView === 'products' || activeView === 'customers' || activeView === 'vendors') {
+  if (
+    activeView === 'products' ||
+    activeView === 'customers' ||
+    activeView === 'vendors' ||
+    activeView === 'hybrid'
+  ) {
     return (
       <>
         <WorkspaceShell
@@ -1206,6 +1888,19 @@ export default function App() {
               onUpdateNotes={handleUpdateNotes}
             />
           )}
+
+          {activeView === 'hybrid' && (
+            <HybridSyncWorkspace
+              hybridState={hybridState}
+              permissions={activePermissions}
+              onSetCondition={handleSetHybridCondition}
+              onRunSync={handleRunHybridSync}
+              onToggleDeviceAuth={handleToggleDeviceAuth}
+              onResolveConflict={handleResolveConflict}
+              onRunFailureScenario={handleRunFailureScenario}
+              onResetHybridDemo={handleResetHybridDemo}
+            />
+          )}
         </WorkspaceShell>
 
         {toastMessage && (
@@ -1222,6 +1917,15 @@ export default function App() {
     );
   }
 
+  const hybridBannerTone =
+    liveHybridStatus === 'CONFLICT NEEDS REVIEW'
+      ? 'bg-rose-50 border-rose-200 text-rose-900'
+      : liveHybridStatus === 'OFFLINE' || liveHybridStatus === 'PENDING SYNC'
+        ? 'bg-amber-50 border-amber-200 text-amber-900'
+        : liveHybridStatus === 'LOCAL SERVER CONNECTED'
+          ? 'bg-blue-50 border-blue-200 text-blue-900'
+          : 'bg-white border-slate-200 text-slate-800';
+
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F7F9] text-slate-900">
       <BillingHeader
@@ -1235,11 +1939,65 @@ export default function App() {
         onOpenBillsDrawer={handleOpenBillsDrawer}
         onOpenAdminSettings={() => setActiveView('admin')}
         onOpenWorkspace={(view) => setActiveView(view)}
+        onOpenVoiceBilling={() => setVoiceModalOpen(true)}
       />
 
       {/* Main Responsive Billing Workspace */}
-      <main className="flex-1 max-w-[1600px] w-full mx-auto px-2 sm:px-5 py-2 sm:py-4 pb-16 lg:pb-4">
+      <main className="flex-1 max-w-[1600px] w-full mx-auto px-2 sm:px-5 py-2 sm:py-3.5 pb-16 lg:pb-4">
         <MobileModeSwitcher mode={mode} onModeChange={(nextMode) => setMode(nextMode)} />
+
+        {/* Compact Non-Sticky Hybrid Status & Voice Quick Strip */}
+        <div
+          className={`mb-2.5 px-2.5 sm:px-3 py-1.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${hybridBannerTone}`}
+        >
+          <button
+            type="button"
+            data-testid="billing-hybrid-status-btn"
+            onClick={() => setActiveView('hybrid')}
+            className="flex items-center gap-2 min-w-0 text-left hover:opacity-85 cursor-pointer"
+          >
+            {liveHybridStatus === 'CONFLICT NEEDS REVIEW' ? (
+              <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0" aria-hidden="true" />
+            ) : liveHybridStatus === 'OFFLINE' || liveHybridStatus === 'PENDING SYNC' ? (
+              <WifiOff className="w-3.5 h-3.5 text-amber-700 shrink-0" aria-hidden="true" />
+            ) : liveHybridStatus === 'LOCAL SERVER CONNECTED' ? (
+              <Network className="w-3.5 h-3.5 text-blue-700 shrink-0" aria-hidden="true" />
+            ) : (
+              <Wifi className="w-3.5 h-3.5 text-emerald-600 shrink-0" aria-hidden="true" />
+            )}
+            <span
+              data-testid="billing-hybrid-status-text"
+              className="font-mono text-[11px] font-bold tracking-tight whitespace-nowrap"
+            >
+              {liveHybridStatus}
+            </span>
+            <span className="hidden sm:inline text-[11px] opacity-80 truncate">
+              {hybridState.condition === 'OFFLINE_INDEPENDENT'
+                ? `Independent offline billing (${invoiceNumber}) · Snapshot stock · ${pendingOfflineCount} pending`
+                : hybridState.condition === 'LAN_ONLY'
+                  ? `Main PC LAN server active · Cloud sync queued (${hybridState.cloudSyncPendingCount})`
+                  : unresolvedConflictCount > 0
+                    ? `${unresolvedConflictCount} sync conflict(s) require Admin review`
+                    : `Main PC Server (${currentHybridDevice?.deviceCode ?? 'POS2'}) · Live shared stock`}
+            </span>
+          </button>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-testid="billing-voice-cta"
+              onClick={() => setVoiceModalOpen(true)}
+              className="h-7 px-2.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <Mic className="w-3 h-3" aria-hidden="true" />
+              <span>Voice Billing</span>
+              <span className="hidden md:inline text-blue-100 font-normal">
+                · Tamil / EN / Tanglish
+              </span>
+            </button>
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
           {/* Primary Billing Canvas (8 cols on desktop) */}
           <section
@@ -1471,6 +2229,26 @@ export default function App() {
           setActiveReceipt(bill);
         }}
         onClose={() => setBillsDrawerOpen(false)}
+      />
+
+      <VoiceBillingModal
+        isOpen={voiceModalOpen}
+        products={activeBillingProducts}
+        customers={billingCustomers}
+        cart={cart}
+        summary={summary}
+        hybridCondition={hybridState.condition}
+        onAddItemsToCart={handleVoiceAddItems}
+        onSetCartItemQty={(productId, qty) => handleUpdateQty(productId, qty)}
+        onRemoveCartItem={(productId) => handleRemoveItem(productId)}
+        onRemoveLastCartItem={handleVoiceRemoveLastItem}
+        onSelectCustomer={handleVoiceSelectCustomer}
+        onHoldBill={() => {
+          setVoiceModalOpen(false);
+          handleHoldBill();
+        }}
+        onOpenPaymentScreen={handleVoiceOpenPayment}
+        onClose={() => setVoiceModalOpen(false)}
       />
     </div>
   );
