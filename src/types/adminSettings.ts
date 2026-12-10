@@ -1,0 +1,159 @@
+import { BillingMode, BillSummary, CartItem } from './billing';
+
+export type InvoiceFormat = 'a4' | 'thermal80' | 'thermal58';
+export type InvoiceLanguage = 'en' | 'ta';
+export type SharePdfStyle = 'a4' | 'thermal';
+export type PrintOrientation = 'portrait' | 'landscape';
+export type PrintMarginPreset = 'compact' | 'standard' | 'wide';
+export type PrintFontSize = 'small' | 'medium' | 'large';
+
+export type AdminSettingsTab =
+  | 'templates'
+  | 'printer'
+  | 'whatsapp'
+  | 'pdf'
+  | 'device';
+
+export interface A4TemplateConfig {
+  showLogo: boolean;
+  logoText: string;
+  logoDataUrl?: string;
+  shopName: string;
+  shopNameTamil: string;
+  fullAddress: string;
+  phone: string;
+  whatsappNumber: string;
+  showGstin: boolean;
+  gstin: string;
+  showRegistrationDetails: boolean;
+  registrationDetails: string;
+  showHsnSac: boolean;
+  showDiscountColumn: boolean;
+  showTaxBreakup: boolean;
+  showPaymentSummary: boolean;
+  thankYouNote: string;
+  thankYouNoteTamil: string;
+  termsAndConditions: string;
+  returnPolicyNote: string;
+  showSignature: boolean;
+  signatureLabel: string;
+  showQrCode: boolean;
+  qrCodeLabel: string;
+}
+
+export interface ThermalTemplateConfig {
+  showLogo: boolean;
+  shopName: string;
+  shopNameTamil: string;
+  shortAddress: string;
+  phone: string;
+  showGstin: boolean;
+  gstin: string;
+  showCustomerInfo: boolean;
+  showDiscountSummary: boolean;
+  showTaxSummary: boolean;
+  showPaymentDetails: boolean;
+  thankYouNote: string;
+  thankYouNoteTamil: string;
+  showReturnNote: boolean;
+  returnNote: string;
+  showQrCode: boolean;
+  qrCodeLabel: string;
+}
+
+export interface PrinterSettingsConfig {
+  a4Printer: string;
+  thermal80Printer: string;
+  thermal58Printer: string;
+  defaultDevicePrinter: string;
+  paperSize: InvoiceFormat;
+  orientation: PrintOrientation;
+  margins: PrintMarginPreset;
+  fontSize: PrintFontSize;
+  showLogo: boolean;
+  showHeader: boolean;
+  showFooter: boolean;
+}
+
+export interface WhatsAppSettingsConfig {
+  enabled: boolean;
+  defaultFormat: InvoiceFormat;
+  pdfStyle: SharePdfStyle;
+  language: InvoiceLanguage;
+  messageTemplate: string;
+}
+
+export interface PdfDocumentSettingsConfig {
+  customerPdfStyle: SharePdfStyle;
+  fileNamePrefix: string;
+  includeLogo: boolean;
+  enableTamilFont: boolean;
+  showTaxBreakup: boolean;
+  autoPreviewBeforeShare: boolean;
+}
+
+export interface DeviceSettingsConfig {
+  deviceId: string;
+  deviceName: string;
+  defaultPrinterId: string;
+  preferredBillingMode: BillingMode;
+  autoOpenPrintPreview: boolean;
+  soundFeedback: boolean;
+}
+
+export interface BusinessInvoiceConfig {
+  businessId: string;
+  businessName: string;
+  businessTagline: string;
+  defaultFormat: InvoiceFormat;
+  defaultLanguage: InvoiceLanguage;
+  customerShareFormat: SharePdfStyle;
+  templates: {
+    a4: A4TemplateConfig;
+    thermal80: ThermalTemplateConfig;
+    thermal58: ThermalTemplateConfig;
+  };
+  printer: PrinterSettingsConfig;
+  whatsapp: WhatsAppSettingsConfig;
+  pdf: PdfDocumentSettingsConfig;
+  device: DeviceSettingsConfig;
+  updatedAt: string;
+}
+
+export interface AdminSettingsStore {
+  activeBusinessId: string;
+  businesses: Record<string, BusinessInvoiceConfig>;
+}
+
+export interface PreviewInvoiceItem extends CartItem {
+  hsnSac: string;
+  tamilName: string;
+}
+
+export interface PreviewInvoiceData {
+  isSamplePreview: boolean;
+  invoiceNumber: string;
+  dateTime: string;
+  customerName: string;
+  customerPhone: string;
+  customerAddress: string;
+  customerGstin: string;
+  items: PreviewInvoiceItem[];
+  taxEnabled: boolean;
+  summary: BillSummary;
+  paymentMode: string;
+  paymentStatus: 'Paid' | 'Partial' | 'Due';
+  amountReceived: number;
+  balanceDue: number;
+}
+
+export interface DetectedDeviceCapabilities {
+  browserPrintSupported: boolean;
+  webShareSupported: boolean;
+  webShareFilesSupported: boolean;
+  webUsbApiAvailable: boolean;
+  webBluetoothApiAvailable: boolean;
+  webSerialApiAvailable: boolean;
+  isStandalonePwa: boolean;
+  deviceCategory: 'Mobile' | 'Tablet' | 'Desktop';
+}

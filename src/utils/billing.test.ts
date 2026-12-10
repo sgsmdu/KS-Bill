@@ -31,6 +31,15 @@ import {
   MachineState,
 } from './machineBilling';
 import { CartItem } from '../types/billing';
+import {
+  buildWhatsAppShareUrl,
+  createDefaultAdminSettings,
+  createSamplePreviewInvoice,
+  loadAdminSettings,
+  renderWhatsAppMessage,
+  resetBusinessTemplates,
+  saveAdminSettings,
+} from './adminSettings';
 
 function applyTestEffect(cart: CartItem[], effect: MachineCartEffect): CartItem[] {
   if (effect.type === 'ADD') return addProductToCart(cart, effect.product, effect.qty);
@@ -281,4 +290,73 @@ test('Machine Mode Scenarios 7 & 8: invalid code shows Product Not Found; Backsp
   assert.equal(state.codeInput, '');
   assert.equal(state.selectedProduct, null);
 });
+
+test('Admin Settings: multi-business template isolation, selective reset, and localStorage persistence', () => {
+  const store = createDefaultAdminSettings();
+  const bizIds = Object.keys(store.businesses);
+  assert.equal(bizIds.length, 2);
+
+  const bizA = store.businesses[bizIds[0]];
+  const bizB = store.businesses[bizIds[1]];
+
+  // Modify Biz A A4 and Thermal 80mm shop names
+  const modifiedA = {
+    ...bizA,
+    templates: {
+      ...bizA.templates,
+      a4: { ...bizA.templates.a4, shopName: 'Custom A4 Shop' },
+      thermal80: { ...bizA.templates.thermal80, shopName: 'Custom 80mm Shop' },
+    },
+  };
+
+  // Reset only A4 -> A4 restores factory default while thermal80 stays custom
+  const resetA4Only = resetBusinessTemplates(modifiedA, 'a4');
+  assert.equal(resetA4Only.templates.a4.shopName, bizA.templates.a4.shopName);
+  assert.equal(resetA4Only.templates.thermal80.shopName, 'Custom 80mm Shop');
+  assert.notEqual(bizB.templates.a4.shopName, bizA.templates.a4.shopName);
+
+  // Storage round-trip and malformed JSON resilience
+  const mem = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      mem.set(k, v);
+    },
+  };
+  const updatedStore = {
+    ...store,
+    activeBusinessId: bizB.businessId,
+    businesses: { ...store.businesses, [bizA.businessId]: resetA4Only },
+  };
+  saveAdminSettings(updatedStore, mockStorage);
+  const reloaded = loadAdminSettings(mockStorage);
+  assert.equal(reloaded.activeBusinessId, bizB.businessId);
+  assert.equal(reloaded.businesses[bizA.businessId].templates.thermal80.shopName, 'Custom 80mm Shop');
+
+  // Corrupted storage falls back cleanly to defaults
+  const brokenStorage = { getItem: () => '{invalid-json' };
+  const fallback = loadAdminSettings(brokenStorage);
+  assert.equal(fallback.activeBusinessId, store.activeBusinessId);
+});
+
+test('Admin Settings: sample invoice preview uses accurate billing math and WhatsApp variables interpolate cleanly', () => {
+  const sample = createSamplePreviewInvoice();
+  assert.equal(sample.isSamplePreview, true);
+  assert.equal(sample.items.length, 3);
+  assert.ok(sample.summary.grandTotal > 0);
+  assert.equal(
+    sample.balanceDue,
+    Math.max(0, sample.summary.grandTotal - sample.amountReceived),
+  );
+
+  const tpl = 'Hi {{customerName}}, Bill {{invoiceNumber}} Total {{total}} Paid {{paidAmount}} Bal {{balance}}';
+  const rendered = renderWhatsAppMessage(tpl, sample, 'KS Electronics & Systems');
+  assert.ok(rendered.includes('Aravind Traders'));
+  assert.ok(rendered.includes('SAMPLE-2026-0108'));
+  assert.ok(!rendered.includes('{{'));
+
+  const url = buildWhatsAppShareUrl('+91 98407 61230', rendered);
+  assert.ok(url.startsWith('https://wa.me/919840761230?text='));
+});
+
 

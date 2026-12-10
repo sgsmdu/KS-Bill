@@ -1,9 +1,10 @@
 @import "tailwindcss";
 
 @theme {
-  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Noto Sans Tamil", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", "Noto Sans Tamil", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-tamil: "Noto Sans Tamil", "DM Sans", ui-sans-serif, system-ui, sans-serif;
 }
 
 @layer base {
@@ -20,6 +21,10 @@
   h4 {
     font-family: var(--font-display);
   }
+}
+
+.font-tamil {
+  font-family: var(--font-tamil);
 }
 
 .tabular-nums {
@@ -69,16 +74,19 @@
     visibility: hidden;
   }
   #ks-printable-receipt,
-  #ks-printable-receipt * {
+  #ks-printable-receipt *,
+  #ks-admin-print-area,
+  #ks-admin-print-area * {
     visibility: visible;
   }
-  #ks-printable-receipt {
+  #ks-printable-receipt,
+  #ks-admin-print-area {
     position: fixed;
     left: 0;
     top: 0;
     width: 100%;
     background: #FFFFFF;
-    padding: 16px;
+    padding: 12px;
     box-shadow: none !important;
     border: none !important;
   }

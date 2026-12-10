@@ -5,6 +5,7 @@ import {
   Grid2x2,
   PauseCircle,
   ScanBarcode,
+  Settings,
   TableProperties,
   User,
   ChevronDown,
@@ -21,6 +22,7 @@ interface BillingHeaderProps {
   recentCount: number;
   onHoldCurrentBill: () => void;
   onOpenBillsDrawer: (tab: 'held' | 'recent') => void;
+  onOpenAdminSettings: () => void;
 }
 
 const MODES: { id: BillingMode; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -41,6 +43,7 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
   recentCount,
   onHoldCurrentBill,
   onOpenBillsDrawer,
+  onOpenAdminSettings,
 }) => {
   const holdTimerRef = useRef<number | null>(null);
   const longPressFiredRef = useRef<boolean>(false);
@@ -123,7 +126,7 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
             type="button"
             onClick={onOpenCustomerModal}
             aria-label={`Customer entry, currently ${customer.name}`}
-            className="flex items-center gap-1 h-8 sm:h-9 px-2 sm:px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-[11px] sm:text-xs font-medium transition-colors max-w-[116px] sm:max-w-[210px] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
+            className="flex items-center gap-1 h-8 sm:h-9 px-2 sm:px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-[11px] sm:text-xs font-medium transition-colors max-w-[92px] sm:max-w-[180px] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
           >
             <User className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
             <span className="truncate">{customer.name}</span>
@@ -167,6 +170,18 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
             <span className="font-mono tabular-nums text-[11px] font-semibold text-slate-900">
               {recentCount}
             </span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="header-admin-btn"
+            onClick={onOpenAdminSettings}
+            title="Admin Panel — Invoice & Device Settings"
+            aria-label="Open Admin Panel — Invoice and Device Settings"
+            className="flex items-center justify-center gap-1 h-8 w-8 sm:h-9 sm:w-auto sm:px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
+          >
+            <Settings className="w-3.5 h-3.5 text-slate-600 shrink-0" aria-hidden="true" />
+            <span className="hidden xl:inline">Admin</span>
           </button>
 
           <PWAInstallButton />

@@ -11,6 +11,9 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { ReceiptModal } from './components/ReceiptModal';
 import { ScanBillingView } from './components/ScanBillingView';
 import { TouchBillingView } from './components/TouchBillingView';
+import { AdminSettingsPanel } from './components/admin/AdminSettingsPanel';
+import { AdminSettingsStore } from './types/adminSettings';
+import { loadAdminSettings, saveAdminSettings } from './utils/adminSettings';
 import {
   CASH_BILL_CUSTOMER,
   CATEGORIES,
@@ -111,6 +114,24 @@ export default function App() {
   const [billsDrawerTab, setBillsDrawerTab] = useState<'held' | 'recent'>('held');
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // Admin Panel: Invoice & Device Settings (persisted locally; never resets active billing cart)
+  const [activeView, setActiveView] = useState<'billing' | 'admin'>('billing');
+  const [adminSettings, setAdminSettings] = useState<AdminSettingsStore>(() =>
+    loadAdminSettings(),
+  );
+
+  const activeBusinessConfig = useMemo(
+    () =>
+      adminSettings.businesses[adminSettings.activeBusinessId] ??
+      Object.values(adminSettings.businesses)[0],
+    [adminSettings],
+  );
+
+  const handleSaveAdminSettings = useCallback((nextStore: AdminSettingsStore) => {
+    setAdminSettings(nextStore);
+    saveAdminSettings(nextStore);
+  }, []);
 
   const normalSearchRef = useRef<HTMLInputElement | null>(null);
 
@@ -268,8 +289,9 @@ export default function App() {
     [showToast],
   );
 
-  // Global POS keyboard shortcuts (F2 Search, F4 Customer, F8 Hold, F9 Pay)
+  // Global POS keyboard shortcuts (F2 Search, F4 Customer, F8 Hold, F9 Pay) — active only in billing view
   useEffect(() => {
+    if (activeView !== 'billing') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'F2') {
         e.preventDefault();
@@ -288,7 +310,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [cart.length, handleHoldBill]);
+  }, [activeView, cart.length, handleHoldBill]);
 
   const handleApplyCustomer = useCallback(
     (customer: Customer, nextCustomers: Customer[], created: boolean) => {
@@ -355,6 +377,19 @@ export default function App() {
     setBillsDrawerOpen(true);
   }, []);
 
+  if (activeView === 'admin') {
+    return (
+      <>
+        <AdminSettingsPanel
+          store={adminSettings}
+          onSaveStore={handleSaveAdminSettings}
+          onBackToBilling={() => setActiveView('billing')}
+        />
+        <OfflineIndicator />
+      </>
+    );
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F7F9] text-slate-900">
       <BillingHeader
@@ -366,6 +401,7 @@ export default function App() {
         recentCount={recentBills.length}
         onHoldCurrentBill={handleHoldBill}
         onOpenBillsDrawer={handleOpenBillsDrawer}
+        onOpenAdminSettings={() => setActiveView('admin')}
       />
 
       {/* Main Responsive Billing Workspace */}
@@ -585,6 +621,7 @@ export default function App() {
 
       <ReceiptModal
         bill={activeReceipt}
+        businessConfig={activeBusinessConfig}
         onClose={() => setActiveReceipt(null)}
         onStartNewBill={() => setActiveReceipt(null)}
       />
