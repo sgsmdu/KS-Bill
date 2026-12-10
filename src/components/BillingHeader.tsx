@@ -10,6 +10,7 @@ import {
   ChevronDown,
 } from 'lucide-react';
 import { BillingMode, Customer } from '../types/billing';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface BillingHeaderProps {
   mode: BillingMode;
@@ -167,6 +168,8 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
               {recentCount}
             </span>
           </button>
+
+          <PWAInstallButton />
         </div>
       </div>
     </header>

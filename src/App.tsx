@@ -7,6 +7,7 @@ import { CheckoutModal } from './components/CheckoutModal';
 import { CustomerModal } from './components/CustomerModal';
 import { MachineBillingView } from './components/MachineBillingView';
 import { NormalBillingView } from './components/NormalBillingView';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { ReceiptModal } from './components/ReceiptModal';
 import { ScanBillingView } from './components/ScanBillingView';
 import { TouchBillingView } from './components/TouchBillingView';
@@ -561,6 +562,8 @@ export default function App() {
           {toastMessage}
         </div>
       )}
+
+      <OfflineIndicator />
 
       {/* Modals & Drawers */}
       <CustomerModal
