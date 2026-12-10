@@ -1,12 +1,31 @@
-import React, { useMemo, useState } from 'react';
-import { Delete, CornerDownLeft, RotateCcw, Plus, Minus, Trash2 } from 'lucide-react';
-import { CartItem, Product } from '../types/billing';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CornerDownLeft,
+  Delete,
+  Minus,
+  Plus,
+  RotateCcw,
+  Trash2,
+} from 'lucide-react';
+import { CartItem, Product, QuantityInputMode } from '../types/billing';
 import {
   calculateLineMetrics,
   formatCompactPrice,
   formatCurrency,
-  resolveMachineEntry,
 } from '../utils/billing';
+import {
+  computeMachineFinalQuantity,
+  findProductByShortcut,
+  INITIAL_MACHINE_STATE,
+  machineBackspace,
+  MachineCartEffect,
+  machineClear,
+  machineInputDigit,
+  machinePressEnter,
+  machineSelectProduct,
+  machineSetQtyOp,
+  MachineState,
+} from '../utils/machineBilling';
 
 interface MachineBillingViewProps {
   products: Product[];
@@ -17,8 +36,6 @@ interface MachineBillingViewProps {
   onRemoveItem: (productId: string, rate?: number) => void;
 }
 
-type ActiveField = 'code' | 'qty' | 'rate';
-
 export const MachineBillingView: React.FC<MachineBillingViewProps> = ({
   products,
   cart,
@@ -27,245 +44,384 @@ export const MachineBillingView: React.FC<MachineBillingViewProps> = ({
   onUpdateQty,
   onRemoveItem,
 }) => {
-  const [codeInput, setCodeInput] = useState('');
-  const [qtyInput, setQtyInput] = useState('1');
-  const [rateInput, setRateInput] = useState('');
-  const [activeField, setActiveField] = useState<ActiveField>('code');
-  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [state, setState] = useState<MachineState>(INITIAL_MACHINE_STATE);
 
-  const previewProduct = useMemo(() => {
-    const trimmed = codeInput.trim().toLowerCase();
-    if (!trimmed) return null;
-    return (
-      products.find(
-        (p) =>
-          p.plu.toLowerCase() === trimmed ||
-          p.barcode.toLowerCase() === trimmed ||
-          p.sku.toLowerCase() === trimmed,
-      ) ?? null
-    );
-  }, [codeInput, products]);
+  // Refs keep ultra-fast consecutive keystrokes (e.g. 101 -> Enter -> Enter) race-free
+  const stateRef = useRef<MachineState>(state);
+  const cartRef = useRef<CartItem[]>(cart);
+  cartRef.current = cart;
 
-  const appendDigit = (digit: string) => {
-    setFeedback(null);
-    if (activeField === 'code') {
-      if (digit === '.') return;
-      setCodeInput((prev) => (prev + digit).slice(0, 12));
-    } else if (activeField === 'qty') {
-      if (digit === '.') return;
-      setQtyInput((prev) => {
-        const next = prev === '1' && digit !== '00' ? digit : prev + digit;
-        return next.slice(0, 4);
-      });
-    } else {
-      setRateInput((prev) => {
-        if (digit === '.' && prev.includes('.')) return prev;
-        return (prev + digit).slice(0, 9);
-      });
+  const commitState = useCallback((next: MachineState) => {
+    stateRef.current = next;
+    setState(next);
+  }, []);
+
+  const applyCartEffect = useCallback(
+    (effect: MachineCartEffect) => {
+      if (effect.type === 'ADD') {
+        onAddProduct(effect.product, effect.qty);
+      } else if (effect.type === 'SET_QTY') {
+        onUpdateQty(effect.product.id, effect.qty);
+      } else if (effect.type === 'REMOVE') {
+        onRemoveItem(effect.product.id);
+      }
+    },
+    [onAddProduct, onRemoveItem, onUpdateQty],
+  );
+
+  const handleDigit = useCallback(
+    (digit: string) => {
+      commitState(machineInputDigit(stateRef.current, digit));
+    },
+    [commitState],
+  );
+
+  const handleBackspace = useCallback(() => {
+    commitState(machineBackspace(stateRef.current));
+  }, [commitState]);
+
+  const handleClear = useCallback(() => {
+    commitState(machineClear());
+  }, [commitState]);
+
+  const handleSetQtyOp = useCallback(
+    (op: QuantityInputMode) => {
+      commitState(machineSetQtyOp(stateRef.current, op));
+    },
+    [commitState],
+  );
+
+  const handleEnter = useCallback(() => {
+    const result = machinePressEnter(stateRef.current, products, cartRef.current);
+    commitState(result.state);
+    applyCartEffect(result.effect);
+  }, [applyCartEffect, commitState, products]);
+
+  const handleQuickSelectProduct = useCallback(
+    (product: Product) => {
+      commitState(machineSelectProduct(product));
+    },
+    [commitState],
+  );
+
+  // Full physical keyboard support (0-9, Enter, Backspace, Escape, +, -)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      // Never intercept browser shortcuts or global F-key POS shortcuts
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (/^F\d{1,2}$/.test(e.key)) return;
+
+      // Never intercept when a modal/drawer dialog is open
+      if (document.querySelector('[role="dialog"]')) return;
+
+      // Never intercept when typing into another form field (e.g. Cart discount/note)
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (/^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        handleDigit(e.key);
+        return;
+      }
+
+      if (e.key === 'Enter' || e.code === 'NumpadEnter') {
+        e.preventDefault();
+        handleEnter();
+        return;
+      }
+
+      if (e.key === 'Backspace') {
+        e.preventDefault();
+        handleBackspace();
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        handleClear();
+        return;
+      }
+
+      if (e.key === '+' || e.code === 'NumpadAdd') {
+        e.preventDefault();
+        handleSetQtyOp('PLUS');
+        return;
+      }
+
+      if (e.key === '-' || e.code === 'NumpadSubtract') {
+        e.preventDefault();
+        handleSetQtyOp('MINUS');
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleBackspace, handleClear, handleDigit, handleEnter, handleSetQtyOp]);
+
+  // Derived display values for Stage 1 & Stage 2
+  const selectedExistingItem = useMemo(() => {
+    if (!state.selectedProduct) return null;
+    return cart.find((item) => item.productId === state.selectedProduct!.id) ?? null;
+  }, [cart, state.selectedProduct]);
+
+  const existingQty = selectedExistingItem ? selectedExistingItem.qty : 0;
+
+  const qtyPreview = useMemo(() => {
+    return computeMachineFinalQuantity(existingQty, state.qtyOp, state.qtyInput);
+  }, [existingQty, state.qtyOp, state.qtyInput]);
+
+  const liveCodeMatch = useMemo(() => {
+    if (state.stage !== 'PRODUCT_CODE' || !state.codeInput.trim()) return null;
+    return findProductByShortcut(products, state.codeInput);
+  }, [products, state.codeInput, state.stage]);
+
+  const isQtyStage = state.stage === 'QUANTITY';
+
+  const opBadgeStyles: Record<QuantityInputMode, string> = {
+    DIRECT: 'bg-blue-600 text-white',
+    PLUS: 'bg-emerald-600 text-white',
+    MINUS: 'bg-amber-600 text-white',
+  };
+
+  const quantityExpression = (() => {
+    if (!isQtyStage) return state.codeInput || '---';
+    const typedLabel = state.qtyInput === '' ? '1' : state.qtyInput;
+    if (state.qtyOp === 'DIRECT') {
+      return typedLabel;
     }
-  };
-
-  const handleBackspace = () => {
-    setFeedback(null);
-    if (activeField === 'code') {
-      setCodeInput((prev) => prev.slice(0, -1));
-    } else if (activeField === 'qty') {
-      setQtyInput((prev) => (prev.length <= 1 ? '1' : prev.slice(0, -1)));
-    } else {
-      setRateInput((prev) => prev.slice(0, -1));
+    if (state.qtyOp === 'PLUS') {
+      return `${existingQty} + ${typedLabel} = ${qtyPreview.finalQty}`;
     }
-  };
+    return `${existingQty} − ${typedLabel} = ${qtyPreview.finalQty}`;
+  })();
 
-  const handleClearEntry = () => {
-    setCodeInput('');
-    setQtyInput('1');
-    setRateInput('');
-    setActiveField('code');
-    setFeedback(null);
-  };
-
-  const handleSubmitEntry = () => {
-    const result = resolveMachineEntry(codeInput, qtyInput, rateInput, products);
-    if (!result.valid || !result.product) {
-      setFeedback({ type: 'err', text: result.error ?? 'Invalid entry.' });
-      return;
+  const enterButtonLabel = (() => {
+    if (!isQtyStage) return 'ENTER · SELECT PRODUCT';
+    if (qtyPreview.finalQty <= 0) {
+      return existingQty > 0 ? 'ENTER · REMOVE ITEM' : 'ENTER · SKIP (QTY 0)';
     }
-
-    onAddProduct(result.product, result.qty, result.rate);
-    setFeedback({
-      type: 'ok',
-      text: `Added ${result.qty} × ${result.product.shortName} @ ${formatCompactPrice(result.rate)}`,
-    });
-    setCodeInput('');
-    setQtyInput('1');
-    setRateInput('');
-    setActiveField('code');
-  };
-
-  const handleOpenItemShortcut = () => {
-    setCodeInput('000');
-    setQtyInput('1');
-    setRateInput('');
-    setActiveField('rate');
-    setFeedback({ type: 'ok', text: 'Open Item mode (Code 000) — enter custom price & press ADD.' });
-  };
-
-  const handlePluPreset = (product: Product) => {
-    setCodeInput(product.plu);
-    setRateInput(String(product.price));
-    setActiveField('qty');
-    setFeedback(null);
-  };
+    return `ENTER · CONFIRM QTY (${qtyPreview.finalQty})`;
+  })();
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
-      {/* Left: Register Display + Electronic Tape */}
-      <div className="xl:col-span-6 flex flex-col gap-3">
-        {/* High-contrast Digital Register Readout */}
-        <div className="bg-slate-900 text-white rounded-xl p-4 border border-slate-800">
-          <div className="flex items-center justify-between text-[11px] text-slate-400 mb-3">
-            <span className="font-semibold text-slate-300">Cash Register Entry Display</span>
-            <span className="font-mono">PLU 101–135 · 000 Open</span>
-          </div>
-
-          <div className="grid grid-cols-3 gap-2">
-            <button
-              type="button"
-              onClick={() => setActiveField('code')}
-              className={`rounded-lg p-2.5 text-left border transition-colors cursor-pointer ${
-                activeField === 'code'
-                  ? 'bg-slate-800 border-blue-500 ring-1 ring-blue-500/40'
-                  : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
-              }`}
-            >
-              <span className="block text-[10px] font-medium text-slate-400">
-                PLU / Code
-              </span>
-              <span className="block font-mono tabular-nums text-lg sm:text-xl font-bold text-white mt-0.5 truncate">
-                {codeInput || '---'}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveField('qty')}
-              className={`rounded-lg p-2.5 text-left border transition-colors cursor-pointer ${
-                activeField === 'qty'
-                  ? 'bg-slate-800 border-blue-500 ring-1 ring-blue-500/40'
-                  : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
-              }`}
-            >
-              <span className="block text-[10px] font-medium text-slate-400">
-                Quantity
-              </span>
-              <span className="block font-mono tabular-nums text-lg sm:text-xl font-bold text-white mt-0.5 truncate">
-                {qtyInput || '1'}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveField('rate')}
-              className={`rounded-lg p-2.5 text-left border transition-colors cursor-pointer ${
-                activeField === 'rate'
-                  ? 'bg-slate-800 border-blue-500 ring-1 ring-blue-500/40'
-                  : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
-              }`}
-            >
-              <span className="block text-[10px] font-medium text-slate-400">
-                Rate (₹)
-              </span>
-              <span className="block font-mono tabular-nums text-lg sm:text-xl font-bold text-emerald-400 mt-0.5 truncate">
-                {rateInput
-                  ? rateInput
-                  : previewProduct
-                    ? String(previewProduct.price)
-                    : 'Auto'}
-              </span>
-            </button>
-          </div>
-
-          {/* Live Item Preview / Status Bar */}
-          <div className="mt-3 pt-2.5 border-t border-slate-800 min-h-[28px] flex items-center justify-between gap-2 text-xs">
-            {previewProduct ? (
-              <>
-                <span className="text-slate-200 font-medium truncate">
-                  #{previewProduct.plu} · {previewProduct.name}
-                </span>
-                <span className="font-mono tabular-nums text-emerald-400 font-semibold shrink-0">
-                  {formatCompactPrice(previewProduct.price)}
-                </span>
-              </>
-            ) : feedback ? (
+    <div className="grid grid-cols-1 xl:grid-cols-12 xl:grid-rows-[auto_1fr] gap-3 items-start">
+      {/* Machine Readout Display (Left Row 1 on desktop, Top on mobile) */}
+      <div className="xl:col-span-6 xl:col-start-1 xl:row-start-1 bg-slate-900 text-white rounded-xl p-4 border border-slate-800 space-y-3">
+          {/* Input Mode Indicator Row */}
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5">
               <span
-                className={
-                  feedback.type === 'err' ? 'text-red-400 font-medium' : 'text-emerald-400 font-medium'
-                }
+                data-testid="machine-stage-indicator"
+                className={`px-2 py-0.5 rounded-md font-mono text-[11px] font-bold tracking-wider uppercase ${
+                  isQtyStage ? 'bg-emerald-600 text-white' : 'bg-blue-600 text-white'
+                }`}
               >
-                {feedback.text}
+                {isQtyStage ? 'QUANTITY' : 'PRODUCT CODE'}
               </span>
+
+              {isQtyStage && (
+                <span
+                  data-testid="machine-op-indicator"
+                  className={`px-2 py-0.5 rounded-md font-mono text-[11px] font-bold tracking-wider uppercase ${opBadgeStyles[state.qtyOp]}`}
+                >
+                  {state.qtyOp}
+                </span>
+              )}
+            </div>
+
+            <span className="font-mono text-[11px] text-slate-400">
+              0–9 · Enter · + / − · Esc
+            </span>
+          </div>
+
+          {/* Primary Numeric Value Box */}
+          <div className="rounded-xl bg-slate-950/80 border border-slate-800 px-3.5 py-3 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <span className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                {isQtyStage
+                  ? state.qtyInput === ''
+                    ? 'Quantity Input (Default 1 — Press ENTER)'
+                    : `Quantity Input (${state.qtyOp} Mode)`
+                  : 'Enter Product Shortcut Number'}
+              </span>
+              <div
+                data-testid="machine-input-display"
+                className="font-mono tabular-nums text-2xl sm:text-3xl font-extrabold tracking-tight text-white mt-0.5 truncate"
+              >
+                {isQtyStage ? quantityExpression : state.codeInput ? `#${state.codeInput}` : '---'}
+              </div>
+            </div>
+
+            {isQtyStage && (
+              <div className="text-right shrink-0">
+                <span className="block text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Final Qty
+                </span>
+                <span
+                  data-testid="machine-final-qty-preview"
+                  className={`font-mono tabular-nums text-2xl sm:text-3xl font-extrabold ${
+                    qtyPreview.finalQty <= 0 ? 'text-red-400' : 'text-emerald-400'
+                  }`}
+                >
+                  {qtyPreview.finalQty}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Selected Product Info / Error / Status Bar */}
+          <div className="min-h-[60px] rounded-lg bg-slate-800/70 border border-slate-700/80 px-3 py-2.5 flex items-center justify-between gap-3">
+            {isQtyStage && state.selectedProduct ? (
+              <div
+                data-testid="machine-selected-product"
+                className="flex items-center justify-between gap-2 w-full min-w-0"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="px-1.5 py-0.5 rounded bg-blue-600/30 border border-blue-500/40 font-mono text-[11px] font-bold text-blue-200">
+                      #{state.selectedProduct.plu} · {state.selectedProduct.shortcutCode}
+                    </span>
+                    <span
+                      data-testid="machine-existing-qty"
+                      className={`px-1.5 py-0.5 rounded font-mono text-[11px] font-bold ${
+                        existingQty > 0
+                          ? 'bg-amber-500/20 border border-amber-400/40 text-amber-200'
+                          : 'bg-slate-700 text-slate-300'
+                      }`}
+                    >
+                      {existingQty > 0 ? `In Cart: ${existingQty} Qty` : 'New Item'}
+                    </span>
+                  </div>
+                  <div className="text-sm font-bold text-white truncate mt-1">
+                    {state.selectedProduct.name}
+                  </div>
+                </div>
+                <div className="text-right shrink-0">
+                  <span className="block text-[10px] text-slate-400">Price</span>
+                  <span className="font-mono tabular-nums text-base font-extrabold text-emerald-400">
+                    {formatCompactPrice(state.selectedProduct.price)}
+                  </span>
+                </div>
+              </div>
+            ) : state.error ? (
+              <div
+                role="alert"
+                data-testid="machine-error"
+                className="w-full flex items-center justify-between gap-2 text-red-300"
+              >
+                <span className="text-sm font-bold">{state.error}</span>
+                <span className="text-[11px] text-red-200/80">Use Backspace or Clear</span>
+              </div>
+            ) : liveCodeMatch ? (
+              <div className="w-full flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="text-[10px] font-mono uppercase tracking-wider text-blue-300">
+                    Match Ready · Press ENTER
+                  </span>
+                  <div className="text-sm font-semibold text-white truncate">
+                    #{liveCodeMatch.plu} · {liveCodeMatch.shortName}
+                  </div>
+                </div>
+                <span className="font-mono tabular-nums text-sm font-bold text-emerald-400 shrink-0">
+                  {formatCompactPrice(liveCodeMatch.price)}
+                </span>
+              </div>
+            ) : state.lastActionMessage ? (
+              <div
+                data-testid="machine-feedback"
+                className="w-full flex items-center justify-between gap-2 text-emerald-300"
+              >
+                <span className="text-xs sm:text-sm font-semibold">{state.lastActionMessage}</span>
+                <span className="text-[11px] text-slate-400 shrink-0">Next code ready</span>
+              </div>
             ) : (
-              <span className="text-slate-400">
-                Key in PLU code (e.g. 102) or tap a quick PLU key below, then press ADD.
-              </span>
+              <div className="text-xs text-slate-300 leading-relaxed">
+                Type shortcut number (e.g. <strong className="font-mono text-white">101</strong> or{' '}
+                <strong className="font-mono text-white">102</strong>) → press{' '}
+                <strong className="text-white">ENTER</strong> → press{' '}
+                <strong className="text-white">ENTER</strong> again for Qty 1 or type custom qty.
+              </div>
             )}
           </div>
         </div>
 
-        {/* Electronic Paper Tape */}
-        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden flex-1 flex flex-col">
+      {/* Cart Display / Electronic Register Tape (Left Row 2 on desktop, below Keypad on mobile) */}
+      <div className="order-3 xl:order-none xl:col-span-6 xl:col-start-1 xl:row-start-2 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
           <div className="px-3.5 py-2.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between">
-            <h2 className="text-xs font-bold text-slate-800">Electronic Register Tape</h2>
+            <h2 className="text-xs font-bold text-slate-800">Machine Register Cart</h2>
             <span className="font-mono tabular-nums text-[11px] text-slate-500">
-              {cart.length} entries
+              {cart.length} {cart.length === 1 ? 'item' : 'items'}
             </span>
           </div>
 
           {cart.length === 0 ? (
             <div className="p-8 text-center text-xs text-slate-500">
-              Register tape is empty. Enter a PLU code on the keypad to ring up your first item.
+              Cart is empty. Enter a product code and press ENTER twice to add Qty 1 instantly.
             </div>
           ) : (
-            <div className="divide-y divide-slate-100 max-h-[300px] overflow-y-auto ks-scroll-y font-mono text-xs">
-              {cart.map((item, idx) => {
+            <div
+              data-testid="machine-cart-list"
+              className="divide-y divide-slate-100 max-h-[340px] overflow-y-auto ks-scroll-y text-xs"
+            >
+              {cart.map((item) => {
                 const metrics = calculateLineMetrics(item, taxEnabled);
+                const isSelected =
+                  isQtyStage && state.selectedProduct?.id === item.productId;
+                const matchedProduct = products.find((p) => p.id === item.productId);
+
                 return (
                   <div
                     key={`${item.productId}-${item.rate}`}
-                    className="px-3.5 py-2 flex items-center justify-between gap-2 hover:bg-slate-50"
+                    data-testid={`machine-cart-row-${item.plu}`}
+                    data-selected={isSelected ? 'true' : 'false'}
+                    onClick={() => {
+                      if (matchedProduct) handleQuickSelectProduct(matchedProduct);
+                    }}
+                    className={`px-3.5 py-2.5 flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'bg-blue-50 ring-2 ring-inset ring-blue-500'
+                        : 'hover:bg-slate-50'
+                    }`}
                   >
-                    <div className="min-w-0">
-                      <div className="font-semibold text-slate-900 truncate font-sans text-xs">
-                        {String(idx + 1).padStart(2, '0')}. {item.shortName}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[10px] font-bold text-slate-700 shrink-0">
+                          #{item.plu} · {item.shortcutCode}
+                        </span>
+                        <span className="font-semibold text-slate-900 truncate">
+                          {item.shortName}
+                        </span>
+                        {isSelected && (
+                          <span className="px-1.5 py-0.5 rounded bg-blue-700 text-white text-[9px] font-bold uppercase tracking-wide shrink-0">
+                            Editing
+                          </span>
+                        )}
                       </div>
-                      <div className="text-[11px] text-slate-500 tabular-nums">
-                        #{item.plu} · {item.qty} × {formatCompactPrice(item.rate)}
+                      <div className="font-mono text-[11px] text-slate-500 tabular-nums mt-0.5">
+                        <strong className="text-slate-800">{item.qty} Qty</strong> ×{' '}
+                        {formatCompactPrice(item.rate)}
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => onUpdateQty(item.productId, item.qty - 1, item.rate)}
-                        aria-label={`Decrease ${item.shortName}`}
-                        className="w-6 h-6 rounded border border-slate-200 flex items-center justify-center text-slate-600 hover:bg-slate-100 cursor-pointer"
-                      >
-                        <Minus className="w-3 h-3" aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onUpdateQty(item.productId, item.qty + 1, item.rate)}
-                        aria-label={`Increase ${item.shortName}`}
-                        className="w-6 h-6 rounded border border-slate-200 flex items-center justify-center text-slate-600 hover:bg-slate-100 cursor-pointer"
-                      >
-                        <Plus className="w-3 h-3" aria-hidden="true" />
-                      </button>
-                      <span className="tabular-nums font-bold text-slate-900 w-20 text-right">
+
+                    <div
+                      className="flex items-center gap-1.5 shrink-0"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <span className="font-mono tabular-nums font-bold text-slate-900 text-right min-w-[78px]">
                         {formatCurrency(metrics.lineTotal)}
                       </span>
                       <button
                         type="button"
                         onClick={() => onRemoveItem(item.productId, item.rate)}
-                        aria-label={`Void ${item.shortName}`}
+                        aria-label={`Remove ${item.shortName}`}
                         className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
@@ -276,182 +432,197 @@ export const MachineBillingView: React.FC<MachineBillingViewProps> = ({
               })}
             </div>
           )}
-        </div>
       </div>
 
-      {/* Right: Tactile Numeric Keypad + PLU Quick Keys */}
-      <div className="xl:col-span-6 flex flex-col gap-3">
-        <div className="bg-white border border-slate-200 rounded-xl p-3 sm:p-4">
-          {/* Direct Keyboard Input fallback for rapid typing */}
-          <div className="grid grid-cols-3 gap-2 mb-3">
-            <div>
-              <label htmlFor="machine-code-input" className="block text-[11px] font-medium text-slate-500 mb-1">
-                Code / PLU
-              </label>
-              <input
-                id="machine-code-input"
-                type="text"
-                value={codeInput}
-                onFocus={() => setActiveField('code')}
-                onChange={(e) => setCodeInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleSubmitEntry();
-                }}
-                placeholder="101"
-                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-slate-50 font-mono text-sm text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
-              />
-            </div>
-            <div>
-              <label htmlFor="machine-qty-input" className="block text-[11px] font-medium text-slate-500 mb-1">
-                Qty
-              </label>
-              <input
-                id="machine-qty-input"
-                type="text"
-                value={qtyInput}
-                onFocus={() => setActiveField('qty')}
-                onChange={(e) => setQtyInput(e.target.value.replace(/[^\d]/g, ''))}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleSubmitEntry();
-                }}
-                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-slate-50 font-mono text-sm text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
-              />
-            </div>
-            <div>
-              <label htmlFor="machine-rate-input" className="block text-[11px] font-medium text-slate-500 mb-1">
-                Rate Override
-              </label>
-              <input
-                id="machine-rate-input"
-                type="text"
-                value={rateInput}
-                onFocus={() => setActiveField('rate')}
-                onChange={(e) => setRateInput(e.target.value.replace(/[^\d.]/g, ''))}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleSubmitEntry();
-                }}
-                placeholder="Auto"
-                className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-slate-50 font-mono text-sm text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
-              />
-            </div>
+      {/* Dedicated Machine Mode Numeric Keypad + PLU Speed Reference (Right on desktop, right below Readout on mobile) */}
+      <div className="order-2 xl:order-none xl:col-span-6 xl:col-start-7 xl:row-start-1 xl:row-span-2 flex flex-col gap-3">
+        <div
+          data-testid="machine-keypad"
+          aria-label="Machine mode keypad"
+          className="bg-white border border-slate-200 rounded-xl p-3 sm:p-4 space-y-2.5"
+        >
+          {/* Operation Selector Row: DIRECT / PLUS (+) / MINUS (-) */}
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              data-testid="machine-op-direct"
+              disabled={!isQtyStage}
+              aria-pressed={isQtyStage && state.qtyOp === 'DIRECT'}
+              onClick={() => handleSetQtyOp('DIRECT')}
+              className={`h-10 sm:h-11 rounded-lg border text-xs font-bold tracking-wide cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                isQtyStage && state.qtyOp === 'DIRECT'
+                  ? 'bg-blue-700 border-blue-700 text-white shadow-xs'
+                  : 'bg-blue-50/70 border-blue-200 text-blue-800 hover:bg-blue-100'
+              }`}
+            >
+              DIRECT
+            </button>
+
+            <button
+              type="button"
+              data-testid="machine-op-plus"
+              disabled={!isQtyStage}
+              aria-pressed={isQtyStage && state.qtyOp === 'PLUS'}
+              onClick={() => handleSetQtyOp('PLUS')}
+              className={`h-10 sm:h-11 rounded-lg border text-xs font-bold tracking-wide flex items-center justify-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                isQtyStage && state.qtyOp === 'PLUS'
+                  ? 'bg-emerald-700 border-emerald-700 text-white shadow-xs'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+              }`}
+            >
+              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>PLUS (+)</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="machine-op-minus"
+              disabled={!isQtyStage}
+              aria-pressed={isQtyStage && state.qtyOp === 'MINUS'}
+              onClick={() => handleSetQtyOp('MINUS')}
+              className={`h-10 sm:h-11 rounded-lg border text-xs font-bold tracking-wide flex items-center justify-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                isQtyStage && state.qtyOp === 'MINUS'
+                  ? 'bg-amber-600 border-amber-600 text-white shadow-xs'
+                  : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
+              }`}
+            >
+              <Minus className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>MINUS (−)</span>
+            </button>
           </div>
 
-          {/* 4-column tactile POS keypad */}
-          <div className="grid grid-cols-4 gap-2">
-            {['7', '8', '9'].map((k) => (
+          {/* Dedicated 3x4 Numeric Keypad: 7 8 9 / 4 5 6 / 1 2 3 / - 0 + */}
+          <div className="grid grid-cols-3 gap-2">
+            {['7', '8', '9', '4', '5', '6', '1', '2', '3'].map((digit) => (
               <button
-                key={k}
+                key={digit}
                 type="button"
-                onClick={() => appendDigit(k)}
-                className="h-12 sm:h-14 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:scale-[0.98] font-mono text-lg font-bold text-slate-900 transition-transform cursor-pointer"
+                data-testid={`machine-key-${digit}`}
+                onClick={() => handleDigit(digit)}
+                className="h-12 sm:h-14 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 active:scale-[0.97] font-mono tabular-nums text-xl font-bold text-slate-900 transition-transform cursor-pointer select-none"
               >
-                {k}
+                {digit}
               </button>
             ))}
-            <button
-              type="button"
-              onClick={handleBackspace}
-              aria-label="Backspace"
-              className="h-12 sm:h-14 rounded-lg border border-slate-200 bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center cursor-pointer"
-            >
-              <Delete className="w-5 h-5" aria-hidden="true" />
-            </button>
 
-            {['4', '5', '6'].map((k) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => appendDigit(k)}
-                className="h-12 sm:h-14 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:scale-[0.98] font-mono text-lg font-bold text-slate-900 transition-transform cursor-pointer"
-              >
-                {k}
-              </button>
-            ))}
             <button
               type="button"
-              onClick={handleClearEntry}
-              className="h-12 sm:h-14 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
+              data-testid="machine-key-minus"
+              disabled={!isQtyStage}
+              aria-label="Minus operator"
+              onClick={() => handleSetQtyOp('MINUS')}
+              className={`h-12 sm:h-14 rounded-xl border font-mono text-2xl font-bold flex items-center justify-center transition-colors cursor-pointer select-none disabled:opacity-45 disabled:cursor-not-allowed ${
+                isQtyStage && state.qtyOp === 'MINUS'
+                  ? 'bg-amber-600 border-amber-600 text-white'
+                  : 'bg-amber-50 border-amber-200 text-amber-900 hover:bg-amber-100'
+              }`}
             >
-              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>CLR</span>
-            </button>
-
-            {['1', '2', '3'].map((k) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => appendDigit(k)}
-                className="h-12 sm:h-14 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:scale-[0.98] font-mono text-lg font-bold text-slate-900 transition-transform cursor-pointer"
-              >
-                {k}
-              </button>
-            ))}
-            <button
-              type="button"
-              onClick={handleOpenItemShortcut}
-              className="h-12 sm:h-14 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold cursor-pointer"
-            >
-              OPEN
+              −
             </button>
 
             <button
               type="button"
-              onClick={() => appendDigit('00')}
-              className="h-12 sm:h-14 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:scale-[0.98] font-mono text-base font-bold text-slate-900 transition-transform cursor-pointer"
-            >
-              00
-            </button>
-            <button
-              type="button"
-              onClick={() => appendDigit('0')}
-              className="h-12 sm:h-14 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:scale-[0.98] font-mono text-lg font-bold text-slate-900 transition-transform cursor-pointer"
+              data-testid="machine-key-0"
+              onClick={() => handleDigit('0')}
+              className="h-12 sm:h-14 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 active:scale-[0.97] font-mono tabular-nums text-xl font-bold text-slate-900 transition-transform cursor-pointer select-none"
             >
               0
             </button>
+
             <button
               type="button"
-              onClick={() => appendDigit('.')}
-              className="h-12 sm:h-14 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 active:scale-[0.98] font-mono text-lg font-bold text-slate-900 transition-transform cursor-pointer"
+              data-testid="machine-key-plus"
+              disabled={!isQtyStage}
+              aria-label="Plus operator"
+              onClick={() => handleSetQtyOp('PLUS')}
+              className={`h-12 sm:h-14 rounded-xl border font-mono text-2xl font-bold flex items-center justify-center transition-colors cursor-pointer select-none disabled:opacity-45 disabled:cursor-not-allowed ${
+                isQtyStage && state.qtyOp === 'PLUS'
+                  ? 'bg-emerald-700 border-emerald-700 text-white'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-900 hover:bg-emerald-100'
+              }`}
             >
-              .
-            </button>
-            <button
-              type="button"
-              onClick={handleSubmitEntry}
-              className="h-12 sm:h-14 rounded-lg bg-blue-700 hover:bg-blue-800 active:scale-[0.98] text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-1 transition-transform cursor-pointer"
-            >
-              <CornerDownLeft className="w-4 h-4" aria-hidden="true" />
-              <span>ADD</span>
+              +
             </button>
           </div>
+
+          {/* Utility Row: Backspace & Clear */}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              data-testid="machine-backspace-btn"
+              onClick={handleBackspace}
+              className="h-11 sm:h-12 rounded-xl border border-slate-200 bg-slate-100 hover:bg-slate-200 active:scale-[0.98] text-slate-800 text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-transform cursor-pointer select-none"
+            >
+              <Delete className="w-4 h-4" aria-hidden="true" />
+              <span>Backspace</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="machine-clear-btn"
+              onClick={handleClear}
+              className="h-11 sm:h-12 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 active:scale-[0.98] text-slate-700 text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-transform cursor-pointer select-none"
+            >
+              <RotateCcw className="w-4 h-4" aria-hidden="true" />
+              <span>Clear</span>
+            </button>
+          </div>
+
+          {/* Large Prominent ENTER Button */}
+          <button
+            type="button"
+            data-testid="machine-enter-btn"
+            onClick={handleEnter}
+            className={`w-full h-14 sm:h-16 rounded-xl active:scale-[0.99] text-white text-sm sm:text-base font-extrabold tracking-wide flex items-center justify-center gap-2 shadow-sm transition-all cursor-pointer select-none ${
+              isQtyStage && qtyPreview.finalQty <= 0 && existingQty > 0
+                ? 'bg-red-600 hover:bg-red-700'
+                : 'bg-blue-700 hover:bg-blue-800'
+            }`}
+          >
+            <CornerDownLeft className="w-5 h-5 shrink-0" aria-hidden="true" />
+            <span>{enterButtonLabel}</span>
+          </button>
         </div>
 
-        {/* PLU Speed Keys */}
+        {/* PLU Speed Reference Strip */}
         <div className="bg-white border border-slate-200 rounded-xl p-3">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-bold text-slate-800">PLU Speed Keys</span>
-            <span className="text-[11px] text-slate-500">Tap to load PLU or double-tap to add</span>
+            <span className="text-xs font-bold text-slate-800">Product Shortcut Reference</span>
+            <span className="text-[11px] text-slate-500">Tap to jump to Quantity</span>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-            {products.slice(0, 9).map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => handlePluPreset(p)}
-                onDoubleClick={() => onAddProduct(p, 1)}
-                className="px-2.5 py-2 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-blue-50 hover:border-blue-300 text-left transition-colors cursor-pointer"
-              >
-                <div className="flex items-center justify-between gap-1">
-                  <span className="font-mono text-[11px] font-bold text-blue-700">#{p.plu}</span>
-                  <span className="font-mono tabular-nums text-[11px] font-semibold text-slate-600">
-                    {formatCompactPrice(p.price)}
-                  </span>
-                </div>
-                <div className="text-xs font-medium text-slate-900 truncate mt-0.5">
-                  {p.shortName}
-                </div>
-              </button>
-            ))}
+            {products.slice(0, 9).map((p) => {
+              const inCart = cart.find((c) => c.productId === p.id);
+              const isSelected = isQtyStage && state.selectedProduct?.id === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => handleQuickSelectProduct(p)}
+                  className={`px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                    isSelected
+                      ? 'bg-blue-50 border-blue-500 ring-1 ring-blue-500/40'
+                      : 'border-slate-200 bg-slate-50/70 hover:bg-blue-50 hover:border-blue-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-mono text-[11px] font-bold text-blue-700">#{p.plu}</span>
+                    {inCart ? (
+                      <span className="font-mono text-[10px] font-bold text-emerald-700">
+                        Qty: {inCart.qty}
+                      </span>
+                    ) : (
+                      <span className="font-mono tabular-nums text-[10px] font-semibold text-slate-500">
+                        {formatCompactPrice(p.price)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs font-medium text-slate-900 truncate mt-0.5">
+                    {p.shortName}
+                  </div>
+                </button>
+              );
+            })}
           </div>
         </div>
       </div>

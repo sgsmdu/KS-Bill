@@ -20,6 +20,28 @@ import {
   updateCartItemDiscount,
   updateCartItemQty,
 } from './billing';
+import {
+  INITIAL_MACHINE_STATE,
+  machineBackspace,
+  machineClear,
+  machineInputDigit,
+  machinePressEnter,
+  machineSetQtyOp,
+  MachineCartEffect,
+  MachineState,
+} from './machineBilling';
+import { CartItem } from '../types/billing';
+
+function applyTestEffect(cart: CartItem[], effect: MachineCartEffect): CartItem[] {
+  if (effect.type === 'ADD') return addProductToCart(cart, effect.product, effect.qty);
+  if (effect.type === 'SET_QTY') return updateCartItemQty(cart, effect.product.id, effect.qty);
+  if (effect.type === 'REMOVE') return removeCartItem(cart, effect.product.id);
+  return cart;
+}
+
+function typeDigits(state: MachineState, digits: string): MachineState {
+  return digits.split('').reduce((s, d) => machineInputDigit(s, d), state);
+}
 
 test('default billing mode selects Touch on mobile/tablet and Normal on desktop', () => {
   assert.equal(getDefaultBillingMode(390), 'touch');
@@ -143,3 +165,120 @@ test('category search, pagination, scan parser, and machine entry continue worki
   assert.equal(parseScanInput('4*8901002', PRODUCTS).qty, 4);
   assert.equal(resolveMachineEntry('105', '2', '', PRODUCTS).rate, 6800);
 });
+
+test('Machine Mode Scenarios 1, 2, 11: rapid two-stage ENTER adds 3 items with default qty 1 and custom qty', () => {
+  let state = INITIAL_MACHINE_STATE;
+  let cart: CartItem[] = [];
+
+  // 102 -> ENTER (Stage 1 selects product, does NOT add yet) -> ENTER (Stage 2 adds Qty 1)
+  state = typeDigits(state, '102');
+  let res = machinePressEnter(state, PRODUCTS, cart);
+  state = res.state;
+  assert.equal(state.stage, 'QUANTITY');
+  assert.equal(state.selectedProduct?.plu, '102');
+  assert.equal(res.effect.type, 'NONE');
+  assert.equal(cart.length, 0);
+
+  res = machinePressEnter(state, PRODUCTS, cart);
+  state = res.state;
+  cart = applyTestEffect(cart, res.effect);
+  assert.equal(state.stage, 'PRODUCT_CODE');
+  assert.equal(state.codeInput, '');
+  assert.equal(cart.length, 1);
+  assert.equal(cart[0].plu, '102');
+  assert.equal(cart[0].qty, 1);
+
+  // 105 -> ENTER -> 3 -> ENTER (adds Qty 3)
+  state = typeDigits(state, '105');
+  res = machinePressEnter(state, PRODUCTS, cart);
+  state = typeDigits(res.state, '3');
+  res = machinePressEnter(state, PRODUCTS, cart);
+  state = res.state;
+  cart = applyTestEffect(cart, res.effect);
+  assert.equal(state.stage, 'PRODUCT_CODE');
+  assert.equal(cart.find((c) => c.plu === '105')?.qty, 3);
+
+  // 106 -> ENTER -> 2 -> ENTER (adds Qty 2)
+  state = typeDigits(state, '106');
+  res = machinePressEnter(state, PRODUCTS, cart);
+  state = typeDigits(res.state, '2');
+  res = machinePressEnter(state, PRODUCTS, cart);
+  state = res.state;
+  cart = applyTestEffect(cart, res.effect);
+  assert.equal(state.stage, 'PRODUCT_CODE');
+  assert.equal(cart.length, 3);
+  assert.equal(cart.find((c) => c.plu === '106')?.qty, 2);
+});
+
+test('Machine Mode Scenarios 3, 4, 5, 6: DIRECT replace, PLUS add, MINUS subtract, and zero removal with no duplicates', () => {
+  let state = INITIAL_MACHINE_STATE;
+  let cart: CartItem[] = addProductToCart([], PRODUCTS[0], 3); // PLU 101 Dell Laptop, Qty 3
+
+  // Scenario 3: Existing Qty 3 -> DIRECT 2 -> ENTER = Qty 2
+  state = typeDigits(state, '101');
+  let res = machinePressEnter(state, PRODUCTS, cart);
+  state = typeDigits(res.state, '2');
+  res = machinePressEnter(state, PRODUCTS, cart);
+  state = res.state;
+  cart = applyTestEffect(cart, res.effect);
+  assert.equal(cart.length, 1);
+  assert.equal(cart[0].qty, 2);
+  assert.equal(state.qtyOp, 'DIRECT');
+
+  // Set back to 3, then Scenario 4: Existing Qty 3 -> PLUS 2 -> ENTER = Qty 5
+  cart = updateCartItemQty(cart, PRODUCTS[0].id, 3);
+  state = typeDigits(state, '101');
+  res = machinePressEnter(state, PRODUCTS, cart);
+  state = machineSetQtyOp(res.state, 'PLUS');
+  state = typeDigits(state, '2');
+  res = machinePressEnter(state, PRODUCTS, cart);
+  state = res.state;
+  cart = applyTestEffect(cart, res.effect);
+  assert.equal(cart.length, 1);
+  assert.equal(cart[0].qty, 5);
+  assert.equal(state.qtyOp, 'DIRECT');
+  assert.equal(state.stage, 'PRODUCT_CODE');
+
+  // Scenario 5: Existing Qty 5 -> MINUS 2 -> ENTER = Qty 3
+  state = typeDigits(state, '101');
+  res = machinePressEnter(state, PRODUCTS, cart);
+  state = machineSetQtyOp(res.state, 'MINUS');
+  state = typeDigits(state, '2');
+  res = machinePressEnter(state, PRODUCTS, cart);
+  state = res.state;
+  cart = applyTestEffect(cart, res.effect);
+  assert.equal(cart[0].qty, 3);
+
+  // Scenario 6: Existing Qty 2 -> MINUS 2 -> ENTER = Remove item (and clamp never negative)
+  cart = updateCartItemQty(cart, PRODUCTS[0].id, 2);
+  state = typeDigits(state, '101');
+  res = machinePressEnter(state, PRODUCTS, cart);
+  state = machineSetQtyOp(res.state, 'MINUS');
+  state = typeDigits(state, '2');
+  res = machinePressEnter(state, PRODUCTS, cart);
+  assert.equal(res.effect.type, 'REMOVE');
+  cart = applyTestEffect(cart, res.effect);
+  assert.equal(cart.length, 0);
+  assert.equal(res.state.stage, 'PRODUCT_CODE');
+  assert.equal(res.state.qtyOp, 'DIRECT');
+});
+
+test('Machine Mode Scenarios 7 & 8: invalid code shows Product Not Found; Backspace and Clear work cleanly', () => {
+  let state = typeDigits(INITIAL_MACHINE_STATE, '999');
+  const res = machinePressEnter(state, PRODUCTS, []);
+  assert.equal(res.state.error, 'Product Not Found');
+  assert.equal(res.state.stage, 'PRODUCT_CODE');
+  assert.equal(res.state.codeInput, '999');
+
+  // Backspace removes last digit and clears error
+  state = machineBackspace(res.state);
+  assert.equal(state.codeInput, '99');
+  assert.equal(state.error, null);
+
+  // Clear resets back to PRODUCT_CODE cleanly
+  state = machineClear();
+  assert.equal(state.stage, 'PRODUCT_CODE');
+  assert.equal(state.codeInput, '');
+  assert.equal(state.selectedProduct, null);
+});
+
