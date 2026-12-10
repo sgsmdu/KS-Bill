@@ -11,7 +11,10 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { ReceiptModal } from './components/ReceiptModal';
 import { ScanBillingView } from './components/ScanBillingView';
 import { TouchBillingView } from './components/TouchBillingView';
+import { WorkspaceShell, WorkspaceView } from './components/WorkspaceShell';
 import { AdminSettingsPanel } from './components/admin/AdminSettingsPanel';
+import { DirectoryModule } from './components/directory/DirectoryModule';
+import { InventoryModule } from './components/inventory/InventoryModule';
 import { AdminSettingsStore } from './types/adminSettings';
 import { loadAdminSettings, saveAdminSettings } from './utils/adminSettings';
 import {
@@ -20,6 +23,17 @@ import {
   INITIAL_CUSTOMERS,
   PRODUCTS,
 } from './data/catalog';
+import {
+  createInitialAuditLogs,
+  createInitialCustomerEstimates,
+  createInitialCustomerLedger,
+  createInitialCustomerRecords,
+  createInitialManagedProducts,
+  createInitialPurchaseBills,
+  createInitialStockMovements,
+  createInitialVendorLedger,
+  createInitialVendorRecords,
+} from './data/sampleModules';
 import {
   BillDiscount,
   BillingMode,
@@ -30,6 +44,23 @@ import {
   PaymentMethod,
   Product,
 } from './types/billing';
+import {
+  AuditLogEntry,
+  CustomerEstimate,
+  CustomerLedgerEntry,
+  CustomerRecord,
+  PartyRole,
+  PurchaseBillRecord,
+  UserRole,
+  VendorLedgerEntry,
+  VendorRecord,
+} from './types/directory';
+import {
+  ManagedProduct,
+  OcrInvoiceDraft,
+  StockMovement,
+  StockMovementType,
+} from './types/inventory';
 import {
   addProductToCart,
   calculateBillSummary,
@@ -43,6 +74,36 @@ import {
   updateCartItemQty,
   updateCartItemRate,
 } from './utils/billing';
+import {
+  ROLE_PERMISSIONS,
+  linkCustomerAndVendor,
+  unlinkCustomerAndVendor,
+} from './utils/directoryLogic';
+import {
+  applyStockMovement,
+  calculateOcrTotals,
+  roundMoney,
+  suggestNextPlu,
+  suggestShortcutCode,
+} from './utils/inventoryLogic';
+
+function formatNowTimestamp(): string {
+  return new Date().toLocaleString([], {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function formatTodayDate(): string {
+  return new Date().toLocaleDateString([], {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+}
 
 function createInitialRecentBills(): CompletedBill[] {
   const bill1Items = addProductToCart(addProductToCart([], PRODUCTS[1], 1), PRODUCTS[11], 2);
@@ -89,8 +150,67 @@ export default function App() {
     typeof window !== 'undefined' ? getDefaultBillingMode(window.innerWidth) : 'normal',
   );
 
+  // Module 1: Products & Inventory State (sample prototype data synced live with Billing)
+  const [managedProducts, setManagedProducts] = useState<ManagedProduct[]>(
+    createInitialManagedProducts,
+  );
+  const [stockMovements, setStockMovements] = useState<StockMovement[]>(
+    createInitialStockMovements,
+  );
+
+  // Module 2: Customer & Vendor Directory State (strictly separate records and ledgers)
+  const [customerRecords, setCustomerRecords] = useState<CustomerRecord[]>(
+    createInitialCustomerRecords,
+  );
+  const [vendorRecords, setVendorRecords] = useState<VendorRecord[]>(
+    createInitialVendorRecords,
+  );
+  const [customerLedger, setCustomerLedger] = useState<CustomerLedgerEntry[]>(
+    createInitialCustomerLedger,
+  );
+  const [customerEstimates] = useState<CustomerEstimate[]>(
+    createInitialCustomerEstimates,
+  );
+  const [vendorLedger, setVendorLedger] = useState<VendorLedgerEntry[]>(
+    createInitialVendorLedger,
+  );
+  const [purchaseBills, setPurchaseBills] = useState<PurchaseBillRecord[]>(
+    createInitialPurchaseBills,
+  );
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(createInitialAuditLogs);
+
+  // RBAC role selector (preview Owner / Admin, Store Manager, Billing Staff permissions live)
+  const [userRole, setUserRole] = useState<UserRole>('admin');
+  const activePermissions = ROLE_PERMISSIONS[userRole];
+  const actorName =
+    userRole === 'admin'
+      ? 'Karthik S.'
+      : userRole === 'manager'
+        ? 'Anitha R.'
+        : 'Counter Staff';
+
+  // Active billing products & customer search list derived live from managed modules
+  const activeBillingProducts: Product[] = useMemo(
+    () => managedProducts.filter((p) => p.status === 'active'),
+    [managedProducts],
+  );
+
+  const billingCustomers: Customer[] = useMemo(
+    () =>
+      customerRecords
+        .filter((c) => c.status === 'active')
+        .map((c) => ({
+          id: c.id,
+          name: c.name,
+          phone: c.phone,
+          gstin: c.gstin,
+          city: c.city,
+          type: c.customerType === 'Retail' ? 'Retail' : 'Business',
+        })),
+    [customerRecords],
+  );
+
   // Shared billing state preserved across all four billing modes & customer edits
-  const [customers, setCustomers] = useState<Customer[]>(INITIAL_CUSTOMERS);
   const [selectedCustomer, setSelectedCustomer] = useState<Customer>(CASH_BILL_CUSTOMER);
   const [cart, setCart] = useState<CartItem[]>([]);
   const [billDiscount, setBillDiscount] = useState<BillDiscount>({ type: 'percent', value: 0 });
@@ -115,8 +235,11 @@ export default function App() {
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
+  // Workspace view & cross-profile jump target
+  const [activeView, setActiveView] = useState<WorkspaceView>('billing');
+  const [profileJump, setProfileJump] = useState<{ role: PartyRole; id: string } | null>(null);
+
   // Admin Panel: Invoice & Device Settings (persisted locally; never resets active billing cart)
-  const [activeView, setActiveView] = useState<'billing' | 'admin'>('billing');
   const [adminSettings, setAdminSettings] = useState<AdminSettingsStore>(() =>
     loadAdminSettings(),
   );
@@ -148,7 +271,7 @@ export default function App() {
 
   useEffect(() => {
     if (!toastMessage) return;
-    const id = window.setTimeout(() => setToastMessage(null), 2600);
+    const id = window.setTimeout(() => setToastMessage(null), 2800);
     return () => window.clearTimeout(id);
   }, [toastMessage]);
 
@@ -312,9 +435,64 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeView, cart.length, handleHoldBill]);
 
+  // Billing Customer Selection / Quick Creation — syncs cleanly with Customer Directory without clearing cart
   const handleApplyCustomer = useCallback(
-    (customer: Customer, nextCustomers: Customer[], created: boolean) => {
-      setCustomers(nextCustomers);
+    (customer: Customer, _nextCustomers: Customer[], created: boolean) => {
+      if (created && customer.id !== CASH_BILL_CUSTOMER.id) {
+        const now = formatNowTimestamp();
+        const newRec: CustomerRecord = {
+          id: customer.id,
+          role: 'customer',
+          name: customer.name,
+          phone: customer.phone || '',
+          gstin: customer.gstin || '',
+          city: customer.city || 'Chennai',
+          customerType: customer.gstin ? 'Business' : 'Retail',
+          openingBalance: 0,
+          creditLimit: customer.gstin ? 50000 : 10000,
+          preferredLanguage: 'English',
+          whatsappOptIn: true,
+          status: 'active',
+          createdAt: now,
+          createdBy: actorName,
+          updatedAt: now,
+          updatedBy: actorName,
+        };
+        setCustomerRecords((prev) => {
+          if (prev.some((c) => c.id === customer.id)) return prev;
+          return [newRec, ...prev];
+        });
+        setAuditLogs((prev) => [
+          {
+            id: `aud-cust-bill-${Date.now()}`,
+            entityType: 'customer',
+            entityId: customer.id,
+            action: 'Created',
+            actor: actorName,
+            actorRole: activePermissions.label,
+            timestamp: now,
+            summary: `Created from Billing quick customer entry (${customer.name}).`,
+          },
+          ...prev,
+        ]);
+      } else if (customer.id !== CASH_BILL_CUSTOMER.id) {
+        // Update phone/gstin if edited on an existing customer from Billing modal
+        setCustomerRecords((prev) =>
+          prev.map((rec) =>
+            rec.id === customer.id
+              ? {
+                  ...rec,
+                  name: customer.name,
+                  phone: customer.phone || rec.phone,
+                  gstin: customer.gstin ?? rec.gstin,
+                  updatedAt: formatNowTimestamp(),
+                  updatedBy: actorName,
+                }
+              : rec,
+          ),
+        );
+      }
+
       setSelectedCustomer(customer);
       showToast(
         created
@@ -322,9 +500,10 @@ export default function App() {
           : `Customer set to ${customer.name}`,
       );
     },
-    [showToast],
+    [activePermissions.label, actorName, showToast],
   );
 
+  // Confirm Sales Invoice -> immutably deduct stock + post exclusively to Customer Ledger
   const handleCompletePayment = useCallback(
     (paymentMethod: PaymentMethod, amountTendered: number) => {
       const effectiveCustomer = selectedCustomer.name.trim()
@@ -333,13 +512,7 @@ export default function App() {
 
       const completed: CompletedBill = {
         invoiceNumber,
-        createdAt: new Date().toLocaleString([], {
-          day: '2-digit',
-          month: 'short',
-          year: 'numeric',
-          hour: '2-digit',
-          minute: '2-digit',
-        }),
+        createdAt: formatNowTimestamp(),
         customer: effectiveCustomer,
         items: cart,
         summary,
@@ -352,6 +525,60 @@ export default function App() {
         modeUsed: mode,
       };
 
+      // 1. Update stock immutably via Confirmed Sales Invoice movements
+      let nextProducts = managedProducts;
+      let nextMovements = stockMovements;
+      for (const item of cart) {
+        const res = applyStockMovement(nextProducts, nextMovements, {
+          productId: item.productId,
+          type: 'Confirmed Sales Invoice',
+          deltaQty: -item.qty,
+          reference: invoiceNumber,
+          employee: actorName,
+          notes: `POS ${mode.toUpperCase()} sale to ${effectiveCustomer.name}`,
+        });
+        nextProducts = res.products;
+        nextMovements = res.movements;
+      }
+      setManagedProducts(nextProducts);
+      setStockMovements(nextMovements);
+
+      // 2. Post to Customer Ledger ONLY (never touches Vendor Ledger)
+      if (effectiveCustomer.id !== CASH_BILL_CUSTOMER.id) {
+        const today = formatTodayDate();
+        const invoiceEntry: CustomerLedgerEntry = {
+          id: `cl-inv-${Date.now()}`,
+          customerId: effectiveCustomer.id,
+          date: today,
+          type: 'Sales Invoice',
+          reference: invoiceNumber,
+          debit: roundMoney(summary.grandTotal),
+          credit: 0,
+          paymentMode: paymentMethod,
+          status: 'Confirmed',
+          notes: `${cart.length} line item(s) billed via ${mode} mode`,
+        };
+        const paidAmt = roundMoney(Math.min(amountTendered, summary.grandTotal));
+        const paymentEntry: CustomerLedgerEntry | null =
+          paidAmt > 0
+            ? {
+                id: `cl-pay-${Date.now() + 1}`,
+                customerId: effectiveCustomer.id,
+                date: today,
+                type: 'Payment Received',
+                reference: `RCPT-${invoiceNumber.slice(-4)}`,
+                debit: 0,
+                credit: paidAmt,
+                paymentMode: paymentMethod,
+                status: 'Confirmed',
+                notes: `Settled at checkout (${paymentMethod})`,
+              }
+            : null;
+        setCustomerLedger((prev) =>
+          paymentEntry ? [paymentEntry, invoiceEntry, ...prev] : [invoiceEntry, ...prev],
+        );
+      }
+
       setRecentBills((prev) => [completed, ...prev]);
       setInvoiceSeq((s) => s + 1);
       setCheckoutOpen(false);
@@ -360,16 +587,520 @@ export default function App() {
       resetActiveBill();
     },
     [
+      actorName,
       billDiscount,
       billNote,
       cart,
       invoiceNumber,
+      managedProducts,
       mode,
       resetActiveBill,
       selectedCustomer,
+      stockMovements,
       summary,
       taxEnabled,
     ],
+  );
+
+  // =========================================================================
+  // MODULE 1 HANDLERS: Products, CSV Import, Stock Movements, OCR Purchase
+  // =========================================================================
+  const handleSaveProduct = useCallback(
+    (product: ManagedProduct, isEdit: boolean) => {
+      if (isEdit) {
+        setManagedProducts((prev) =>
+          prev.map((p) => (p.id === product.id ? product : p)),
+        );
+        showToast(`Updated product: ${product.name}`);
+      } else {
+        setManagedProducts((prev) => [product, ...prev]);
+        if (product.stock > 0) {
+          const openingMove: StockMovement = {
+            id: `mov-open-${Date.now()}`,
+            reference: `OPEN-${product.plu}`,
+            productId: product.id,
+            productName: product.shortName || product.name,
+            type: 'Opening Stock',
+            previousQty: 0,
+            changedQty: product.stock,
+            newQty: product.stock,
+            unit: product.unit,
+            employee: actorName,
+            timestamp: formatNowTimestamp(),
+            notes: 'Opening stock recorded on product creation',
+            syncStatus: 'Synced',
+          };
+          setStockMovements((prev) => [openingMove, ...prev]);
+        }
+        showToast(`Saved product "${product.name}" — ready in Billing`);
+      }
+    },
+    [actorName, showToast],
+  );
+
+  const handleImportProducts = useCallback(
+    (imported: ManagedProduct[]) => {
+      if (imported.length === 0) return;
+      setManagedProducts((prev) => [...imported, ...prev]);
+      const now = formatNowTimestamp();
+      const openingMoves: StockMovement[] = imported
+        .filter((p) => p.stock > 0)
+        .map((p, idx) => ({
+          id: `mov-csv-${Date.now()}-${idx}`,
+          reference: `CSV-${p.plu}`,
+          productId: p.id,
+          productName: p.shortName || p.name,
+          type: 'Opening Stock',
+          previousQty: 0,
+          changedQty: p.stock,
+          newQty: p.stock,
+          unit: p.unit,
+          employee: actorName,
+          timestamp: now,
+          notes: 'Imported via Excel / CSV bulk upload',
+          syncStatus: 'Synced',
+        }));
+      if (openingMoves.length > 0) {
+        setStockMovements((prev) => [...openingMoves, ...prev]);
+      }
+      showToast(`Imported ${imported.length} product(s) — live in Billing`);
+    },
+    [actorName, showToast],
+  );
+
+  const handleToggleProductStatus = useCallback(
+    (productId: string) => {
+      setManagedProducts((prev) =>
+        prev.map((p) =>
+          p.id === productId
+            ? {
+                ...p,
+                status: p.status === 'active' ? 'inactive' : 'active',
+                updatedAt: new Date().toISOString(),
+              }
+            : p,
+        ),
+      );
+      showToast('Updated product active status');
+    },
+    [showToast],
+  );
+
+  const handleRecordStockMovement = useCallback(
+    (params: {
+      productId: string;
+      type: StockMovementType;
+      deltaQty: number;
+      reference: string;
+      notes: string;
+      reversedMovementId?: string;
+    }) => {
+      const res = applyStockMovement(managedProducts, stockMovements, {
+        ...params,
+        employee: actorName,
+      });
+      if (res.movement) {
+        setManagedProducts(res.products);
+        setStockMovements(res.movements);
+        showToast(
+          `${params.type}: ${res.movement.productName} (${res.movement.previousQty} -> ${res.movement.newQty})`,
+        );
+      }
+    },
+    [actorName, managedProducts, showToast, stockMovements],
+  );
+
+  const handleQuickCreateVendor = useCallback(
+    (name: string, phone: string, gstin?: string): VendorRecord => {
+      const now = formatNowTimestamp();
+      const newVendor: VendorRecord = {
+        id: `vend-${Date.now()}`,
+        role: 'vendor',
+        name: name.trim(),
+        phone: phone.trim(),
+        gstin: gstin?.trim() || '',
+        openingBalance: 0,
+        vendorType: gstin?.trim() ? 'GST' : 'Non-GST',
+        creditPeriodDays: 15,
+        status: 'active',
+        createdAt: now,
+        createdBy: actorName,
+        updatedAt: now,
+        updatedBy: actorName,
+      };
+      setVendorRecords((prev) => [newVendor, ...prev]);
+      setAuditLogs((prev) => [
+        {
+          id: `aud-vquick-${Date.now()}`,
+          entityType: 'vendor',
+          entityId: newVendor.id,
+          action: 'Created',
+          actor: actorName,
+          actorRole: activePermissions.label,
+          timestamp: now,
+          summary: `Quick-created vendor "${newVendor.name}" during Purchase Invoice OCR.`,
+        },
+        ...prev,
+      ]);
+      showToast(`Added vendor "${newVendor.name}"`);
+      return newVendor;
+    },
+    [activePermissions.label, actorName, showToast],
+  );
+
+  // Explicit user confirmation of Purchase Invoice OCR -> updates stock & Vendor Ledger ONLY
+  const handleConfirmOcrPurchase = useCallback(
+    (draft: OcrInvoiceDraft) => {
+      const totals = calculateOcrTotals(draft);
+      let workingProducts = [...managedProducts];
+      let workingMovements = [...stockMovements];
+      const nowIso = new Date().toISOString();
+
+      for (const item of draft.items) {
+        let targetProductId = item.matchedProductId;
+
+        if (item.matchAction === 'create_new' || !targetProductId) {
+          const plu = suggestNextPlu(workingProducts);
+          const shortcutCode = suggestShortcutCode(
+            item.extractedName,
+            workingProducts.map((p) => p.shortcutCode),
+          );
+          const createdProduct: ManagedProduct = {
+            id: `p-ocr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            plu,
+            shortcutCode,
+            sku: `SKU-${plu}`,
+            barcode: `890${plu.padStart(4, '0')}`,
+            name: item.extractedName,
+            shortName:
+              item.extractedName.length > 18
+                ? `${item.extractedName.slice(0, 16)}…`
+                : item.extractedName,
+            tamilName: item.extractedName,
+            categoryId: 'other',
+            price: roundMoney(item.purchasePrice * 1.2),
+            purchasePrice: roundMoney(item.purchasePrice),
+            taxRate: item.gstRate,
+            gstMode: 'exclusive',
+            unit: item.unit || 'Nos',
+            stock: 0,
+            minStock: 5,
+            brand: 'General',
+            rackNumber: 'R-04',
+            marginType: 'percent',
+            marginValue: 20,
+            supplierId: draft.vendorId,
+            supplierName: draft.vendorName,
+            description: `Created from Purchase Invoice ${draft.invoiceNumber}`,
+            status: 'active',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          workingProducts = [createdProduct, ...workingProducts];
+          targetProductId = createdProduct.id;
+        }
+
+        const res = applyStockMovement(workingProducts, workingMovements, {
+          productId: targetProductId,
+          type: 'Confirmed Purchase',
+          deltaQty: item.quantity,
+          reference: draft.invoiceNumber,
+          employee: actorName,
+          notes: `OCR confirmed purchase from ${draft.vendorName} @ ₹${item.purchasePrice.toFixed(2)}`,
+        });
+        workingProducts = res.products;
+        workingMovements = res.movements;
+      }
+
+      setManagedProducts(workingProducts);
+      setStockMovements(workingMovements);
+
+      // Append Purchase Bill & Vendor Ledger entry ONLY (never touches Customer Ledger)
+      if (draft.vendorId) {
+        const totalQty = roundMoney(draft.items.reduce((acc, i) => acc + i.quantity, 0));
+        const billRecord: PurchaseBillRecord = {
+          id: `pb-${Date.now()}`,
+          vendorId: draft.vendorId,
+          vendorName: draft.vendorName,
+          invoiceNumber: draft.invoiceNumber,
+          invoiceDate: draft.invoiceDate,
+          itemCount: draft.items.length,
+          totalQty,
+          subtotal: totals.subtotal,
+          gstTotal: totals.enteredGstTotal,
+          grandTotal: totals.calculatedGrandTotal,
+          status: 'Confirmed',
+          source: draft.sourceMethod === 'camera' ? 'OCR Camera' : 'OCR Upload',
+        };
+        setPurchaseBills((prev) => [billRecord, ...prev]);
+
+        const ledgerEntry: VendorLedgerEntry = {
+          id: `vl-ocr-${Date.now()}`,
+          vendorId: draft.vendorId,
+          date: draft.invoiceDate,
+          type: 'Purchase Bill',
+          reference: draft.invoiceNumber,
+          debit: 0,
+          credit: totals.calculatedGrandTotal,
+          status: 'Confirmed',
+          notes: `OCR confirmed (${draft.items.length} items) from ${draft.vendorName}`,
+        };
+        setVendorLedger((prev) => [ledgerEntry, ...prev]);
+      }
+
+      showToast(
+        `Purchase ${draft.invoiceNumber} confirmed — stock & vendor ledger updated`,
+      );
+    },
+    [actorName, managedProducts, showToast, stockMovements],
+  );
+
+  // =========================================================================
+  // MODULE 2 HANDLERS: Customer & Vendor Directories (Separate Ledgers + Linking)
+  // =========================================================================
+  const handleSaveCustomer = useCallback(
+    (record: CustomerRecord, isEdit: boolean) => {
+      const now = formatNowTimestamp();
+      if (isEdit) {
+        setCustomerRecords((prev) => prev.map((c) => (c.id === record.id ? record : c)));
+      } else {
+        setCustomerRecords((prev) => [record, ...prev]);
+      }
+      setAuditLogs((prev) => [
+        {
+          id: `aud-c-${Date.now()}`,
+          entityType: 'customer',
+          entityId: record.id,
+          action: isEdit ? 'Updated' : 'Created',
+          actor: actorName,
+          actorRole: activePermissions.label,
+          timestamp: now,
+          summary: isEdit
+            ? `Updated customer profile "${record.name}".`
+            : `Added customer "${record.name}" to Customer Directory.`,
+        },
+        ...prev,
+      ]);
+      showToast(
+        isEdit
+          ? `Updated customer: ${record.name}`
+          : `Saved customer "${record.name}" — searchable in Billing`,
+      );
+    },
+    [activePermissions.label, actorName, showToast],
+  );
+
+  const handleSaveVendor = useCallback(
+    (record: VendorRecord, isEdit: boolean) => {
+      const now = formatNowTimestamp();
+      if (isEdit) {
+        setVendorRecords((prev) => prev.map((v) => (v.id === record.id ? record : v)));
+      } else {
+        setVendorRecords((prev) => [record, ...prev]);
+      }
+      setAuditLogs((prev) => [
+        {
+          id: `aud-v-${Date.now()}`,
+          entityType: 'vendor',
+          entityId: record.id,
+          action: isEdit ? 'Updated' : 'Created',
+          actor: actorName,
+          actorRole: activePermissions.label,
+          timestamp: now,
+          summary: isEdit
+            ? `Updated vendor profile "${record.name}".`
+            : `Added vendor "${record.name}" to Vendor Directory.`,
+        },
+        ...prev,
+      ]);
+      showToast(
+        isEdit
+          ? `Updated vendor: ${record.name}`
+          : `Saved vendor "${record.name}" — ready for Purchase Entry`,
+      );
+    },
+    [activePermissions.label, actorName, showToast],
+  );
+
+  const handleTogglePartyStatus = useCallback(
+    (role: PartyRole, id: string) => {
+      const now = formatNowTimestamp();
+      let nextStatus: 'active' | 'inactive' = 'inactive';
+      if (role === 'customer') {
+        const existing = customerRecords.find((c) => c.id === id);
+        nextStatus = existing?.status === 'active' ? 'inactive' : 'active';
+        setCustomerRecords((prev) =>
+          prev.map((c) =>
+            c.id === id
+              ? { ...c, status: nextStatus, updatedAt: now, updatedBy: actorName }
+              : c,
+          ),
+        );
+      } else {
+        const existing = vendorRecords.find((v) => v.id === id);
+        nextStatus = existing?.status === 'active' ? 'inactive' : 'active';
+        setVendorRecords((prev) =>
+          prev.map((v) =>
+            v.id === id
+              ? { ...v, status: nextStatus, updatedAt: now, updatedBy: actorName }
+              : v,
+          ),
+        );
+      }
+      setAuditLogs((prev) => [
+        {
+          id: `aud-stat-${Date.now()}`,
+          entityType: role,
+          entityId: id,
+          action: nextStatus === 'active' ? 'Reactivated' : 'Deactivated',
+          actor: actorName,
+          actorRole: activePermissions.label,
+          timestamp: now,
+          summary: `Record ${nextStatus === 'active' ? 'reactivated' : 'deactivated'}.`,
+        },
+        ...prev,
+      ]);
+      showToast('Updated record status');
+    },
+    [activePermissions.label, actorName, customerRecords, showToast, vendorRecords],
+  );
+
+  const handleLinkCustomerVendor = useCallback(
+    (customerId: string, vendorId: string) => {
+      const res = linkCustomerAndVendor({
+        customers: customerRecords,
+        vendors: vendorRecords,
+        auditLogs,
+        customerId,
+        vendorId,
+        actor: actorName,
+        actorRole: activePermissions.label,
+      });
+      setCustomerRecords(res.customers);
+      setVendorRecords(res.vendors);
+      setAuditLogs(res.auditLogs);
+      showToast('Linked Customer & Vendor profiles (ledgers remain completely separate)');
+    },
+    [activePermissions.label, actorName, auditLogs, customerRecords, showToast, vendorRecords],
+  );
+
+  const handleUnlinkCustomerVendor = useCallback(
+    (customerId: string, vendorId: string) => {
+      const res = unlinkCustomerAndVendor({
+        customers: customerRecords,
+        vendors: vendorRecords,
+        auditLogs,
+        customerId,
+        vendorId,
+        actor: actorName,
+        actorRole: activePermissions.label,
+      });
+      setCustomerRecords(res.customers);
+      setVendorRecords(res.vendors);
+      setAuditLogs(res.auditLogs);
+      showToast('Unlinked profiles — both records and ledgers retained');
+    },
+    [activePermissions.label, actorName, auditLogs, customerRecords, showToast, vendorRecords],
+  );
+
+  const handleOpenOppositeProfile = useCallback((oppositeRole: PartyRole, id: string) => {
+    setProfileJump({ role: oppositeRole, id });
+    setActiveView(oppositeRole === 'customer' ? 'customers' : 'vendors');
+  }, []);
+
+  const handleRecordPayment = useCallback(
+    (role: PartyRole, id: string, amount: number, payMode: string, notes: string) => {
+      const today = formatTodayDate();
+      const now = formatNowTimestamp();
+      if (role === 'customer') {
+        const entry: CustomerLedgerEntry = {
+          id: `cl-rec-${Date.now()}`,
+          customerId: id,
+          date: today,
+          type: 'Payment Received',
+          reference: `RCPT-${Date.now().toString().slice(-4)}`,
+          debit: 0,
+          credit: roundMoney(amount),
+          paymentMode: payMode,
+          status: 'Confirmed',
+          notes: notes || `Payment received via ${payMode}`,
+        };
+        setCustomerLedger((prev) => [entry, ...prev]);
+        setAuditLogs((prev) => [
+          {
+            id: `aud-pay-c-${Date.now()}`,
+            entityType: 'customer',
+            entityId: id,
+            action: 'Payment Recorded',
+            actor: actorName,
+            actorRole: activePermissions.label,
+            timestamp: now,
+            summary: `Recorded payment received of ₹${amount.toFixed(2)} via ${payMode}.`,
+          },
+          ...prev,
+        ]);
+        showToast(`Recorded ₹${amount.toFixed(2)} received in Customer Ledger`);
+      } else {
+        const entry: VendorLedgerEntry = {
+          id: `vl-pay-${Date.now()}`,
+          vendorId: id,
+          date: today,
+          type: 'Payment Made',
+          reference: `PAY-${Date.now().toString().slice(-4)}`,
+          debit: roundMoney(amount),
+          credit: 0,
+          paymentMode: payMode,
+          status: 'Confirmed',
+          notes: notes || `Payment made via ${payMode}`,
+        };
+        setVendorLedger((prev) => [entry, ...prev]);
+        setAuditLogs((prev) => [
+          {
+            id: `aud-pay-v-${Date.now()}`,
+            entityType: 'vendor',
+            entityId: id,
+            action: 'Payment Recorded',
+            actor: actorName,
+            actorRole: activePermissions.label,
+            timestamp: now,
+            summary: `Recorded vendor payout of ₹${amount.toFixed(2)} via ${payMode}.`,
+          },
+          ...prev,
+        ]);
+        showToast(`Recorded ₹${amount.toFixed(2)} payout in Vendor Ledger`);
+      }
+    },
+    [activePermissions.label, actorName, showToast],
+  );
+
+  const handleUpdateNotes = useCallback(
+    (role: PartyRole, id: string, notes: string) => {
+      const now = formatNowTimestamp();
+      if (role === 'customer') {
+        setCustomerRecords((prev) =>
+          prev.map((c) => (c.id === id ? { ...c, notes, updatedAt: now, updatedBy: actorName } : c)),
+        );
+      } else {
+        setVendorRecords((prev) =>
+          prev.map((v) => (v.id === id ? { ...v, notes, updatedAt: now, updatedBy: actorName } : v)),
+        );
+      }
+      setAuditLogs((prev) => [
+        {
+          id: `aud-note-${Date.now()}`,
+          entityType: role,
+          entityId: id,
+          action: 'Updated',
+          actor: actorName,
+          actorRole: activePermissions.label,
+          timestamp: now,
+          summary: `Updated internal profile notes.`,
+        },
+        ...prev,
+      ]);
+      showToast('Saved profile notes');
+    },
+    [activePermissions.label, actorName, showToast],
   );
 
   const handleOpenBillsDrawer = useCallback((tab: 'held' | 'recent') => {
@@ -377,6 +1108,14 @@ export default function App() {
     setBillsDrawerOpen(true);
   }, []);
 
+  const existingPurchaseInvoiceNumbers = useMemo(
+    () => purchaseBills.map((b) => b.invoiceNumber),
+    [purchaseBills],
+  );
+
+  // =========================================================================
+  // VIEW ROUTING (Preserves Billing state across all view switches)
+  // =========================================================================
   if (activeView === 'admin') {
     return (
       <>
@@ -385,6 +1124,99 @@ export default function App() {
           onSaveStore={handleSaveAdminSettings}
           onBackToBilling={() => setActiveView('billing')}
         />
+        <OfflineIndicator />
+      </>
+    );
+  }
+
+  if (activeView === 'products' || activeView === 'customers' || activeView === 'vendors') {
+    return (
+      <>
+        <WorkspaceShell
+          activeView={activeView}
+          userRole={userRole}
+          onUserRoleChange={setUserRole}
+          onNavigate={(view) => setActiveView(view)}
+        >
+          {activeView === 'products' && (
+            <InventoryModule
+              products={managedProducts}
+              movements={stockMovements}
+              vendors={vendorRecords}
+              existingPurchaseInvoiceNumbers={existingPurchaseInvoiceNumbers}
+              permissions={activePermissions}
+              actorName={actorName}
+              onSaveProduct={handleSaveProduct}
+              onImportProducts={handleImportProducts}
+              onToggleProductStatus={handleToggleProductStatus}
+              onRecordStockMovement={handleRecordStockMovement}
+              onQuickCreateVendor={handleQuickCreateVendor}
+              onConfirmOcrPurchase={handleConfirmOcrPurchase}
+            />
+          )}
+
+          {activeView === 'customers' && (
+            <DirectoryModule
+              key="customers-directory"
+              role="customer"
+              customers={customerRecords}
+              vendors={vendorRecords}
+              customerLedger={customerLedger}
+              customerEstimates={customerEstimates}
+              vendorLedger={vendorLedger}
+              purchaseBills={purchaseBills}
+              auditLogs={auditLogs}
+              permissions={activePermissions}
+              actorName={actorName}
+              initialSelectedId={profileJump?.role === 'customer' ? profileJump.id : null}
+              onClearInitialSelected={() => setProfileJump(null)}
+              onSaveCustomer={handleSaveCustomer}
+              onSaveVendor={handleSaveVendor}
+              onTogglePartyStatus={handleTogglePartyStatus}
+              onLinkCustomerVendor={handleLinkCustomerVendor}
+              onUnlinkCustomerVendor={handleUnlinkCustomerVendor}
+              onOpenOppositeProfile={handleOpenOppositeProfile}
+              onRecordPayment={handleRecordPayment}
+              onUpdateNotes={handleUpdateNotes}
+            />
+          )}
+
+          {activeView === 'vendors' && (
+            <DirectoryModule
+              key="vendors-directory"
+              role="vendor"
+              customers={customerRecords}
+              vendors={vendorRecords}
+              customerLedger={customerLedger}
+              customerEstimates={customerEstimates}
+              vendorLedger={vendorLedger}
+              purchaseBills={purchaseBills}
+              auditLogs={auditLogs}
+              permissions={activePermissions}
+              actorName={actorName}
+              initialSelectedId={profileJump?.role === 'vendor' ? profileJump.id : null}
+              onClearInitialSelected={() => setProfileJump(null)}
+              onSaveCustomer={handleSaveCustomer}
+              onSaveVendor={handleSaveVendor}
+              onTogglePartyStatus={handleTogglePartyStatus}
+              onLinkCustomerVendor={handleLinkCustomerVendor}
+              onUnlinkCustomerVendor={handleUnlinkCustomerVendor}
+              onOpenOppositeProfile={handleOpenOppositeProfile}
+              onRecordPayment={handleRecordPayment}
+              onUpdateNotes={handleUpdateNotes}
+            />
+          )}
+        </WorkspaceShell>
+
+        {toastMessage && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium shadow-lg whitespace-nowrap"
+          >
+            {toastMessage}
+          </div>
+        )}
         <OfflineIndicator />
       </>
     );
@@ -402,6 +1234,7 @@ export default function App() {
         onHoldCurrentBill={handleHoldBill}
         onOpenBillsDrawer={handleOpenBillsDrawer}
         onOpenAdminSettings={() => setActiveView('admin')}
+        onOpenWorkspace={(view) => setActiveView(view)}
       />
 
       {/* Main Responsive Billing Workspace */}
@@ -416,7 +1249,7 @@ export default function App() {
             {mode === 'touch' && (
               <TouchBillingView
                 categories={CATEGORIES}
-                products={PRODUCTS}
+                products={activeBillingProducts}
                 cart={cart}
                 onSelectOrAddProduct={handleTouchSelectOrAdd}
                 onSetProductQty={(productId, qty) => handleUpdateQty(productId, qty)}
@@ -426,7 +1259,7 @@ export default function App() {
 
             {mode === 'normal' && (
               <NormalBillingView
-                products={PRODUCTS}
+                products={activeBillingProducts}
                 cart={cart}
                 taxEnabled={taxEnabled}
                 onAddProduct={handleAddProduct}
@@ -440,7 +1273,7 @@ export default function App() {
 
             {mode === 'machine' && (
               <MachineBillingView
-                products={PRODUCTS}
+                products={activeBillingProducts}
                 cart={cart}
                 taxEnabled={taxEnabled}
                 onAddProduct={handleAddProduct}
@@ -451,7 +1284,7 @@ export default function App() {
 
             {mode === 'scan' && (
               <ScanBillingView
-                products={PRODUCTS}
+                products={activeBillingProducts}
                 onAddProduct={handleAddProduct}
               />
             )}
@@ -604,7 +1437,7 @@ export default function App() {
       {/* Modals & Drawers */}
       <CustomerModal
         isOpen={customerModalOpen}
-        customers={customers}
+        customers={billingCustomers}
         selectedCustomer={selectedCustomer}
         onApplyCustomer={handleApplyCustomer}
         onClose={() => setCustomerModalOpen(false)}

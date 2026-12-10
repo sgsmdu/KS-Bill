@@ -1,17 +1,22 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Building2,
   Calculator,
   Clock,
   Grid2x2,
+  LayoutGrid,
+  Package,
   PauseCircle,
   ScanBarcode,
   Settings,
   TableProperties,
   User,
+  Users,
   ChevronDown,
 } from 'lucide-react';
 import { BillingMode, Customer } from '../types/billing';
 import { PWAInstallButton } from './PWAInstallButton';
+import { WorkspaceView } from './WorkspaceShell';
 
 interface BillingHeaderProps {
   mode: BillingMode;
@@ -23,6 +28,7 @@ interface BillingHeaderProps {
   onHoldCurrentBill: () => void;
   onOpenBillsDrawer: (tab: 'held' | 'recent') => void;
   onOpenAdminSettings: () => void;
+  onOpenWorkspace: (view: Exclude<WorkspaceView, 'billing'>) => void;
 }
 
 const MODES: { id: BillingMode; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -44,9 +50,30 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
   onHoldCurrentBill,
   onOpenBillsDrawer,
   onOpenAdminSettings,
+  onOpenWorkspace,
 }) => {
   const holdTimerRef = useRef<number | null>(null);
   const longPressFiredRef = useRef<boolean>(false);
+  const [modulesOpen, setModulesOpen] = useState(false);
+  const modulesRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!modulesOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (modulesRef.current && !modulesRef.current.contains(e.target as Node)) {
+        setModulesOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setModulesOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [modulesOpen]);
 
   const clearHoldTimer = () => {
     if (holdTimerRef.current !== null) {
@@ -79,9 +106,9 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
 
   return (
     <header className="sticky top-0 z-30 bg-white border-b border-slate-200">
-      <div className="max-w-[1600px] mx-auto px-2.5 sm:px-5 h-11 sm:h-14 flex items-center justify-between gap-1.5 sm:gap-4">
+      <div className="max-w-[1600px] mx-auto px-2 sm:px-5 h-11 sm:h-14 flex items-center justify-between gap-1 sm:gap-4">
         {/* KS Logo */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <div
             className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center font-bold text-xs sm:text-sm tracking-tight"
             aria-hidden="true"
@@ -120,13 +147,13 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
           })}
         </nav>
 
-        {/* Right Controls: Customer, Hold (Tap = Hold, Long Press = List), Recent Bills */}
+        {/* Right Controls: Customer, Hold (Tap = Hold, Long Press = List), Recent Bills, Modules, Admin */}
         <div className="flex items-center gap-1 sm:gap-2 shrink-0 min-w-0">
           <button
             type="button"
             onClick={onOpenCustomerModal}
             aria-label={`Customer entry, currently ${customer.name}`}
-            className="flex items-center gap-1 h-8 sm:h-9 px-2 sm:px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-[11px] sm:text-xs font-medium transition-colors max-w-[92px] sm:max-w-[180px] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
+            className="flex items-center gap-1 h-8 sm:h-9 px-1.5 sm:px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-[11px] sm:text-xs font-medium transition-colors max-w-[76px] sm:max-w-[175px] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
           >
             <User className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
             <span className="truncate">{customer.name}</span>
@@ -148,7 +175,7 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
             onClick={handleHoldClick}
             title="Tap: Hold current bill · Long press: Open held bills"
             aria-label={`Hold bill (long press for ${heldCount} held bills)`}
-            className="select-none flex items-center gap-1 h-8 sm:h-9 px-2 sm:px-2.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
+            className="select-none flex items-center gap-1 h-8 sm:h-9 px-1.5 sm:px-2.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
           >
             <PauseCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" aria-hidden="true" />
             <span className="hidden sm:inline">Hold</span>
@@ -162,7 +189,7 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
             data-testid="header-recent-btn"
             onClick={() => onOpenBillsDrawer('recent')}
             aria-label={`Recent bills (${recentCount})`}
-            className="flex items-center gap-1 h-8 sm:h-9 px-2 sm:px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
+            className="flex items-center gap-1 h-8 sm:h-9 px-1.5 sm:px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
           >
             <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
             <span className="hidden sm:inline lg:hidden xl:inline">Recent Bills</span>
@@ -171,6 +198,107 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
               {recentCount}
             </span>
           </button>
+
+          {/* Modules Dropdown: Products & Inventory, Customer Directory, Vendor Directory, Admin Settings */}
+          <div className="relative" ref={modulesRef}>
+            <button
+              type="button"
+              data-testid="header-modules-btn"
+              onClick={() => setModulesOpen((o) => !o)}
+              aria-expanded={modulesOpen}
+              aria-haspopup="menu"
+              title="Manage Products, Customers & Vendors"
+              aria-label="Open management modules menu"
+              className={`flex items-center justify-center gap-1 h-8 w-8 sm:h-9 sm:w-auto sm:px-2.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600 ${
+                modulesOpen
+                  ? 'border-blue-600 bg-blue-50 text-blue-700'
+                  : 'border-slate-200 bg-white hover:bg-slate-100 text-slate-700'
+              }`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="hidden xl:inline">Modules</span>
+              <ChevronDown className="hidden sm:inline w-3 h-3 text-slate-400 shrink-0" aria-hidden="true" />
+            </button>
+
+            {modulesOpen && (
+              <div
+                role="menu"
+                aria-label="KS Billing modules"
+                className="absolute right-0 mt-1.5 w-60 rounded-xl border border-slate-200 bg-white shadow-xl py-1.5 z-50"
+              >
+                <div className="px-3 py-1.5 border-b border-slate-100">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                    Business Modules
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="menu-products"
+                  onClick={() => {
+                    setModulesOpen(false);
+                    onOpenWorkspace('products');
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
+                >
+                  <Package className="w-4 h-4 text-blue-700 shrink-0" aria-hidden="true" />
+                  <div>
+                    <div className="text-xs font-semibold text-slate-900">Products &amp; Inventory</div>
+                    <div className="text-[11px] text-slate-500">Quick Add, Barcode, OCR, Stock</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="menu-customers"
+                  onClick={() => {
+                    setModulesOpen(false);
+                    onOpenWorkspace('customers');
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
+                >
+                  <Users className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
+                  <div>
+                    <div className="text-xs font-semibold text-slate-900">Customer Directory</div>
+                    <div className="text-[11px] text-slate-500">Profiles, Sales &amp; Customer Ledger</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="menu-vendors"
+                  onClick={() => {
+                    setModulesOpen(false);
+                    onOpenWorkspace('vendors');
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
+                >
+                  <Building2 className="w-4 h-4 text-indigo-700 shrink-0" aria-hidden="true" />
+                  <div>
+                    <div className="text-xs font-semibold text-slate-900">Vendor Directory</div>
+                    <div className="text-[11px] text-slate-500">Suppliers, Purchases &amp; Payable</div>
+                  </div>
+                </button>
+                <div className="my-1 border-t border-slate-100" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="menu-admin"
+                  onClick={() => {
+                    setModulesOpen(false);
+                    onOpenAdminSettings();
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
+                >
+                  <Settings className="w-4 h-4 text-slate-600 shrink-0" aria-hidden="true" />
+                  <div>
+                    <div className="text-xs font-semibold text-slate-900">Invoice &amp; Device Settings</div>
+                    <div className="text-[11px] text-slate-500">Templates, Printers, WhatsApp, PDF</div>
+                  </div>
+                </button>
+              </div>
+            )}
+          </div>
 
           <button
             type="button"

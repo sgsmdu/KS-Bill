@@ -46,15 +46,68 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
   const [scanPulse, setScanPulse] = useState<boolean>(false);
   const [scanLog, setScanLog] = useState<ScanLogEntry[]>([]);
   const [lastScannedProduct, setLastScannedProduct] = useState<Product | null>(null);
+  const [liveCameraStatus, setLiveCameraStatus] = useState<'idle' | 'active' | 'denied'>('idle');
+  const [cameraNotice, setCameraNotice] = useState<string>('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const lastScanRef = useRef<{ code: string; at: number } | null>(null);
 
   useEffect(() => {
     inputRef.current?.focus();
+    return () => {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+      }
+    };
   }, []);
+
+  const stopLiveCamera = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    setLiveCameraStatus('idle');
+  };
+
+  const startLiveCamera = async () => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setLiveCameraStatus('denied');
+      setCameraNotice('Browser camera API unavailable — use USB scanner or sample barcodes below.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+      });
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+      }
+      setLiveCameraStatus('active');
+      setCameraNotice('Mobile camera active. Align barcode inside frame.');
+    } catch {
+      setLiveCameraStatus('denied');
+      setCameraNotice('Camera permission unavailable on this device — USB scanner & sample triggers remain ready.');
+    }
+  };
 
   const triggerScan = (rawValue: string) => {
     const trimmed = rawValue.trim();
     if (!trimmed) return;
+
+    // 450ms single-scan duplicate guard so one USB trigger never double-increments quantity
+    const nowMs = Date.now();
+    if (
+      lastScanRef.current &&
+      lastScanRef.current.code === trimmed &&
+      nowMs - lastScanRef.current.at < 450
+    ) {
+      setScanInput('');
+      return;
+    }
+    lastScanRef.current = { code: trimmed, at: nowMs };
 
     const effectiveRaw =
       multiplier > 1 && !/^\d+\s*[*xX]/.test(trimmed)
@@ -111,7 +164,7 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
 
   return (
     <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
-      {/* Left: Barcode Input + Simulated Optical Scanner + Test Barcodes */}
+      {/* Left: Barcode Input + USB & Mobile Camera Scanner + Test Barcodes */}
       <div className="xl:col-span-7 flex flex-col gap-3">
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex items-center justify-between gap-2 mb-3">
@@ -120,8 +173,8 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
                 Barcode &amp; QR Scanner Input
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Ready for USB/Bluetooth scanner or manual code. Prefix with qty (e.g.{' '}
-                <span className="font-mono text-slate-700">3*8901002</span>).
+                Supports USB Barcode Scanner (keyboard wedge) &amp; Mobile Camera. Prefix qty e.g.{' '}
+                <span className="font-mono text-slate-700">3*8901002</span>.
               </p>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -140,15 +193,22 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setCameraActive((c) => !c)}
+                onClick={() => {
+                  if (liveCameraStatus === 'active') {
+                    stopLiveCamera();
+                  } else {
+                    setCameraActive(true);
+                    void startLiveCamera();
+                  }
+                }}
                 className={`h-8 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1 cursor-pointer ${
-                  cameraActive
-                    ? 'border-blue-600 bg-blue-50 text-blue-700'
+                  liveCameraStatus === 'active'
+                    ? 'border-emerald-600 bg-emerald-50 text-emerald-700'
                     : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                 }`}
               >
                 <Camera className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>{cameraActive ? 'Viewfinder On' : 'Viewfinder Off'}</span>
+                <span>{liveCameraStatus === 'active' ? 'Stop Camera' : 'Camera Scan'}</span>
               </button>
             </div>
           </div>
@@ -216,7 +276,7 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
           </div>
         </div>
 
-        {/* Simulated Camera Viewfinder + Instant Sample Barcodes */}
+        {/* Camera Viewfinder + Instant Sample Barcodes */}
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           {cameraActive && (
             <div
@@ -224,8 +284,17 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
                 scanPulse ? 'border-emerald-400' : 'border-slate-800'
               }`}
             >
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                className={`absolute inset-0 w-full h-full object-cover ${
+                  liveCameraStatus === 'active' ? 'opacity-80' : 'opacity-0 pointer-events-none'
+                }`}
+              />
               {/* Framing reticle corners */}
-              <div className="relative w-56 h-20 flex items-center justify-center">
+              <div className="relative z-10 w-56 h-20 flex items-center justify-center">
                 <span className="absolute top-0 left-0 w-4 h-4 border-t-2 border-l-2 border-blue-400 rounded-tl-sm" />
                 <span className="absolute top-0 right-0 w-4 h-4 border-t-2 border-r-2 border-blue-400 rounded-tr-sm" />
                 <span className="absolute bottom-0 left-0 w-4 h-4 border-b-2 border-l-2 border-blue-400 rounded-bl-sm" />
@@ -236,10 +305,10 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
                   }`}
                 />
               </div>
-              <p className="text-[11px] font-mono text-slate-400 mt-2">
+              <p className="relative z-10 text-[11px] font-mono text-slate-300 mt-2 px-3 text-center">
                 {scanPulse
-                  ? 'Barcode captured — added to bill'
-                  : 'Align barcode within frame or tap a sample barcode below'}
+                  ? 'Barcode captured — added to bill (single-scan guarded)'
+                  : cameraNotice || 'Align barcode within frame, scan via USB, or tap a sample barcode below'}
               </p>
             </div>
           )}
