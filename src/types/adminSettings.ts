@@ -13,7 +13,8 @@ export type AdminSettingsTab =
   | 'printer'
   | 'whatsapp'
   | 'pdf'
-  | 'device';
+  | 'device'
+  | 'shortcuts';
 
 export type BusinessPresetType = 'computer_shop' | 'retail' | 'restaurant';
 
@@ -23,6 +24,8 @@ export type OcrProviderType = 'gemini' | 'tesseract';
 
 export type PricingCalcMode = 'margin' | 'markup';
 
+export type OutOfStockBehavior = 'warn' | 'allow' | 'block';
+
 export interface BusinessFeatureFlags {
   presetType: BusinessPresetType;
   enableRawMaterials: boolean;
@@ -30,6 +33,9 @@ export interface BusinessFeatureFlags {
   enablePortionVariants: boolean;
   enableServices: boolean;
   allowNegativeStock: boolean;
+  outOfStockBehavior?: OutOfStockBehavior;
+  normalBillingInstantExactAdd?: boolean;
+  webSpeechMicEnabled?: boolean;
   stockDeductionTrigger: StockDeductionTrigger;
   defaultRecipeMarginType: 'percent' | 'flat';
   defaultRecipeMarginValue: number;

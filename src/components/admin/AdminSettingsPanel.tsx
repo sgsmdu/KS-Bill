@@ -7,6 +7,7 @@ import {
   Download,
   Eye,
   FileText,
+  Keyboard,
   MessageCircle,
   MonitorSmartphone,
   Printer,
@@ -40,7 +41,12 @@ import { InvoiceDocumentPreview } from './InvoiceDocumentPreview';
 import { InvoiceTemplateSettings } from './InvoiceTemplateSettings';
 import { PdfDocumentSettingsPage } from './PdfDocumentSettingsPage';
 import { PrinterSettingsPage } from './PrinterSettingsPage';
+import { ShortcutsSettingsPage } from './ShortcutsSettingsPage';
 import { WhatsAppSettingsPage } from './WhatsAppSettingsPage';
+import {
+  DesktopShortcutsMap,
+  getDefaultDesktopShortcuts,
+} from '../../utils/desktopShortcuts';
 
 interface AdminSettingsPanelProps {
   store: AdminSettingsStore;
@@ -50,6 +56,10 @@ interface AdminSettingsPanelProps {
   pendingSyncCount?: number;
   unresolvedConflictCount?: number;
   onOpenHybridManager?: () => void;
+  initialTab?: AdminSettingsTab;
+  onBackupImported?: () => void;
+  desktopShortcuts?: DesktopShortcutsMap;
+  onChangeDesktopShortcuts?: (next: DesktopShortcutsMap) => void;
 }
 
 const NAV_ITEMS: {
@@ -57,13 +67,15 @@ const NAV_ITEMS: {
   label: string;
   shortLabel: string;
   icon: React.ComponentType<{ className?: string }>;
+  desktopOnly?: boolean;
 }[] = [
   { id: 'presets', label: 'Business Setup & Presets', shortLabel: 'Presets', icon: Building2 },
   { id: 'templates', label: 'Invoice Template Settings', shortLabel: 'Templates', icon: FileText },
   { id: 'printer', label: 'Printer Settings', shortLabel: 'Printer', icon: Printer },
   { id: 'whatsapp', label: 'WhatsApp Sharing Settings', shortLabel: 'WhatsApp', icon: MessageCircle },
   { id: 'pdf', label: 'PDF & Document Settings', shortLabel: 'PDF & Docs', icon: Download },
-  { id: 'device', label: 'Device Settings', shortLabel: 'Device', icon: MonitorSmartphone },
+  { id: 'device', label: 'Device & Storage', shortLabel: 'Device', icon: MonitorSmartphone },
+  { id: 'shortcuts', label: 'Shortcuts', shortLabel: 'Shortcuts', icon: Keyboard, desktopOnly: true },
 ];
 
 export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
@@ -74,11 +86,15 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
   pendingSyncCount = 0,
   unresolvedConflictCount = 0,
   onOpenHybridManager,
+  initialTab,
+  onBackupImported,
+  desktopShortcuts,
+  onChangeDesktopShortcuts,
 }) => {
   const [draftStore, setDraftStore] = useState<AdminSettingsStore>(() =>
     JSON.parse(JSON.stringify(store)) as AdminSettingsStore,
   );
-  const [activeTab, setActiveTab] = useState<AdminSettingsTab>('templates');
+  const [activeTab, setActiveTab] = useState<AdminSettingsTab>(initialTab ?? 'templates');
   const [mobilePane, setMobilePane] = useState<'settings' | 'preview'>('settings');
   const [resetScope, setResetScope] = useState<InvoiceFormat | 'all' | null>(null);
   const [previewModalOpen, setPreviewModalOpen] = useState(false);
@@ -311,7 +327,9 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
                     data-testid={`admin-nav-${item.id}`}
                     aria-current={active ? 'page' : undefined}
                     onClick={() => setActiveTab(item.id)}
-                    className={`h-8 px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+                    className={`h-8 px-3 rounded-lg text-xs font-semibold items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+                      item.desktopOnly ? 'hidden lg:flex' : 'flex'
+                    } ${
                       active
                         ? 'bg-slate-900 text-white shadow-xs'
                         : 'text-slate-600 hover:bg-white hover:text-slate-900'
@@ -463,6 +481,17 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
                 pendingSyncCount={pendingSyncCount}
                 unresolvedConflictCount={unresolvedConflictCount}
                 onOpenHybridManager={onOpenHybridManager}
+                onBackupImported={onBackupImported}
+              />
+            )}
+
+            {activeTab === 'shortcuts' && (
+              <ShortcutsSettingsPage
+                shortcuts={desktopShortcuts ?? getDefaultDesktopShortcuts()}
+                onChangeShortcuts={(next) => {
+                  onChangeDesktopShortcuts?.(next);
+                  flashNotice('Saved desktop keyboard shortcuts for this device.');
+                }}
               />
             )}
           </section>

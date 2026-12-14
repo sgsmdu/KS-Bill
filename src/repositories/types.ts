@@ -119,6 +119,49 @@ export interface BusinessDataSnapshot {
   offlineOcrQueue: OfflineOcrQueueItem[];
 }
 
+export interface StoredBlobRecord {
+  id: string;
+  businessId: string;
+  ownerType: 'ocr_page' | 'purchase_bill_photo';
+  ownerId: string;
+  mimeType: string;
+  fileName: string;
+  data: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface StoragePersistenceError {
+  operation: string;
+  message: string;
+  timestamp: string;
+  businessId?: string;
+}
+
+export interface StorageUsageInfo {
+  usageBytes: number;
+  quotaBytes: number;
+  percentUsed: number;
+  persisted: boolean | null;
+  estimatedFromRecords: boolean;
+  tableCounts: {
+    items: number;
+    invoices: number;
+    purchaseBills: number;
+    movements: number;
+    vendors: number;
+    blobs: number;
+  };
+  blobBytes: number;
+}
+
+export interface MigrationStatusInfo {
+  migratedFromLocalStorage: boolean;
+  migratedAt?: string;
+  confirmed: boolean;
+  legacyBackupPresent: boolean;
+}
+
 export interface AtomicTransactionContext {
   getItems(): ManagedProduct[];
   saveItems(items: ManagedProduct[]): void;
@@ -126,6 +169,8 @@ export interface AtomicTransactionContext {
   saveMovements(movements: StockMovement[]): void;
   getInvoices(): CompletedBill[];
   saveInvoices(invoices: CompletedBill[]): void;
+  getInvoiceCounter?(): number;
+  saveInvoiceCounter?(nextSeq: number): void;
   getPhysicalCounts(): PhysicalStockCountRecord[];
   savePhysicalCounts(records: PhysicalStockCountRecord[]): void;
   getPurchaseBills(): PurchaseBill[];
@@ -137,12 +182,18 @@ export interface AtomicTransactionContext {
 }
 
 export interface IKsBillingRepository {
+  init(): Promise<void>;
+  flush(): Promise<void>;
+
   getAdminSettings(): AdminSettingsStore;
   saveAdminSettings(settings: AdminSettingsStore): void;
   updateBusinessFeatureFlags(
     businessId: string,
     patch: Partial<BusinessFeatureFlags>,
   ): AdminSettingsStore;
+
+  getInvoiceCounter(businessId: string): number;
+  saveInvoiceCounter(businessId: string, nextSeq: number): number;
 
   listItems(businessId: string): ManagedProduct[];
   saveItem(businessId: string, item: ManagedProduct): ManagedProduct;
@@ -195,8 +246,36 @@ export interface IKsBillingRepository {
     work: (tx: AtomicTransactionContext) => T,
   ): T;
 
+  /**
+   * Async variant that awaits the real IndexedDB multi-table Dexie transaction.
+   * Rolls back both IndexedDB and in-memory state if `work` or IndexedDB fails.
+   */
+  runAtomicTransactionAsync<T>(
+    businessId: string,
+    work: (tx: AtomicTransactionContext) => T,
+  ): Promise<T>;
+
+  /** Storage error visibility — never swallow storage failures. */
+  getLastStorageError(): StoragePersistenceError | null;
+  subscribeStorageError(listener: (err: StoragePersistenceError | null) => void): () => void;
+  retryFailedPersistence(): Promise<void>;
+
+  /** Storage usage, persistence, migration, and full JSON backup export/import. */
+  getStorageUsage(): Promise<StorageUsageInfo>;
+  requestPersistentStorage(): Promise<boolean | null>;
+  getMigrationStatus(): MigrationStatusInfo;
+  confirmLegacyMigrationAndClearBackup(): Promise<void>;
+  exportBackupJson(): Promise<string>;
+  importBackupJson(jsonText: string): Promise<{
+    businessCount: number;
+    itemCount: number;
+    invoiceCount: number;
+    purchaseBillCount: number;
+  }>;
+
   /** Inspects raw storage records (in integer paise) for verification/tests. */
   inspectRawStoredItems(businessId: string): StoredItemRecord[];
   inspectRawStoredInvoices(businessId: string): StoredInvoiceRecord[];
   inspectRawStoredPurchaseBills(businessId: string): StoredPurchaseBillRecord[];
+  inspectRawBlobs(businessId: string): Promise<StoredBlobRecord[]>;
 }

@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
   Check,
   CheckCircle2,
+  Keyboard,
   Mic,
   MicOff,
   Minus,
@@ -28,15 +29,29 @@ import {
   parseVoiceUtterance,
   parseVoiceWithOptionalFallback,
 } from '../../utils/voiceParser';
+import {
+  applyDictationCandidatePick,
+  applyDictationQtyEdit,
+  createDebouncedDictationParser,
+  DEFAULT_DICTATION_DEBOUNCE_MS,
+  DICTATION_PLACEHOLDER,
+  getConfirmedDictationEntries,
+  getDictationChipKind,
+  getDictationChipLabel,
+} from '../../utils/voiceDictation';
+import type { WebSpeechController } from '../../utils/webSpeechLoader';
 
 interface VoiceBillingModalProps {
   isOpen: boolean;
+  businessId?: string;
   products: Product[];
   customers: Customer[];
   cart: CartItem[];
   summary: BillSummary;
   hybridCondition: HybridOperatingCondition;
   voiceGeminiFallbackEnabled?: boolean;
+  /** Optional in-app Web Speech API mic (default OFF — loaded dynamically only when enabled). */
+  webSpeechMicEnabled?: boolean;
   confirmLabel?: string;
   onAddItemsToCart: (entries: { product: Product; qty: number }[]) => void;
   onSetCartItemQty: (productId: string, qty: number) => void;
@@ -48,32 +63,13 @@ interface VoiceBillingModalProps {
   onClose: () => void;
 }
 
-interface SpeechRecognitionAlternativeLike {
-  transcript: string;
-}
-interface SpeechRecognitionResultLike {
-  0: SpeechRecognitionAlternativeLike;
-}
-interface SpeechRecognitionEventLike {
-  results: ArrayLike<SpeechRecognitionResultLike>;
-}
-interface SpeechRecognitionErrorEventLike {
-  error: string;
-}
-interface SpeechRecognitionInstanceLike {
-  lang: string;
-  interimResults: boolean;
-  maxAlternatives: number;
-  onstart: (() => void) | null;
-  onresult: ((e: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((e: SpeechRecognitionErrorEventLike) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-}
-
 const SAMPLE_PHRASES: { label: string; langTag: string; phrase: string; testId: string }[] = [
+  {
+    label: 'Demo: Laptop & CCTV',
+    langTag: 'English',
+    phrase: 'laptop 2 cctv 3',
+    testId: 'voice-sample-laptop-cctv',
+  },
   {
     label: 'Demo: No Commas',
     langTag: 'Tanglish',
@@ -87,22 +83,10 @@ const SAMPLE_PHRASES: { label: string; langTag: string; phrase: string; testId: 
     testId: 'voice-sample-tanglish',
   },
   {
-    label: 'Demo: Prefix Qty',
-    langTag: 'English',
-    phrase: '2 laptop 3 cctv',
-    testId: 'voice-sample-prefix-qty',
-  },
-  {
     label: 'Demo: Tamil',
     langTag: 'Tamil',
     phrase: 'oru printer',
     testId: 'voice-sample-oru-printer',
-  },
-  {
-    label: 'Demo: Tamil Qty',
-    langTag: 'Tamil',
-    phrase: 'இந்த product quantity மூன்று',
-    testId: 'voice-sample-tamil-qty',
   },
   {
     label: 'Demo: Unknown',
@@ -118,23 +102,16 @@ const SAMPLE_PHRASES: { label: string; langTag: string; phrase: string; testId: 
   },
 ];
 
-function getSpeechRecognitionCtor(): (new () => SpeechRecognitionInstanceLike) | null {
-  if (typeof window === 'undefined') return null;
-  const w = window as unknown as {
-    SpeechRecognition?: new () => SpeechRecognitionInstanceLike;
-    webkitSpeechRecognition?: new () => SpeechRecognitionInstanceLike;
-  };
-  return w.SpeechRecognition || w.webkitSpeechRecognition || null;
-}
-
 export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
   isOpen,
+  businessId = 'biz-ks-electronics',
   products,
   customers,
   cart,
   summary,
   hybridCondition,
   voiceGeminiFallbackEnabled = false,
+  webSpeechMicEnabled = false,
   confirmLabel,
   onAddItemsToCart,
   onSetCartItemQty,
@@ -148,6 +125,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
   const [uiState, setUiState] = useState<VoiceUiState>('Ready to Listen');
   const [langMode, setLangMode] = useState<VoiceLanguageMode>('en-IN');
   const [transcript, setTranscript] = useState('');
+  const [isDebouncing, setIsDebouncing] = useState(false);
   const [parseResult, setParseResult] = useState<VoiceParseResult | null>(null);
   const [draftLines, setDraftLines] = useState<VoiceMatchedLine[]>([]);
   const [inlineSearchByLine, setInlineSearchByLine] = useState<Record<string, string>>({});
@@ -155,11 +133,14 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
   const [selectedCommandProduct, setSelectedCommandProduct] = useState<Product | null>(null);
   const [manualSearch, setManualSearch] = useState('');
   const [errorDetail, setErrorDetail] = useState('');
+  const [fallbackNotice, setFallbackNotice] = useState('');
   const [addedFeedback, setAddedFeedback] = useState('');
   const [fallbackBusy, setFallbackBusy] = useState(false);
+  const [loadingWebSpeech, setLoadingWebSpeech] = useState(false);
 
-  const recognitionRef = useRef<SpeechRecognitionInstanceLike | null>(null);
-  const speechApiAvailable = useMemo(() => Boolean(getSpeechRecognitionCtor()), []);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const speechControllerRef = useRef<WebSpeechController | null>(null);
+  const fallbackRequestIdRef = useRef(0);
 
   const lastCartProduct = useMemo(() => {
     if (cart.length === 0) return null;
@@ -182,217 +163,300 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
       .slice(0, 8);
   }, [manualSearch, products]);
 
-  useEffect(() => {
-    if (!isOpen) {
-      recognitionRef.current?.abort();
-      recognitionRef.current = null;
-      return;
-    }
-    const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', handleEsc);
-    return () => {
-      window.removeEventListener('keydown', handleEsc);
-      recognitionRef.current?.abort();
-      recognitionRef.current = null;
-    };
-  }, [isOpen, onClose]);
-
-  if (!isOpen) return null;
-
   const isOfflineEnv =
     hybridCondition === 'OFFLINE_INDEPENDENT' ||
     (typeof navigator !== 'undefined' && !navigator.onLine);
 
-  const resetVoiceSession = () => {
-    recognitionRef.current?.abort();
-    recognitionRef.current = null;
-    setTranscript('');
+  const focusDictationBox = useCallback(() => {
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+  }, []);
+
+  const clearParsedPreview = useCallback(() => {
+    fallbackRequestIdRef.current += 1;
+    setIsDebouncing(false);
     setParseResult(null);
     setDraftLines([]);
     setInlineSearchByLine({});
     setCommandQtyInput('');
     setSelectedCommandProduct(null);
     setErrorDetail('');
-    setAddedFeedback('');
+    setFallbackNotice('');
+    setFallbackBusy(false);
     setUiState('Ready to Listen');
-  };
+  }, []);
 
-  const applyParsedResult = (result: VoiceParseResult) => {
-    setParseResult(result);
-
-    if (result.commandType === 'CLEAR_VOICE_INPUT') {
-      resetVoiceSession();
-      return;
-    }
-
-    if (result.commandType === 'SHOW_BILL_TOTAL') {
-      setUiState('Speech Recognized');
-      return;
-    }
-
-    if (result.commandType === 'ADD_ITEMS') {
-      setDraftLines(result.items);
-      const initSearch: Record<string, string> = {};
-      for (const item of result.items) {
-        if (item.status === 'unknown') {
-          initSearch[item.id] = item.extractedProductText;
-        }
-      }
-      setInlineSearchByLine(initSearch);
-
-      const hasAmbiguous = result.items.some((i) => i.status === 'ambiguous');
-      const allUnknown =
-        result.items.length > 0 && result.items.every((i) => i.status === 'unknown');
-
-      if (allUnknown) {
-        setUiState('Unknown Product');
-      } else if (hasAmbiguous) {
-        setUiState('Ambiguous Product');
-      } else {
-        setUiState('Product Preview');
-      }
-      return;
-    }
-
-    if (
-      result.commandType === 'SET_ITEM_QTY' ||
-      result.commandType === 'INCREASE_QTY' ||
-      result.commandType === 'DECREASE_QTY' ||
-      result.commandType === 'REMOVE_SELECTED_ITEM'
-    ) {
-      setSelectedCommandProduct(result.targetProduct ?? null);
-      setCommandQtyInput(
-        result.quantityDeltaOrValue !== undefined && result.quantityDeltaOrValue !== null
-          ? String(result.quantityDeltaOrValue)
-          : '',
-      );
-      if (!result.targetProduct && (result.targetCandidates?.length ?? 0) > 1) {
-        setUiState('Ambiguous Product');
-      } else if (!result.targetProduct && result.targetQuery) {
-        setUiState('Unknown Product');
-      } else {
-        setUiState('Confirmation Required');
-      }
-      return;
-    }
-
-    if (result.requiresConfirmation) {
-      setUiState('Confirmation Required');
-      return;
-    }
-
-    setUiState('Recognition Failed');
-    setErrorDetail('Could not understand that command. Cart was not modified.');
-  };
-
-  const evaluateTranscript = (spokenText: string) => {
-    const clean = spokenText.trim();
-    if (!clean) {
-      setUiState('Recognition Failed');
-      setErrorDetail('No speech words were captured. Cart was not modified.');
-      return;
-    }
-
-    setTranscript(clean);
-    setErrorDetail('');
+  const resetVoiceSession = useCallback(() => {
+    speechControllerRef.current?.abort();
+    speechControllerRef.current = null;
+    debouncedParserRef.current?.cancel();
+    setTranscript('');
     setAddedFeedback('');
-    setUiState('Matching Products');
+    clearParsedPreview();
+    focusDictationBox();
+  }, [clearParsedPreview, focusDictationBox]);
 
-    const localResult = parseVoiceUtterance({
-      transcript: clean,
-      products,
-      customers,
-      selectedProduct: lastCartProduct,
-    });
-    applyParsedResult(localResult);
+  const applyParsedResult = useCallback(
+    (result: VoiceParseResult) => {
+      setParseResult(result);
 
-    // Optional Gemini fallback ONLY when explicitly enabled in Admin Settings (OFF by default)
-    if (
-      voiceGeminiFallbackEnabled &&
-      !isOfflineEnv &&
-      localResult.commandType === 'ADD_ITEMS' &&
-      localResult.items.some((i) => i.status === 'unknown')
-    ) {
-      setFallbackBusy(true);
-      void parseVoiceWithOptionalFallback({
+      if (result.commandType === 'CLEAR_VOICE_INPUT') {
+        resetVoiceSession();
+        return;
+      }
+
+      if (result.commandType === 'SHOW_BILL_TOTAL') {
+        setUiState('Speech Recognized');
+        return;
+      }
+
+      if (result.commandType === 'ADD_ITEMS') {
+        setDraftLines(result.items);
+        const initSearch: Record<string, string> = {};
+        for (const item of result.items) {
+          if (item.status === 'unknown') {
+            initSearch[item.id] = item.extractedProductText;
+          }
+        }
+        setInlineSearchByLine(initSearch);
+
+        const hasAmbiguous = result.items.some((i) => i.status === 'ambiguous');
+        const allUnknown =
+          result.items.length > 0 && result.items.every((i) => i.status === 'unknown');
+
+        if (allUnknown) {
+          setUiState('Unknown Product');
+        } else if (hasAmbiguous) {
+          setUiState('Ambiguous Product');
+        } else {
+          setUiState('Product Preview');
+        }
+        return;
+      }
+
+      if (
+        result.commandType === 'SET_ITEM_QTY' ||
+        result.commandType === 'INCREASE_QTY' ||
+        result.commandType === 'DECREASE_QTY' ||
+        result.commandType === 'REMOVE_SELECTED_ITEM'
+      ) {
+        setSelectedCommandProduct(result.targetProduct ?? null);
+        setCommandQtyInput(
+          result.quantityDeltaOrValue !== undefined && result.quantityDeltaOrValue !== null
+            ? String(result.quantityDeltaOrValue)
+            : '',
+        );
+        if (!result.targetProduct && (result.targetCandidates?.length ?? 0) > 1) {
+          setUiState('Ambiguous Product');
+        } else if (!result.targetProduct && result.targetQuery) {
+          setUiState('Unknown Product');
+        } else {
+          setUiState('Confirmation Required');
+        }
+        return;
+      }
+
+      if (result.requiresConfirmation) {
+        setUiState('Confirmation Required');
+        return;
+      }
+
+      setUiState('Recognition Failed');
+      setErrorDetail('Could not understand that phrase. Cart was not modified.');
+    },
+    [resetVoiceSession],
+  );
+
+  const evaluateTranscript = useCallback(
+    (spokenText: string, options?: { syncInput?: boolean }) => {
+      const clean = spokenText.trim();
+      setIsDebouncing(false);
+
+      if (options?.syncInput) {
+        setTranscript(clean);
+      }
+
+      if (!clean) {
+        clearParsedPreview();
+        return;
+      }
+
+      setErrorDetail('');
+      setAddedFeedback('');
+      setUiState('Matching Products');
+
+      const localResult = parseVoiceUtterance({
         transcript: clean,
         products,
         customers,
         selectedProduct: lastCartProduct,
-        fallbackEnabled: true,
-        fallbackProvider: new GeminiVoiceFallbackProvider(),
-      })
-        .then((enhanced) => {
-          applyParsedResult(enhanced);
+      });
+      applyParsedResult(localResult);
+
+      // Optional Gemini fallback ONLY when explicitly enabled in Admin Settings (OFF by default)
+      setFallbackNotice('');
+      if (
+        voiceGeminiFallbackEnabled &&
+        !isOfflineEnv &&
+        localResult.commandType === 'ADD_ITEMS' &&
+        localResult.items.some((i) => i.status === 'unknown')
+      ) {
+        const reqId = ++fallbackRequestIdRef.current;
+        setFallbackBusy(true);
+        void parseVoiceWithOptionalFallback({
+          transcript: clean,
+          products,
+          customers,
+          selectedProduct: lastCartProduct,
+          fallbackEnabled: true,
+          fallbackProvider: new GeminiVoiceFallbackProvider({ businessId }),
+          onFallbackError: (err) => {
+            if (fallbackRequestIdRef.current === reqId) {
+              setFallbackNotice(err.message);
+            }
+          },
         })
-        .finally(() => setFallbackBusy(false));
-    }
-  };
+          .then((enhanced) => {
+            if (fallbackRequestIdRef.current === reqId) {
+              applyParsedResult(enhanced);
+            }
+          })
+          .finally(() => {
+            if (fallbackRequestIdRef.current === reqId) {
+              setFallbackBusy(false);
+            }
+          });
+      }
+    },
+    [
+      applyParsedResult,
+      businessId,
+      clearParsedPreview,
+      customers,
+      isOfflineEnv,
+      lastCartProduct,
+      products,
+      voiceGeminiFallbackEnabled,
+    ],
+  );
 
-  const handleStartMicrophone = () => {
-    setErrorDetail('');
-    setAddedFeedback('');
+  const evaluateRef = useRef(evaluateTranscript);
+  evaluateRef.current = evaluateTranscript;
+  const clearPreviewRef = useRef(clearParsedPreview);
+  clearPreviewRef.current = clearParsedPreview;
 
-    const Ctor = getSpeechRecognitionCtor();
-    if (!Ctor) {
-      setUiState('Recognition Failed');
-      setErrorDetail(
-        'This browser does not support Web Speech API voice capture. Type or dictate into the text box below instead.',
-      );
+  const debouncedParserRef = useRef<ReturnType<typeof createDebouncedDictationParser> | null>(null);
+  if (!debouncedParserRef.current) {
+    debouncedParserRef.current = createDebouncedDictationParser({
+      delayMs: DEFAULT_DICTATION_DEBOUNCE_MS,
+      onParse: (clean) => evaluateRef.current(clean),
+      onClear: () => clearPreviewRef.current(),
+    });
+  }
+
+  // Auto-focus the dictation textarea whenever the modal opens & clean up on close
+  useEffect(() => {
+    if (!isOpen) {
+      speechControllerRef.current?.abort();
+      speechControllerRef.current = null;
+      debouncedParserRef.current?.cancel();
+      setIsDebouncing(false);
       return;
     }
 
+    focusDictationBox();
+    const fallbackFocusTimer = window.setTimeout(() => {
+      textareaRef.current?.focus();
+    }, 40);
+
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      window.clearTimeout(fallbackFocusTimer);
+      window.removeEventListener('keydown', handleEsc);
+      speechControllerRef.current?.abort();
+      speechControllerRef.current = null;
+      debouncedParserRef.current?.cancel();
+    };
+  }, [isOpen, onClose, focusDictationBox]);
+
+  if (!isOpen) return null;
+
+  const handleDictationChange = (nextValue: string) => {
+    setTranscript(nextValue);
+    setAddedFeedback('');
+    setErrorDetail('');
+    if (!nextValue.trim()) {
+      setIsDebouncing(false);
+      debouncedParserRef.current?.cancel();
+      clearParsedPreview();
+      return;
+    }
+    setIsDebouncing(true);
+    debouncedParserRef.current?.schedule(nextValue);
+  };
+
+  const handleDictationKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      setIsDebouncing(false);
+      debouncedParserRef.current?.flushNow(transcript);
+    }
+  };
+
+  const handleTriggerPhrase = (phrase: string) => {
+    setTranscript(phrase);
+    setIsDebouncing(false);
+    debouncedParserRef.current?.flushNow(phrase);
+    focusDictationBox();
+  };
+
+  // Optional in-app Web Speech API mic — loaded strictly via dynamic import() ONLY when enabled
+  const handleStartMicrophone = async () => {
+    if (!webSpeechMicEnabled) return;
+    setErrorDetail('');
+    setAddedFeedback('');
+    setLoadingWebSpeech(true);
+
     try {
-      recognitionRef.current?.abort();
-      const rec = new Ctor();
-      rec.lang = langMode;
-      rec.interimResults = false;
-      rec.maxAlternatives = 1;
-
-      rec.onstart = () => {
-        setUiState('Listening');
-      };
-      rec.onresult = (event) => {
-        const text = event.results?.[0]?.[0]?.transcript || '';
-        if (text.trim()) {
-          evaluateTranscript(text);
-        } else {
-          setUiState('Recognition Failed');
-          setErrorDetail('Speech was unclear. Please try again or type into the box below.');
-        }
-      };
-      rec.onerror = (event) => {
-        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+      const { startWebSpeechCapture } = await import('../../utils/webSpeechLoader');
+      speechControllerRef.current?.abort();
+      const controller = startWebSpeechCapture({
+        lang: langMode,
+        onStart: () => setUiState('Listening'),
+        onResult: (spoken) => {
+          setTranscript(spoken);
+          evaluateTranscript(spoken, { syncInput: true });
+        },
+        onPermissionDenied: (message) => {
           setUiState('Microphone Permission Denied');
-          setErrorDetail(
-            'Microphone access was denied by the browser. Allow microphone permission in browser settings or use the text box below.',
-          );
-        } else {
+          setErrorDetail(message);
+        },
+        onError: (message) => {
           setUiState('Recognition Failed');
-          setErrorDetail(
-            event.error === 'network'
-              ? 'Speech recognition service unavailable offline. Type items into the text box or use manual search below.'
-              : `Speech recognition stopped (${event.error}). Cart was not modified.`,
-          );
-        }
-      };
-      rec.onend = () => {
-        setUiState((prev) => (prev === 'Listening' ? 'Ready to Listen' : prev));
-      };
-
-      recognitionRef.current = rec;
-      rec.start();
-      setUiState('Listening');
+          setErrorDetail(message);
+        },
+        onEnd: () => {
+          setUiState((prev) => (prev === 'Listening' ? 'Ready to Listen' : prev));
+        },
+      });
+      speechControllerRef.current = controller;
+      if (controller) {
+        setUiState('Listening');
+      }
     } catch {
       setUiState('Recognition Failed');
-      setErrorDetail('Unable to start microphone capture. Cart was not modified.');
+      setErrorDetail('Unable to load optional browser speech capture. Use your keyboard mic instead.');
+    } finally {
+      setLoadingWebSpeech(false);
     }
   };
 
   const handleStopMicrophone = () => {
-    recognitionRef.current?.stop();
+    speechControllerRef.current?.stop();
     if (uiState === 'Listening') {
       setUiState('Ready to Listen');
     }
@@ -400,16 +464,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
 
   const handleSelectCandidateForLine = (lineId: string, product: Product) => {
     setDraftLines((prev) => {
-      const next = prev.map((line) =>
-        line.id === lineId
-          ? {
-              ...line,
-              matchedProduct: product,
-              quantity: line.quantity && line.quantity > 0 ? line.quantity : 1,
-              status: 'matched' as const,
-            }
-          : line,
-      );
+      const next = applyDictationCandidatePick(prev, lineId, product);
       const stillAmbiguous = next.some((l) => l.status === 'ambiguous');
       const allUnknown = next.length > 0 && next.every((l) => l.status === 'unknown');
       if (!stillAmbiguous && !allUnknown) {
@@ -420,22 +475,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
   };
 
   const handleUpdateLineQty = (lineId: string, nextQty: number | null) => {
-    setDraftLines((prev) =>
-      prev.map((line) => {
-        if (line.id !== lineId) return line;
-        const validQty = nextQty !== null && nextQty > 0 ? nextQty : null;
-        return {
-          ...line,
-          quantity: validQty,
-          status:
-            line.matchedProduct && validQty !== null
-              ? 'matched'
-              : line.matchedProduct
-                ? 'needs_qty'
-                : line.status,
-        };
-      }),
-    );
+    setDraftLines((prev) => applyDictationQtyEdit(prev, lineId, nextQty));
   };
 
   const handleRemoveDraftLine = (lineId: string) => {
@@ -469,21 +509,14 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
     setUiState('Product Preview');
   };
 
-  const confirmableLines = draftLines.filter(
-    (l) => l.status === 'matched' && l.matchedProduct && l.quantity && l.quantity > 0,
-  );
-  const unresolvedLineCount = draftLines.length - confirmableLines.length;
+  const confirmedEntries = getConfirmedDictationEntries(draftLines);
+  const unresolvedLineCount = draftLines.length - confirmedEntries.length;
 
   const handleConfirmAddToCart = () => {
-    if (confirmableLines.length === 0) return;
-    onAddItemsToCart(
-      confirmableLines.map((l) => ({
-        product: l.matchedProduct!,
-        qty: l.quantity!,
-      })),
-    );
-    const labelList = confirmableLines
-      .map((l) => `${l.matchedProduct!.shortName} × ${l.quantity}`)
+    if (confirmedEntries.length === 0) return;
+    onAddItemsToCart(confirmedEntries);
+    const labelList = confirmedEntries
+      .map((entry) => `${entry.product.shortName} × ${entry.qty}`)
       .join(', ');
     setAddedFeedback(`Added: ${labelList}`);
     setDraftLines([]);
@@ -587,7 +620,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2 id="voice-billing-title" className="text-sm sm:text-base font-bold text-slate-900">
-                Voice Billing / குரல் பில்லிங் (Tamil · English · Tanglish)
+                Voice Dictation / குரல் உள்ளீடு (Tamil · English · Tanglish)
               </h2>
               <span
                 data-testid="voice-ui-state"
@@ -615,8 +648,8 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
               )}
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Speak multiple items naturally without commas (e.g. &ldquo;samsung 4gb ram 2 cctv 3&rdquo;
-              or &ldquo;router rendu keyboard moonu&rdquo;). Always confirms before adding.
+              Works with Gboard &amp; iOS keyboard mic in Tamil or English — live-parses as you
+              speak and always asks to confirm before adding.
             </p>
           </div>
           <button
@@ -631,21 +664,6 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
 
         {/* Scrollable Body */}
         <div className="p-4 overflow-y-auto ks-scroll-y space-y-4 flex-1">
-          {/* Browser Speech Support Fallback Notice */}
-          {!speechApiAvailable && (
-            <div
-              data-testid="voice-unsupported-browser-notice"
-              className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 flex items-start gap-2"
-            >
-              <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
-              <div>
-                <span className="font-bold">Browser Speech Recognition Unavailable: </span>
-                This browser does not expose the Web Speech API. Type or paste spoken items directly
-                in the text box below (supports Tamil, Tanglish, and English without commas).
-              </div>
-            </div>
-          )}
-
           {/* Offline Notice */}
           {isOfflineEnv && (
             <div
@@ -654,122 +672,148 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
             >
               <WifiOff className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
               <div>
-                <span className="font-bold">Offline Mode: </span>
-                On-device matching works offline. Live browser mic speech may require internet or
-                installed speech packs — text input below always works offline.
+                <span className="font-bold">Offline Ready: </span>
+                On-device matching and keyboard dictation text parsing work 100% offline.
               </div>
             </div>
           )}
 
-          {/* Primary Microphone Capture Bar + Language Selector */}
-          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+          {/* Text-First Keyboard Dictation Composer */}
+          <div className="rounded-xl border border-blue-200 bg-slate-50/80 p-3.5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  data-testid="voice-mic-toggle-btn"
-                  onClick={uiState === 'Listening' ? handleStopMicrophone : handleStartMicrophone}
-                  className={`h-10 px-4 rounded-xl text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer ${
-                    uiState === 'Listening'
-                      ? 'bg-red-600 hover:bg-red-700 text-white'
-                      : 'bg-blue-700 hover:bg-blue-800 text-white'
-                  }`}
-                >
-                  {uiState === 'Listening' ? (
-                    <>
-                      <MicOff className="w-4 h-4" aria-hidden="true" />
-                      <span>Stop Listening</span>
-                    </>
-                  ) : (
-                    <>
-                      <Mic className="w-4 h-4" aria-hidden="true" />
-                      <span>Start Voice Capture</span>
-                    </>
-                  )}
-                </button>
-
-                <div className="inline-flex items-center gap-1 p-1 bg-white border border-slate-200 rounded-lg">
-                  <button
-                    type="button"
-                    data-testid="voice-lang-en"
-                    onClick={() => setLangMode('en-IN')}
-                    className={`px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer ${
-                      langMode === 'en-IN'
-                        ? 'bg-slate-900 text-white'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    en-IN (English / Tanglish)
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="voice-lang-ta"
-                    onClick={() => setLangMode('ta-IN')}
-                    className={`px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer ${
-                      langMode === 'ta-IN'
-                        ? 'bg-slate-900 text-white'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    ta-IN (தமிழ்)
-                  </button>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                data-testid="voice-clear-btn"
-                onClick={resetVoiceSession}
-                className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold cursor-pointer"
+              <label
+                htmlFor="voice-transcript-input"
+                className="flex items-center gap-1.5 text-xs font-bold text-slate-900"
               >
-                Clear
-              </button>
+                <Keyboard className="w-4 h-4 text-blue-700 shrink-0" aria-hidden="true" />
+                <span>Dictate or Type Items / விசைப்பலகை மைக் மூலம் பேசவும்</span>
+              </label>
+              <span
+                data-testid="voice-live-parse-status"
+                className="text-[11px] font-medium text-slate-500"
+              >
+                {fallbackBusy
+                  ? 'Matching with AI fallback...'
+                  : isDebouncing
+                    ? 'Parsing live...'
+                    : 'Auto-parses live · Enter to match now'}
+              </span>
             </div>
 
-            {/* Recognized Text / Text-box Fallback Input */}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                evaluateTranscript(transcript);
-              }}
-              className="flex flex-col sm:flex-row gap-2"
-            >
-              <label htmlFor="voice-transcript-input" className="sr-only">
-                Recognized speech or typed phrase
-              </label>
-              <input
-                id="voice-transcript-input"
-                data-testid="voice-transcript-input"
-                type="text"
-                value={transcript}
-                onChange={(e) => setTranscript(e.target.value)}
-                placeholder='Speak or type e.g. "samsung 4gb ram 2 cctv 3" or "router rendu keyboard moonu"'
-                className="w-full sm:flex-1 min-h-[40px] py-2 px-3 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
-              />
-              <button
-                type="submit"
-                data-testid="voice-parse-btn"
-                className="h-10 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {fallbackBusy ? 'Matching...' : 'Match Speech'}
-              </button>
-            </form>
+            <textarea
+              ref={textareaRef}
+              id="voice-transcript-input"
+              data-testid="voice-transcript-input"
+              rows={3}
+              value={transcript}
+              onChange={(e) => handleDictationChange(e.target.value)}
+              onKeyDown={handleDictationKeyDown}
+              placeholder={DICTATION_PLACEHOLDER}
+              aria-describedby="voice-dictation-hint"
+              className="w-full min-h-[96px] p-3 rounded-xl border-2 border-blue-200 bg-white text-sm sm:text-base text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none resize-y leading-relaxed"
+            />
 
-            {/* Recognized Text Highlight Banner */}
-            {parseResult?.rawTranscript && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p id="voice-dictation-hint" className="text-[11px] text-slate-500">
+                {DICTATION_PLACEHOLDER} · Shift+Enter for new line
+              </p>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  data-testid="voice-clear-btn"
+                  onClick={resetVoiceSession}
+                  className="h-9 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold cursor-pointer"
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  data-testid="voice-parse-btn"
+                  onClick={() => {
+                    setIsDebouncing(false);
+                    debouncedParserRef.current?.flushNow(transcript);
+                  }}
+                  className="h-9 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                >
+                  {fallbackBusy ? 'Matching...' : 'Match Now'}
+                </button>
+              </div>
+            </div>
+
+            {/* Optional In-App Browser Web Speech Mic (Strictly OFF by default; lazy-loaded on click) */}
+            {webSpeechMicEnabled ? (
               <div
-                data-testid="voice-recognized-text-box"
-                className="rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-2 text-xs text-blue-950"
+                data-testid="voice-optional-webspeech-bar"
+                className="pt-2.5 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2"
               >
-                <span className="font-bold text-blue-800">Recognized Text: </span>
-                <span className="font-mono">&ldquo;{parseResult.rawTranscript}&rdquo;</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="voice-mic-toggle-btn"
+                    disabled={loadingWebSpeech}
+                    onClick={uiState === 'Listening' ? handleStopMicrophone : handleStartMicrophone}
+                    className={`h-9 px-3.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
+                      uiState === 'Listening'
+                        ? 'bg-red-600 hover:bg-red-700 text-white'
+                        : 'bg-blue-700 hover:bg-blue-800 text-white'
+                    }`}
+                  >
+                    {uiState === 'Listening' ? (
+                      <>
+                        <MicOff className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Stop Browser Mic</span>
+                      </>
+                    ) : (
+                      <>
+                        <Mic className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>{loadingWebSpeech ? 'Starting...' : 'In-App Browser Mic'}</span>
+                      </>
+                    )}
+                  </button>
+
+                  <div className="inline-flex items-center gap-1 p-0.5 bg-white border border-slate-200 rounded-lg">
+                    <button
+                      type="button"
+                      data-testid="voice-lang-en"
+                      onClick={() => setLangMode('en-IN')}
+                      className={`px-2 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${
+                        langMode === 'en-IN'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      en-IN
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="voice-lang-ta"
+                      onClick={() => setLangMode('ta-IN')}
+                      className={`px-2 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${
+                        langMode === 'ta-IN'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      ta-IN (தமிழ்)
+                    </button>
+                  </div>
+                </div>
+                <span className="text-[11px] text-slate-500">Optional browser Web Speech active</span>
+              </div>
+            ) : (
+              <div
+                data-testid="voice-webspeech-disabled-hint"
+                className="pt-2 border-t border-slate-200/80 text-[11px] text-slate-500"
+              >
+                Keyboard mic dictation works natively on Android (Gboard), iOS &amp; desktop. Optional
+                in-app browser mic can be enabled in <span className="font-semibold">Admin → Business Setup</span>.
               </div>
             )}
 
             {/* Demo Sample Phrases (Clearly labelled Demo) */}
-            <div>
+            <div className="pt-1">
               <div className="text-[11px] text-slate-500 mb-1.5">
-                Demo Voice Phrases (click to test multi-item, Tanglish, Tamil &amp; disambiguation):
+                Demo Phrases (click to preview live parsing):
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {SAMPLE_PHRASES.map((sp) => (
@@ -777,7 +821,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                     key={sp.testId}
                     type="button"
                     data-testid={sp.testId}
-                    onClick={() => evaluateTranscript(sp.phrase)}
+                    onClick={() => handleTriggerPhrase(sp.phrase)}
                     className="min-h-[28px] py-1 px-2.5 rounded-lg border border-slate-200 bg-white hover:border-blue-400 hover:bg-blue-50 text-[11px] font-medium text-slate-700 text-left cursor-pointer"
                   >
                     <span className="font-semibold text-slate-900">{sp.label}:</span>{' '}
@@ -787,6 +831,21 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
               </div>
             </div>
           </div>
+
+          {/* AI Voice Fallback 401 / 429 Notice */}
+          {fallbackNotice && (
+            <div
+              role="alert"
+              data-testid="voice-fallback-notice"
+              className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 flex items-start gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+              <div>
+                <span className="font-bold">AI Fallback Notice: </span>
+                <span>{fallbackNotice}</span>
+              </div>
+            </div>
+          )}
 
           {/* Error Panel */}
           {(uiState === 'Microphone Permission Denied' || uiState === 'Recognition Failed') && (
@@ -818,7 +877,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                   onClick={resetVoiceSession}
                   className="h-8 px-3 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-900 font-semibold cursor-pointer"
                 >
-                  Speak Next
+                  Dictate Next
                 </button>
                 <button
                   type="button"
@@ -871,7 +930,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
                   <span className="rounded bg-emerald-100 text-emerald-800 px-2 py-0.5">
-                    {confirmableLines.length} matched
+                    {confirmedEntries.length} matched
                   </span>
                   {unresolvedLineCount > 0 && (
                     <span className="rounded bg-amber-100 text-amber-900 px-2 py-0.5">
@@ -883,18 +942,12 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
 
               <div className="divide-y divide-slate-100">
                 {draftLines.map((line) => {
-                  const chipLabel =
-                    line.status === 'matched'
-                      ? 'Matched'
-                      : line.status === 'ambiguous'
-                        ? 'Pick one'
-                        : line.status === 'needs_qty'
-                          ? 'Set qty'
-                          : 'Not found';
+                  const chipKind = getDictationChipKind(line);
+                  const chipLabel = getDictationChipLabel(line);
                   const chipClass =
-                    line.status === 'matched'
+                    chipKind === 'matched'
                       ? 'bg-emerald-100 text-emerald-800'
-                      : line.status === 'ambiguous' || line.status === 'needs_qty'
+                      : chipKind === 'pick_one' || chipKind === 'set_qty'
                         ? 'bg-amber-100 text-amber-900'
                         : 'bg-rose-100 text-rose-800';
 
@@ -945,7 +998,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                           </div>
 
                           <div className="text-[11px] text-slate-500 font-mono mt-1">
-                            Spoken: &ldquo;{line.rawPhrase}&rdquo;
+                            Input: &ldquo;{line.rawPhrase}&rdquo;
                             {line.matchedProduct && (
                               <>
                                 {' '}
@@ -1083,7 +1136,8 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
 
               <div className="px-3.5 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] text-slate-600">
-                  Only matched items with valid quantity will be added.
+                  Nothing is added until you click confirm. Only matched items with valid quantity
+                  will be added.
                 </span>
                 <div className="flex items-center gap-2">
                   <button
@@ -1096,15 +1150,15 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                   <button
                     type="button"
                     data-testid="voice-confirm-add-btn"
-                    disabled={confirmableLines.length === 0}
+                    disabled={confirmedEntries.length === 0}
                     onClick={handleConfirmAddToCart}
                     className="h-9 px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                   >
                     <Check className="w-3.5 h-3.5" aria-hidden="true" />
                     <span>
                       {confirmLabel
-                        ? `${confirmLabel} (${confirmableLines.length})`
-                        : `Add all confirmed (${confirmableLines.length})`}
+                        ? `${confirmLabel} (${confirmedEntries.length})`
+                        : `Add all confirmed (${confirmedEntries.length})`}
                     </span>
                   </button>
                 </div>

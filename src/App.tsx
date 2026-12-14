@@ -20,6 +20,7 @@ import { NormalBillingView } from './components/NormalBillingView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ReceiptModal } from './components/ReceiptModal';
 import { ScanBillingView } from './components/ScanBillingView';
+import { StorageErrorModal } from './components/StorageErrorModal';
 import { TouchBillingView } from './components/TouchBillingView';
 import { WorkspaceShell, WorkspaceView } from './components/WorkspaceShell';
 import { AdminSettingsPanel } from './components/admin/AdminSettingsPanel';
@@ -27,7 +28,7 @@ import { DirectoryModule } from './components/directory/DirectoryModule';
 import { HybridSyncWorkspace } from './components/hybrid/HybridSyncWorkspace';
 import { InventoryModule } from './components/inventory/InventoryModule';
 import { VoiceBillingModal } from './components/voice/VoiceBillingModal';
-import { AdminSettingsStore } from './types/adminSettings';
+import { AdminSettingsStore, AdminSettingsTab } from './types/adminSettings';
 import {
   CASH_BILL_CUSTOMER,
   CATEGORIES,
@@ -40,6 +41,7 @@ import {
   createInitialCustomerRecords,
 } from './data/sampleModules';
 import { ksBillingRepository } from './repositories/localBillingRepository';
+import { StoragePersistenceError } from './repositories/types';
 import {
   BillDiscount,
   BillingMode,
@@ -95,6 +97,16 @@ import {
   linkCustomerAndVendor,
   unlinkCustomerAndVendor,
 } from './utils/directoryLogic';
+import {
+  DesktopShortcutsMap,
+  ShortcutActionId,
+  formatShortcutCombo,
+  isDesktopKeyboardDevice,
+  isEditableElement,
+  loadDesktopShortcuts,
+  matchDesktopShortcutEvent,
+  saveDesktopShortcuts,
+} from './utils/desktopShortcuts';
 import {
   createInitialHybridState,
   deriveHybridStatus,
@@ -254,8 +266,39 @@ export default function App() {
     ksBillingRepository.listInvoices(activeBusinessConfig.businessId),
   );
   const [invoiceSeq, setInvoiceSeq] = useState<number>(() =>
-    Math.max(3, ksBillingRepository.listInvoices(activeBusinessConfig.businessId).length + 1),
+    ksBillingRepository.getInvoiceCounter(activeBusinessConfig.businessId),
   );
+
+  // Blocking storage error state — never swallow IndexedDB write failures
+  const [storageError, setStorageError] = useState<StoragePersistenceError | null>(() =>
+    ksBillingRepository.getLastStorageError(),
+  );
+  const [adminInitialTab, setAdminInitialTab] = useState<AdminSettingsTab>('templates');
+  const [desktopShortcuts, setDesktopShortcuts] = useState<DesktopShortcutsMap>(() =>
+    loadDesktopShortcuts(),
+  );
+
+  const handleChangeDesktopShortcuts = useCallback((next: DesktopShortcutsMap) => {
+    setDesktopShortcuts(next);
+    saveDesktopShortcuts(next);
+  }, []);
+
+  const isMacPlatform = useMemo(
+    () =>
+      typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || ''),
+    [],
+  );
+
+  const desktopShortcutHints = useMemo<Partial<Record<ShortcutActionId, string>>>(() => {
+    return {
+      focusSearch: formatShortcutCombo(desktopShortcuts.focusSearch, isMacPlatform),
+      openCustomer: formatShortcutCombo(desktopShortcuts.openCustomer, isMacPlatform),
+      holdBill: formatShortcutCombo(desktopShortcuts.holdBill, isMacPlatform),
+      openPayment: formatShortcutCombo(desktopShortcuts.openPayment, isMacPlatform),
+      openRecentHeld: formatShortcutCombo(desktopShortcuts.openRecentHeld, isMacPlatform),
+      cycleMode: formatShortcutCombo(desktopShortcuts.cycleMode, isMacPlatform),
+    };
+  }, [desktopShortcuts, isMacPlatform]);
 
   // Negative stock warning banner (shown visibly when restaurant/negative-stock-enabled sale pushes stock < 0)
   const [negativeStockBanner, setNegativeStockBanner] = useState<string[]>([]);
@@ -290,6 +333,7 @@ export default function App() {
     const vendors = ksBillingRepository.listVendors(targetBusinessId);
     const vLedger = ksBillingRepository.listVendorLedger(targetBusinessId);
     const ocrQueue = ksBillingRepository.listOfflineOcrQueue(targetBusinessId);
+    const counter = ksBillingRepository.getInvoiceCounter(targetBusinessId);
     setManagedProducts(items);
     setStockMovements(movements);
     setRecentBills(invoices);
@@ -299,8 +343,48 @@ export default function App() {
     setVendorRecords(vendors);
     setVendorLedger(vLedger);
     setOfflineOcrQueue(ocrQueue);
-    setInvoiceSeq(Math.max(1, invoices.length + 1));
+    setInvoiceSeq(counter);
     setNegativeStockBanner([]);
+  }, []);
+
+  const reloadAllFromRepository = useCallback(() => {
+    const nextAdmin = ksBillingRepository.getAdminSettings();
+    setAdminSettings(nextAdmin);
+    loadBusinessScopedData(nextAdmin.activeBusinessId);
+  }, [loadBusinessScopedData]);
+
+  // Hydrate from IndexedDB (Dexie) on startup + subscribe to storage failures
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = ksBillingRepository.subscribeStorageError((err) => {
+      if (active) setStorageError(err);
+    });
+    void ksBillingRepository
+      .init()
+      .then(() => {
+        if (!active) return;
+        reloadAllFromRepository();
+      })
+      .catch(() => {
+        // Error already surfaced via subscribeStorageError -> blocking StorageErrorModal
+      });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [reloadAllFromRepository]);
+
+  const handleExportEmergencyBackup = useCallback(async () => {
+    const json = await ksBillingRepository.exportBackupJson();
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ks-billing-emergency-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   }, []);
 
   const handleSaveAdminSettings = useCallback(
@@ -551,28 +635,70 @@ export default function App() {
     [activeBusinessId, showToast],
   );
 
-  // Global POS keyboard shortcuts (F2 Search, F4 Customer, F8 Hold, F9 Pay) — active only in billing view
+  // Custom desktop keyboard shortcuts (Alt+S/C/H/P/R/M + "/") — desktop/keyboard devices only
   useEffect(() => {
     if (activeView !== 'billing') return;
+    const anyModalOpen =
+      customerModalOpen ||
+      checkoutOpen ||
+      billsDrawerOpen ||
+      Boolean(activeReceipt) ||
+      voiceModalOpen ||
+      mobileCartOpen ||
+      Boolean(storageError);
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'F2') {
-        e.preventDefault();
+      if (!isDesktopKeyboardDevice()) return;
+
+      const action = matchDesktopShortcutEvent({
+        event: e,
+        shortcuts: desktopShortcuts,
+        modalOpen: anyModalOpen,
+        isEditableTarget: isEditableElement(e.target),
+      });
+
+      if (!action) return;
+      e.preventDefault();
+
+      if (action === 'focusSearch') {
         setMode('normal');
-        window.setTimeout(() => normalSearchRef.current?.focus(), 40);
-      } else if (e.key === 'F4') {
-        e.preventDefault();
+        window.setTimeout(() => {
+          const el = normalSearchRef.current;
+          if (el) {
+            el.focus();
+            el.select();
+          }
+        }, 30);
+      } else if (action === 'openCustomer') {
         setCustomerModalOpen(true);
-      } else if (e.key === 'F8') {
-        e.preventDefault();
+      } else if (action === 'holdBill') {
         if (cart.length > 0) handleHoldBill();
-      } else if (e.key === 'F9') {
-        e.preventDefault();
+      } else if (action === 'openPayment') {
         if (cart.length > 0) setCheckoutOpen(true);
+      } else if (action === 'openRecentHeld') {
+        setBillsDrawerTab('recent');
+        setBillsDrawerOpen(true);
+      } else if (action === 'cycleMode') {
+        const order: BillingMode[] = ['touch', 'machine', 'normal', 'scan'];
+        setMode((curr) => order[(order.indexOf(curr) + 1) % order.length]);
       }
     };
+
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeView, cart.length, handleHoldBill]);
+  }, [
+    activeView,
+    activeReceipt,
+    billsDrawerOpen,
+    cart.length,
+    checkoutOpen,
+    customerModalOpen,
+    desktopShortcuts,
+    handleHoldBill,
+    mobileCartOpen,
+    storageError,
+    voiceModalOpen,
+  ]);
 
   // Billing Customer Selection / Quick Creation — syncs cleanly with Customer Directory without clearing cart
   const handleApplyCustomer = useCallback(
@@ -704,8 +830,9 @@ export default function App() {
           `Saved offline invoice ${invoiceNumber} locally — queued for Main PC sync`,
         );
       } else {
-        // Condition A (Main PC + Internet) or Condition B (LAN Only) — Atomic DB Transaction via Repository
+        // Condition A (Main PC + Internet) or Condition B (LAN Only) — Atomic DB Transaction via Repository (invoice + stock + payment + counter in ONE Dexie tx)
         try {
+          const nextCounter = invoiceSeq + 1;
           const txResult = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
             const res = confirmInvoiceWithStockAtomic({
               businessId: activeBusinessId,
@@ -719,6 +846,7 @@ export default function App() {
             tx.saveItems(res.items);
             tx.saveMovements(res.movements);
             tx.saveInvoices([res.bill, ...tx.getInvoices()]);
+            tx.saveInvoiceCounter?.(nextCounter);
             return res;
           });
 
@@ -726,7 +854,7 @@ export default function App() {
           setManagedProducts(txResult.items);
           setStockMovements(txResult.movements);
           setRecentBills(ksBillingRepository.listInvoices(activeBusinessId));
-          setInvoiceSeq((s) => s + 1);
+          setInvoiceSeq(nextCounter);
 
           if (txResult.negativeStockWarnings.length > 0) {
             setNegativeStockBanner(txResult.negativeStockWarnings);
@@ -2209,6 +2337,18 @@ export default function App() {
     [purchaseBills],
   );
 
+  const blockingStorageModal = storageError ? (
+    <StorageErrorModal
+      error={storageError}
+      onRetry={() => ksBillingRepository.retryFailedPersistence()}
+      onExportBackup={handleExportEmergencyBackup}
+      onOpenStorageSettings={() => {
+        setAdminInitialTab('device');
+        setActiveView('admin');
+      }}
+    />
+  ) : null;
+
   // =========================================================================
   // VIEW ROUTING (Preserves Billing state across all view switches)
   // =========================================================================
@@ -2218,13 +2358,21 @@ export default function App() {
         <AdminSettingsPanel
           store={adminSettings}
           onSaveStore={handleSaveAdminSettings}
-          onBackToBilling={() => setActiveView('billing')}
+          onBackToBilling={() => {
+            setAdminInitialTab('templates');
+            setActiveView('billing');
+          }}
           hybridStatus={liveHybridStatus}
           pendingSyncCount={pendingOfflineCount}
           unresolvedConflictCount={unresolvedConflictCount}
           onOpenHybridManager={() => setActiveView('hybrid')}
+          initialTab={adminInitialTab}
+          onBackupImported={reloadAllFromRepository}
+          desktopShortcuts={desktopShortcuts}
+          onChangeDesktopShortcuts={handleChangeDesktopShortcuts}
         />
         <OfflineIndicator />
+        {blockingStorageModal}
       </>
     );
   }
@@ -2356,6 +2504,7 @@ export default function App() {
           </div>
         )}
         <OfflineIndicator />
+        {blockingStorageModal}
       </>
     );
   }
@@ -2387,6 +2536,7 @@ export default function App() {
         activeBusinessId={activeBusinessId}
         onSwitchBusiness={handleSwitchBusiness}
         pendingItemsCount={pendingItemsCount}
+        shortcutHints={desktopShortcutHints}
       />
 
       {/* Main Responsive Billing Workspace */}
@@ -2493,6 +2643,14 @@ export default function App() {
                 products={activeBillingProducts}
                 cart={cart}
                 taxEnabled={taxEnabled}
+                outOfStockBehavior={
+                  activeBusinessConfig.featureFlags.outOfStockBehavior ??
+                  (activeBusinessConfig.featureFlags.allowNegativeStock ? 'warn' : 'block')
+                }
+                instantExactAdd={Boolean(
+                  activeBusinessConfig.featureFlags.normalBillingInstantExactAdd,
+                )}
+                searchShortcutHint={desktopShortcutHints.focusSearch}
                 onAddProduct={handleAddProduct}
                 onUpdateQty={handleUpdateQty}
                 onUpdateRate={handleUpdateRate}
@@ -2546,6 +2704,7 @@ export default function App() {
               onClearCart={handleClearCart}
               onHoldBill={handleHoldBill}
               onOpenCheckout={() => setCheckoutOpen(true)}
+              shortcutHints={desktopShortcutHints}
             />
           </div>
         </div>
@@ -2711,12 +2870,14 @@ export default function App() {
 
       <VoiceBillingModal
         isOpen={voiceModalOpen}
+        businessId={activeBusinessId}
         products={activeBillingProducts}
         customers={billingCustomers}
         cart={cart}
         summary={summary}
         hybridCondition={hybridState.condition}
         voiceGeminiFallbackEnabled={activeBusinessConfig.featureFlags.voiceGeminiFallbackEnabled}
+        webSpeechMicEnabled={Boolean(activeBusinessConfig.featureFlags.webSpeechMicEnabled)}
         onAddItemsToCart={handleVoiceAddItems}
         onSetCartItemQty={(productId, qty) => handleUpdateQty(productId, qty)}
         onRemoveCartItem={(productId) => handleRemoveItem(productId)}
@@ -2729,6 +2890,8 @@ export default function App() {
         onOpenPaymentScreen={handleVoiceOpenPayment}
         onClose={() => setVoiceModalOpen(false)}
       />
+
+      {blockingStorageModal}
     </div>
   );
 }

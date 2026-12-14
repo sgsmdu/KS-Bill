@@ -4,6 +4,8 @@ import { VoiceMatchedLine, VoiceParseResult } from '../types/voice';
 /**
  * Optional Gemini voice fallback interface — strictly OFF by default.
  */
+import { getFirebaseIdToken } from '../lib/firebaseClient';
+
 export interface IVoiceFallbackProvider {
   readonly id: string;
   parseToItemPhrases(
@@ -14,19 +16,48 @@ export interface IVoiceFallbackProvider {
 
 export class GeminiVoiceFallbackProvider implements IVoiceFallbackProvider {
   readonly id = 'gemini-voice-fallback';
+  private readonly businessId: string;
+  private readonly tokenProvider: () => Promise<string | null>;
+
+  constructor(options?: { businessId?: string; getIdToken?: () => Promise<string | null> }) {
+    this.businessId = options?.businessId || 'biz-ks-electronics';
+    this.tokenProvider = options?.getIdToken ?? (() => getFirebaseIdToken());
+  }
 
   async parseToItemPhrases(
     transcript: string,
     signal?: AbortSignal,
   ): Promise<{ query: string; quantity: number | null }[]> {
+    const idToken = await this.tokenProvider();
+    if (!idToken) {
+      throw new Error(
+        'Sign in with Google to use AI Voice Fallback (or keep using instant offline parsing).',
+      );
+    }
+
     const res = await fetch('/api/voice/parse', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+        'X-Business-Id': this.businessId,
+      },
       signal,
-      body: JSON.stringify({ transcript }),
+      body: JSON.stringify({ transcript, businessId: this.businessId }),
     });
     if (!res.ok) {
-      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      const err = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        retryAfterSeconds?: number;
+      };
+      if (res.status === 429) {
+        const retryMsg = err.retryAfterSeconds
+          ? ` Please retry in ${err.retryAfterSeconds}s.`
+          : '';
+        throw new Error(
+          err.error || `Rate limit reached for AI Voice Fallback (HTTP 429).${retryMsg}`,
+        );
+      }
       throw new Error(err.error || `Voice fallback HTTP ${res.status}`);
     }
     const json = (await res.json()) as {
@@ -792,6 +823,7 @@ export async function parseVoiceWithOptionalFallback(params: {
   fallbackEnabled: boolean;
   fallbackProvider?: IVoiceFallbackProvider;
   signal?: AbortSignal;
+  onFallbackError?: (err: Error) => void;
 }): Promise<VoiceParseResult> {
   const local = parseVoiceUtterance(params);
   if (
@@ -834,7 +866,12 @@ export async function parseVoiceWithOptionalFallback(params: {
       items,
       summaryMessage: `AI Fallback parsed ${items.length} item(s). Review and confirm before adding.`,
     };
-  } catch {
+  } catch (err) {
+    if (params.onFallbackError) {
+      params.onFallbackError(
+        err instanceof Error ? err : new Error('AI Voice Fallback failed.'),
+      );
+    }
     return local;
   }
 }

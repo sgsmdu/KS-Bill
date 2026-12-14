@@ -17,6 +17,42 @@ import {
   recalculatePurchaseLine,
 } from './purchaseBillLogic';
 
+import { getFirebaseIdToken } from '../lib/firebaseClient';
+
+export interface OcrQuotaSummary {
+  pagesUsedToday: number;
+  dailyLimit: number;
+  remainingPages: number;
+  resetAt?: string;
+}
+
+export class ApiQuotaOrAuthError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly retryAfterSeconds?: number;
+  readonly remaining?: number;
+  readonly dailyLimit?: number;
+
+  constructor(
+    message: string,
+    info: {
+      status: number;
+      code?: string;
+      retryAfterSeconds?: number;
+      remaining?: number;
+      dailyLimit?: number;
+    },
+  ) {
+    super(message);
+    this.name = 'ApiQuotaOrAuthError';
+    this.status = info.status;
+    this.code = info.code;
+    this.retryAfterSeconds = info.retryAfterSeconds;
+    this.remaining = info.remaining;
+    this.dailyLimit = info.dailyLimit;
+  }
+}
+
 export interface OcrImagePage {
   id: string;
   name: string;
@@ -29,8 +65,11 @@ export interface OcrImagePage {
 export interface OcrExtractOptions {
   signal?: AbortSignal;
   onProgress?: (percent: number, stage: string) => void;
+  onQuotaInfo?: (quota: OcrQuotaSummary) => void;
   existingProducts?: ManagedProduct[];
   method?: 'camera' | 'upload';
+  businessId?: string;
+  getIdToken?: () => Promise<string | null>;
 }
 
 export interface OcrProvider {
@@ -416,13 +455,28 @@ export class GeminiOcrProvider implements OcrProvider {
     if (pages.length === 0) {
       throw new Error('Attach at least one invoice photo or PDF page.');
     }
+    const tokenGetter = options?.getIdToken ?? (() => getFirebaseIdToken());
+    const idToken = await tokenGetter();
+    if (!idToken) {
+      throw new ApiQuotaOrAuthError(
+        'Sign in with Google is required to use Gemini AI OCR. Click "Sign in with Google" above, or switch to "Basic (offline)" OCR.',
+        { status: 401, code: 'AUTH_REQUIRED' },
+      );
+    }
+
+    const businessId = options?.businessId || 'biz-ks-electronics';
     options?.onProgress?.(18, 'Uploading optimized invoice pages...');
 
     const response = await fetch('/api/ocr/extract', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+        'X-Business-Id': businessId,
+      },
       signal: options?.signal,
       body: JSON.stringify({
+        businessId,
         pages: pages.map((p) => ({
           mimeType: p.mimeType,
           base64Data: p.base64Data,
@@ -434,14 +488,38 @@ export class GeminiOcrProvider implements OcrProvider {
     options?.onProgress?.(72, 'Reading supplier header, HSN, rates & GST...');
 
     const json = (await response.json().catch(() => ({}))) as {
+      code?: string;
       error?: string;
+      retryAfterSeconds?: number;
+      remaining?: number;
+      dailyLimit?: number;
       data?: RawGeminiOcrPayload;
+      quota?: OcrQuotaSummary;
     };
 
     if (!response.ok || !json.data) {
+      if (response.status === 401 || response.status === 429) {
+        throw new ApiQuotaOrAuthError(
+          json.error ||
+            (response.status === 429
+              ? 'Rate limit or daily OCR page quota reached (HTTP 429). Please wait or use Basic (offline) OCR.'
+              : 'Sign in with Google is required for Gemini AI OCR.'),
+          {
+            status: response.status,
+            code: json.code,
+            retryAfterSeconds: json.retryAfterSeconds,
+            remaining: json.remaining,
+            dailyLimit: json.dailyLimit,
+          },
+        );
+      }
       throw new Error(
         json.error || `OCR server request failed (HTTP ${response.status}). Please retry.`,
       );
+    }
+
+    if (json.quota) {
+      options?.onQuotaInfo?.(json.quota);
     }
 
     options?.onProgress?.(95, 'Matching items against your Product Master...');

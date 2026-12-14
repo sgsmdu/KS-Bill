@@ -21,6 +21,8 @@ import { BillingMode, Customer } from '../types/billing';
 import { PWAInstallButton } from './PWAInstallButton';
 import { WorkspaceView } from './WorkspaceShell';
 
+import { ShortcutActionId } from '../utils/desktopShortcuts';
+
 interface BillingHeaderProps {
   mode: BillingMode;
   onModeChange: (mode: BillingMode) => void;
@@ -37,6 +39,7 @@ interface BillingHeaderProps {
   activeBusinessId?: string;
   onSwitchBusiness?: (businessId: string) => void;
   pendingItemsCount?: number;
+  shortcutHints?: Partial<Record<ShortcutActionId, string>>;
 }
 
 const MODES: { id: BillingMode; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -64,6 +67,7 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
   activeBusinessId,
   onSwitchBusiness,
   pendingItemsCount = 0,
+  shortcutHints,
 }) => {
   const holdTimerRef = useRef<number | null>(null);
   const longPressFiredRef = useRef<boolean>(false);
@@ -146,6 +150,11 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
                 key={m.id}
                 type="button"
                 onClick={() => onModeChange(m.id)}
+                title={
+                  shortcutHints?.cycleMode
+                    ? `${m.label} (Cycle mode: ${shortcutHints.cycleMode})`
+                    : m.label
+                }
                 aria-pressed={active}
                 className={`flex items-center gap-1.5 px-2.5 xl:px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600 ${
                   active
@@ -177,6 +186,11 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
           <button
             type="button"
             onClick={onOpenCustomerModal}
+            title={
+              shortcutHints?.openCustomer
+                ? `Customer entry (${shortcutHints.openCustomer})`
+                : 'Customer entry'
+            }
             aria-label={`Customer entry, currently ${customer.name}`}
             className="flex items-center gap-1 h-8 sm:h-9 px-1.5 sm:px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-[11px] sm:text-xs font-medium transition-colors max-w-[66px] sm:max-w-[165px] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
           >
@@ -198,7 +212,11 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
               onOpenBillsDrawer('held');
             }}
             onClick={handleHoldClick}
-            title="Tap: Hold current bill · Long press: Open held bills"
+            title={
+              shortcutHints?.holdBill
+                ? `Hold current bill (${shortcutHints.holdBill}) · Long press: Open held bills`
+                : 'Tap: Hold current bill · Long press: Open held bills'
+            }
             aria-label={`Hold bill (long press for ${heldCount} held bills)`}
             className="select-none flex items-center gap-1 h-8 sm:h-9 px-1.5 sm:px-2.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
           >
@@ -213,6 +231,11 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
             type="button"
             data-testid="header-recent-btn"
             onClick={() => onOpenBillsDrawer('recent')}
+            title={
+              shortcutHints?.openRecentHeld
+                ? `Recent / Held bills (${shortcutHints.openRecentHeld})`
+                : 'Recent / Held bills'
+            }
             aria-label={`Recent bills (${recentCount})`}
             className="flex items-center gap-1 h-8 sm:h-9 px-1.5 sm:px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
           >

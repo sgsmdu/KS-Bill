@@ -30,12 +30,20 @@ import { formatCurrency } from '../../utils/billing';
 import { calculateOcrTotals, roundMoney } from '../../utils/inventoryLogic';
 import { generateUuid } from '../../utils/money';
 import {
+  ApiQuotaOrAuthError,
   OcrImagePage,
+  OcrQuotaSummary,
   convertOcrDraftToPurchaseBillInput,
   createOcrProvider,
   preprocessOcrFile,
   validateOcrExtraction,
 } from '../../utils/ocrProviders';
+import {
+  AuthUserSummary,
+  signInWithGoogle,
+  signOutFirebaseUser,
+  subscribeAuthUser,
+} from '../../lib/firebaseClient';
 import {
   PurchaseBillDraftInput,
   calcPricingFromPercent,
@@ -89,6 +97,10 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
   const [progressPct, setProgressPct] = useState(0);
   const [progressStage, setProgressStage] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorStatus, setErrorStatus] = useState<number | null>(null);
+  const [quotaInfo, setQuotaInfo] = useState<OcrQuotaSummary | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUserSummary | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
   const [preparingFiles, setPreparingFiles] = useState(false);
 
   const [draft, setDraft] = useState<OcrInvoiceDraft | null>(null);
@@ -108,6 +120,10 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
   useEffect(() => {
     setSelectedProvider(defaultProvider);
   }, [defaultProvider]);
+
+  useEffect(() => {
+    return subscribeAuthUser((u) => setAuthUser(u));
+  }, []);
 
   useEffect(() => {
     if (!isOpen) {
@@ -217,6 +233,7 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
     abortRef.current = controller;
 
     setErrorMsg(null);
+    setErrorStatus(null);
     setProgressPct(6);
     setProgressStage('Starting OCR extraction...');
     setStep('processing');
@@ -226,8 +243,10 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
       const provider = createOcrProvider(activeProviderType);
       const extracted = await provider.extract(targetPages, {
         signal: controller.signal,
+        businessId,
         existingProducts: products,
         method: methodOverride ?? sourceMethod,
+        onQuotaInfo: (info) => setQuotaInfo(info),
         onProgress: (pct, stage) => {
           setProgressPct(pct);
           setProgressStage(stage);
@@ -265,16 +284,38 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
       if (err instanceof DOMException && err.name === 'AbortError') {
         setStep('input');
         setErrorMsg('OCR extraction cancelled.');
+        setErrorStatus(null);
         return;
       }
       setStep('input');
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'OCR extraction failed. Check your connection and retry, or switch to Basic (offline).',
-      );
+      if (err instanceof ApiQuotaOrAuthError) {
+        setErrorStatus(err.status);
+        setErrorMsg(err.message);
+      } else {
+        setErrorStatus(null);
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : 'OCR extraction failed. Check your connection and retry, or switch to Basic (offline).',
+        );
+      }
     } finally {
       abortRef.current = null;
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    setAuthBusy(true);
+    setErrorMsg(null);
+    setErrorStatus(null);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Google Sign-In did not complete. Please retry.',
+      );
+    } finally {
+      setAuthBusy(false);
     }
   };
 
@@ -472,23 +513,63 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
             <div
               role="alert"
               data-testid="ocr-error-banner"
-              className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-900 flex items-start justify-between gap-2"
+              className={`rounded-xl border px-3.5 py-2.5 text-xs flex flex-wrap items-start justify-between gap-2 ${
+                errorStatus === 429
+                  ? 'border-amber-300 bg-amber-50 text-amber-950'
+                  : 'border-red-200 bg-red-50 text-red-900'
+              }`}
             >
-              <div className="flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
-                <span>{errorMsg}</span>
+              <div className="flex items-start gap-2 min-w-0 flex-1">
+                <AlertTriangle
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    errorStatus === 429 ? 'text-amber-600' : 'text-red-600'
+                  }`}
+                  aria-hidden="true"
+                />
+                <div>
+                  {errorStatus === 429 && (
+                    <span className="font-bold mr-1">Quota / Rate Limit (429):</span>
+                  )}
+                  <span>{errorMsg}</span>
+                </div>
               </div>
-              {pages.length > 0 && step === 'input' && (
-                <button
-                  type="button"
-                  data-testid="ocr-retry-btn"
-                  onClick={() => void runOcrExtraction(pages)}
-                  className="shrink-0 h-7 px-2.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <RefreshCw className="w-3 h-3" aria-hidden="true" />
-                  <span>Retry</span>
-                </button>
-              )}
+              <div className="flex items-center gap-1.5 shrink-0">
+                {errorStatus === 401 && (
+                  <button
+                    type="button"
+                    data-testid="ocr-signin-inline-btn"
+                    disabled={authBusy}
+                    onClick={() => void handleGoogleSignIn()}
+                    className="h-7 px-2.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    {authBusy ? 'Signing in...' : 'Sign in with Google'}
+                  </button>
+                )}
+                {errorStatus === 429 && selectedProvider === 'gemini' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedProvider('tesseract');
+                      setErrorMsg(null);
+                      setErrorStatus(null);
+                    }}
+                    className="h-7 px-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    Switch to Offline OCR
+                  </button>
+                )}
+                {pages.length > 0 && step === 'input' && (
+                  <button
+                    type="button"
+                    data-testid="ocr-retry-btn"
+                    onClick={() => void runOcrExtraction(pages)}
+                    className="h-7 px-2.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                    <span>Retry</span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -532,6 +613,54 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
                   </button>
                 </div>
               </div>
+
+              {/* Firebase Auth & Daily Quota Strip for Gemini AI OCR */}
+              {selectedProvider === 'gemini' && (
+                <div
+                  data-testid="ocr-auth-strip"
+                  className="rounded-xl border border-blue-200 bg-blue-50/60 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    {authUser ? (
+                      <div className="text-slate-800">
+                        <span className="font-bold text-emerald-800">Authenticated:</span>{' '}
+                        <span className="font-mono">{authUser.email || authUser.displayName || authUser.uid}</span>
+                        {quotaInfo && (
+                          <span className="ml-2 font-mono text-[11px] text-blue-800">
+                            · Daily OCR quota: {quotaInfo.remainingPages}/{quotaInfo.dailyLimit} pages left
+                          </span>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="text-slate-800">
+                        <span className="font-bold text-blue-900">Sign-In Required for Cloud AI OCR:</span>{' '}
+                        Verified Firebase Auth protects API quotas. Offline OCR needs no sign-in.
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {authUser ? (
+                      <button
+                        type="button"
+                        onClick={() => void signOutFirebaseUser()}
+                        className="h-7 px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                      >
+                        Sign Out
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid="ocr-google-signin-btn"
+                        disabled={authBusy}
+                        onClick={() => void handleGoogleSignIn()}
+                        className="h-8 px-3 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold cursor-pointer"
+                      >
+                        {authBusy ? 'Signing in...' : 'Sign in with Google'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {isOfflineNow && selectedProvider === 'gemini' && (
                 <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 flex items-center gap-2">

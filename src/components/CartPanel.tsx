@@ -37,6 +37,11 @@ interface CartPanelProps {
   onHoldBill: () => void;
   onOpenCheckout: () => void;
   onCloseMobileSheet?: () => void;
+  shortcutHints?: {
+    openCustomer?: string;
+    holdBill?: string;
+    openPayment?: string;
+  };
 }
 
 export const CartPanel: React.FC<CartPanelProps> = ({
@@ -59,6 +64,7 @@ export const CartPanel: React.FC<CartPanelProps> = ({
   onHoldBill,
   onOpenCheckout,
   onCloseMobileSheet,
+  shortcutHints,
 }) => {
   const [showOptions, setShowOptions] = useState(false);
 
@@ -79,6 +85,11 @@ export const CartPanel: React.FC<CartPanelProps> = ({
           <button
             type="button"
             onClick={onOpenCustomerModal}
+            title={
+              shortcutHints?.openCustomer
+                ? `Customer entry (${shortcutHints.openCustomer})`
+                : undefined
+            }
             className="mt-0.5 flex items-center gap-1 text-xs text-slate-600 hover:text-blue-700 transition-colors max-w-full cursor-pointer"
           >
             <User className="w-3 h-3 shrink-0" aria-hidden="true" />
@@ -354,6 +365,7 @@ export const CartPanel: React.FC<CartPanelProps> = ({
             type="button"
             disabled={cart.length === 0}
             onClick={onHoldBill}
+            title={shortcutHints?.holdBill ? `Hold bill (${shortcutHints.holdBill})` : undefined}
             className="col-span-3 h-10 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 disabled:opacity-40 disabled:cursor-not-allowed text-amber-900 text-xs font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer"
           >
             <PauseCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
@@ -363,6 +375,11 @@ export const CartPanel: React.FC<CartPanelProps> = ({
             type="button"
             disabled={cart.length === 0}
             onClick={onOpenCheckout}
+            title={
+              shortcutHints?.openPayment
+                ? `Open Payment & Checkout (${shortcutHints.openPayment})`
+                : undefined
+            }
             className="col-span-6 h-10 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
           >
             <ReceiptText className="w-4 h-4 shrink-0" aria-hidden="true" />

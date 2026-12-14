@@ -377,28 +377,101 @@ export const BusinessPresetSettingsPage: React.FC<BusinessPresetSettingsPageProp
           </div>
         </div>
 
-        {/* Voice Gemini Fallback (OFF by default) */}
-        <label className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 p-3 cursor-pointer hover:bg-slate-50 text-xs">
-          <div>
-            <div className="font-bold text-slate-900">
-              Voice AI Fallback for Unclear Utterances / குரல் AI உதவி (OFF by default)
-            </div>
-            <div className="text-[11px] text-slate-500 mt-0.5">
-              Voice billing always runs locally first (instant Tamil, English &amp; Tanglish parsing
-              with confirmation before adding). Turn this ON only if you want complex sentences sent
-              to the server fallback parser when local matching finds unresolved items.
-            </div>
+        {/* Normal Billing Out-of-Stock Behavior & Instant Exact Add */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-100 text-xs">
+          <div className="rounded-xl border border-slate-200 p-3 space-y-2">
+            <label
+              htmlFor="select-out-of-stock-behavior"
+              className="block font-bold text-slate-900"
+            >
+              Out-of-Stock Billing Rule / இருப்பில்லாத பொருள் விதி
+            </label>
+            <select
+              id="select-out-of-stock-behavior"
+              data-testid="select-out-of-stock-behavior"
+              value={flags.outOfStockBehavior ?? (flags.allowNegativeStock ? 'warn' : 'block')}
+              onChange={(e) => {
+                const behavior = e.target.value as 'warn' | 'allow' | 'block';
+                onUpdateFeatureFlags({
+                  outOfStockBehavior: behavior,
+                  allowNegativeStock: behavior !== 'block',
+                });
+              }}
+              className="w-full h-10 px-3 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-900"
+            >
+              <option value="block">Block adding when stock is insufficient (Retail default)</option>
+              <option value="warn">Allow with visible warning (Restaurant default)</option>
+              <option value="allow">Allow silently without warning</option>
+            </select>
           </div>
-          <input
-            type="checkbox"
-            data-testid="flag-voice-gemini-fallback"
-            checked={Boolean(flags.voiceGeminiFallbackEnabled)}
-            onChange={(e) =>
-              onUpdateFeatureFlags({ voiceGeminiFallbackEnabled: e.target.checked })
-            }
-            className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600"
-          />
-        </label>
+
+          <label className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 p-3 cursor-pointer hover:bg-slate-50">
+            <div>
+              <div className="font-bold text-slate-900">
+                Instant Add on Exact Barcode / Shortcut # / உடனடி சேர்ப்பு
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                In Normal Billing, pressing Enter on an exact barcode or shortcut number adds qty 1
+                immediately without stopping at the Qty input.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              data-testid="flag-normal-instant-exact-add"
+              checked={Boolean(flags.normalBillingInstantExactAdd)}
+              onChange={(e) =>
+                onUpdateFeatureFlags({ normalBillingInstantExactAdd: e.target.checked })
+              }
+              className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600"
+            />
+          </label>
+        </div>
+
+        {/* Voice Options (Gemini Fallback + Optional In-App Web Speech Mic — both OFF by default) */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          <label className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 p-3 cursor-pointer hover:bg-slate-50">
+            <div>
+              <div className="font-bold text-slate-900">
+                In-App Browser Mic (Web Speech API) / உலாவி மைக் (OFF by default)
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Voice panel uses your phone/tablet keyboard mic dictation by default (Gboard / iOS
+                Tamil &amp; English). Turn ON only if you also want the optional in-app browser mic
+                button (loaded on demand).
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              data-testid="flag-web-speech-mic"
+              checked={Boolean(flags.webSpeechMicEnabled)}
+              onChange={(e) =>
+                onUpdateFeatureFlags({ webSpeechMicEnabled: e.target.checked })
+              }
+              className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600"
+            />
+          </label>
+
+          <label className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 p-3 cursor-pointer hover:bg-slate-50">
+            <div>
+              <div className="font-bold text-slate-900">
+                Voice AI Fallback for Unclear Utterances / குரல் AI உதவி (OFF by default)
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Voice billing always runs locally first (instant Tamil, English &amp; Tanglish
+                parsing with confirmation). Turn ON only to send unresolved items to server AI.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              data-testid="flag-voice-gemini-fallback"
+              checked={Boolean(flags.voiceGeminiFallbackEnabled)}
+              onChange={(e) =>
+                onUpdateFeatureFlags({ voiceGeminiFallbackEnabled: e.target.checked })
+              }
+              className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600"
+            />
+          </label>
+        </div>
       </div>
     </div>
   );

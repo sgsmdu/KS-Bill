@@ -15,14 +15,30 @@ import {
   PurchaseBill,
   StockMovement,
 } from '../types/inventory';
-import { loadAdminSettings, saveAdminSettings } from '../utils/adminSettings';
+import {
+  ADMIN_SETTINGS_STORAGE_KEY,
+  createDefaultAdminSettings,
+  loadAdminSettings,
+} from '../utils/adminSettings';
 import { addProductToCart, calculateBillSummary } from '../utils/billing';
 import { computeSellingPriceFromMargin, roundMoney } from '../utils/inventoryLogic';
 import { normalizeItemUnitConfig } from '../utils/itemRecipeLogic';
 import { generateUuid, isValidUuid, paiseToRupees, rupeesToPaise } from '../utils/money';
 import {
+  DexieDbOptions,
+  extractBlobFromPurchaseBill,
+  extractBlobsFromOcrQueueItem,
+  hydrateOcrQueueItemFromBlobs,
+  hydratePurchaseBillFromBlobs,
+  KsBillingDexieDb,
+} from './ksBillingDb';
+import {
   AtomicTransactionContext,
   IKsBillingRepository,
+  MigrationStatusInfo,
+  StoragePersistenceError,
+  StorageUsageInfo,
+  StoredBlobRecord,
   StoredInvoiceRecord,
   StoredItemRecord,
   StoredPurchaseBillRecord,
@@ -67,7 +83,22 @@ interface RepositoryRootState {
   businesses: Record<string, StoredBusinessBucket>;
 }
 
-const REPO_STORAGE_KEY = 'ks_billing_repo_paise_v2';
+export const LEGACY_REPO_STORAGE_KEY = 'ks_billing_repo_paise_v2';
+export const LEGACY_BACKUP_STORAGE_KEY = 'ks_billing_legacy_backup_v2';
+const MIGRATION_META_KEY = 'migration_v2_localstorage';
+
+export interface LocalBillingRepositoryOptions {
+  /** Optional legacy localStorage-compatible store used ONLY for one-time migration & backup cleanup */
+  legacyStorage?: StorageLike;
+  /** Custom IndexedDB database name (useful for isolated tests) */
+  dbName?: string;
+  /** Optional fake-indexeddb / custom IDBFactory options for tests */
+  dexieOptions?: DexieDbOptions;
+  /** Disable IndexedDB completely (in-memory only fallback) */
+  disableIndexedDb?: boolean;
+  /** Optional test hook invoked inside the Dexie rw transaction before completion (for rollback tests) */
+  onBeforeDbCommit?: (operation: string) => void | Promise<void>;
+}
 
 function deterministicUuid(namespaceHex: string, seedNumber: number): string {
   const tail = Math.abs(Math.floor(seedNumber)).toString(16).padStart(12, '0').slice(-12);
@@ -1364,109 +1395,678 @@ function createSeededRootState(): RepositoryRootState {
   };
 }
 
+function defaultInvoiceCounterForBucket(bucket: StoredBusinessBucket): number {
+  let maxSeq = 0;
+  for (const inv of bucket.invoices) {
+    const match = /(\d+)$/.exec(inv.invoiceNumber || '');
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+    }
+  }
+  return Math.max(maxSeq + 1, bucket.invoices.length + 1, 1);
+}
+
+function createEmptyBucket(businessId: string): StoredBusinessBucket {
+  return {
+    businessId,
+    items: [],
+    movements: [],
+    invoices: [],
+    heldBills: [],
+    physicalCounts: [],
+    purchaseBills: [],
+    vendors: [],
+    vendorLedger: [],
+    offlineOcrQueue: [],
+  };
+}
+
+function cloneBucket(bucket: StoredBusinessBucket): StoredBusinessBucket {
+  return JSON.parse(JSON.stringify(bucket)) as StoredBusinessBucket;
+}
+
+function hasIndexedDbSupport(dexieOptions?: DexieDbOptions): boolean {
+  if (dexieOptions?.indexedDB) return true;
+  return typeof globalThis !== 'undefined' && typeof globalThis.indexedDB !== 'undefined';
+}
+
 export class LocalBillingRepository implements IKsBillingRepository {
-  private readonly storage: StorageLike;
+  private readonly legacyStorage: StorageLike | null;
+  private readonly db: KsBillingDexieDb | null;
+  private readonly onBeforeDbCommit?: (operation: string) => void | Promise<void>;
 
-  constructor(storage?: StorageLike) {
-    if (storage) {
-      this.storage = storage;
+  private rootState: RepositoryRootState;
+  private adminSettingsState: AdminSettingsStore;
+  private countersState: Record<string, number> = {};
+  private migrationStatus: MigrationStatusInfo = {
+    migratedFromLocalStorage: false,
+    confirmed: true,
+    legacyBackupPresent: false,
+  };
+  private persistedFlag: boolean | null = null;
+  private lastStorageError: StoragePersistenceError | null = null;
+  private errorListeners = new Set<(err: StoragePersistenceError | null) => void>();
+  private initPromise: Promise<void> | null = null;
+  private commitChain: Promise<void> = Promise.resolve();
+  private lastCommitError: Error | null = null;
+
+  constructor(storageOrOptions?: StorageLike | LocalBillingRepositoryOptions) {
+    let options: LocalBillingRepositoryOptions = {};
+    if (storageOrOptions && 'getItem' in storageOrOptions && 'setItem' in storageOrOptions) {
+      options = { legacyStorage: storageOrOptions };
+    } else if (storageOrOptions) {
+      options = storageOrOptions;
+    }
+
+    this.onBeforeDbCommit = options.onBeforeDbCommit;
+    if (options.legacyStorage) {
+      this.legacyStorage = options.legacyStorage;
     } else if (typeof window !== 'undefined' && window.localStorage) {
-      this.storage = window.localStorage;
+      this.legacyStorage = window.localStorage;
     } else {
-      this.storage = new MemoryStorage();
+      this.legacyStorage = null;
+    }
+
+    if (!options.disableIndexedDb && hasIndexedDbSupport(options.dexieOptions)) {
+      this.db = new KsBillingDexieDb(options.dbName || 'ks_billing_idb_v1', options.dexieOptions);
+    } else {
+      this.db = null;
+    }
+
+    this.rootState = createSeededRootState();
+    this.adminSettingsState = createDefaultAdminSettings();
+    for (const [bizId, bucket] of Object.entries(this.rootState.businesses)) {
+      this.countersState[bizId] = defaultInvoiceCounterForBucket(bucket);
     }
   }
 
-  private readRoot(): RepositoryRootState {
-    try {
-      const raw = this.storage.getItem(REPO_STORAGE_KEY);
-      if (!raw) {
-        const seeded = createSeededRootState();
-        this.writeRoot(seeded);
-        return seeded;
+  private setStorageError(err: StoragePersistenceError | null): void {
+    this.lastStorageError = err;
+    for (const listener of this.errorListeners) {
+      try {
+        listener(err);
+      } catch {
+        // Keep other listeners notified
       }
-      const parsed = JSON.parse(raw) as Partial<RepositoryRootState>;
-      if (!parsed || parsed.version !== 2 || !parsed.businesses) {
-        const seeded = createSeededRootState();
-        this.writeRoot(seeded);
-        return seeded;
+    }
+  }
+
+  getLastStorageError(): StoragePersistenceError | null {
+    return this.lastStorageError;
+  }
+
+  subscribeStorageError(listener: (err: StoragePersistenceError | null) => void): () => void {
+    this.errorListeners.add(listener);
+    return () => {
+      this.errorListeners.delete(listener);
+    };
+  }
+
+  getMigrationStatus(): MigrationStatusInfo {
+    return { ...this.migrationStatus };
+  }
+
+  async requestPersistentStorage(): Promise<boolean | null> {
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.storage &&
+      typeof navigator.storage.persist === 'function'
+    ) {
+      try {
+        const persisted = await navigator.storage.persist();
+        this.persistedFlag = persisted;
+        return persisted;
+      } catch {
+        return this.persistedFlag;
       }
-      // Ensure demo seed businesses and new bucket arrays exist without overwriting user data
-      const defaults = createSeededRootState();
-      let dirty = false;
-      for (const [bizId, bucket] of Object.entries(defaults.businesses)) {
-        if (!parsed.businesses[bizId]) {
-          parsed.businesses[bizId] = bucket;
-          dirty = true;
-        } else {
-          const existing = parsed.businesses[bizId] as Partial<StoredBusinessBucket>;
-          if (!Array.isArray(existing.purchaseBills)) {
-            existing.purchaseBills = bucket.purchaseBills;
-            dirty = true;
+    }
+    return null;
+  }
+
+  private async runBeforeCommitHook(operation: string): Promise<void> {
+    if (this.onBeforeDbCommit) {
+      await this.onBeforeDbCommit(operation);
+    }
+  }
+
+  private enqueueDbCommit(
+    operation: string,
+    businessId: string | undefined,
+    task: () => Promise<void>,
+  ): Promise<void> {
+    if (!this.db) return Promise.resolve();
+    const next = this.commitChain
+      .catch(() => {
+        // Keep queue running for subsequent retries
+      })
+      .then(async () => {
+        try {
+          await task();
+          this.lastCommitError = null;
+          if (this.lastStorageError) {
+            this.setStorageError(null);
           }
-          if (!Array.isArray(existing.vendors)) {
-            existing.vendors = bucket.vendors;
-            dirty = true;
-          }
-          if (!Array.isArray(existing.vendorLedger)) {
-            existing.vendorLedger = bucket.vendorLedger;
-            dirty = true;
-          }
-          if (!Array.isArray(existing.offlineOcrQueue)) {
-            existing.offlineOcrQueue = [];
-            dirty = true;
-          }
+        } catch (err) {
+          const errorObj = err instanceof Error ? err : new Error(String(err));
+          this.lastCommitError = errorObj;
+          this.setStorageError({
+            operation,
+            businessId,
+            message: errorObj.message || 'IndexedDB storage write failed.',
+            timestamp: new Date().toISOString(),
+          });
+          throw errorObj;
         }
-      }
-      const hydrated = parsed as RepositoryRootState;
-      if (dirty) {
-        this.writeRoot(hydrated);
-      }
-      return hydrated;
-    } catch {
-      const seeded = createSeededRootState();
-      this.writeRoot(seeded);
-      return seeded;
+      });
+    // Prevent unhandled rejection warnings on fire-and-forget sync wrappers while keeping flush() throwing!
+    next.catch(() => {});
+    this.commitChain = next;
+    return next;
+  }
+
+  async flush(): Promise<void> {
+    await this.commitChain;
+    if (this.lastCommitError) {
+      throw this.lastCommitError;
     }
   }
 
-  private writeRoot(state: RepositoryRootState): void {
+  async init(): Promise<void> {
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = this.performInit();
     try {
-      this.storage.setItem(REPO_STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // Ignore storage quota errors in restricted iframe/private modes
+      await this.initPromise;
+    } catch (err) {
+      this.initPromise = null;
+      throw err;
     }
   }
 
-  private ensureBucket(root: RepositoryRootState, businessId: string): StoredBusinessBucket {
-    if (!root.businesses[businessId]) {
-      root.businesses[businessId] = {
-        businessId,
-        items: [],
-        movements: [],
-        invoices: [],
-        heldBills: [],
-        physicalCounts: [],
-        purchaseBills: [],
-        vendors: [],
-        vendorLedger: [],
-        offlineOcrQueue: [],
+  private async performInit(): Promise<void> {
+    await this.requestPersistentStorage();
+    if (!this.db) {
+      // No IndexedDB available (non-browser test without fake-indexeddb): check legacy migration in memory only
+      this.hydrateFromLegacyStorageInMemoryOnly();
+      return;
+    }
+
+    try {
+      await this.db.open();
+
+      const existingMigrationRow = await this.db.meta.get(MIGRATION_META_KEY);
+      const existingSettingsRow = await this.db.adminSettings.get('store');
+      const existingItemCount = await this.db.items.count();
+
+      if (!existingMigrationRow) {
+        const legacyRawRepo = this.legacyStorage?.getItem(LEGACY_REPO_STORAGE_KEY) ?? null;
+        const legacyRawAdmin = this.legacyStorage?.getItem(ADMIN_SETTINGS_STORAGE_KEY) ?? null;
+
+        if (legacyRawRepo || legacyRawAdmin) {
+          await this.migrateFromLegacyLocalStorage(legacyRawRepo, legacyRawAdmin);
+        } else if (!existingSettingsRow && existingItemCount === 0) {
+          await this.persistFullStateToDb('seed_initial_data');
+        }
+      } else if (existingMigrationRow.value && typeof existingMigrationRow.value === 'object') {
+        const val = existingMigrationRow.value as Partial<MigrationStatusInfo>;
+        const legacyBackupPresent = Boolean(
+          this.legacyStorage?.getItem(LEGACY_BACKUP_STORAGE_KEY) ||
+            this.legacyStorage?.getItem(LEGACY_REPO_STORAGE_KEY),
+        );
+        this.migrationStatus = {
+          migratedFromLocalStorage: Boolean(val.migratedFromLocalStorage),
+          migratedAt: val.migratedAt,
+          confirmed: Boolean(val.confirmed),
+          legacyBackupPresent,
+        };
+      }
+
+      await this.hydrateAllFromDb();
+    } catch (err) {
+      const errorObj = err instanceof Error ? err : new Error(String(err));
+      this.setStorageError({
+        operation: 'init_indexeddb',
+        message: `Failed to initialize IndexedDB storage: ${errorObj.message}`,
+        timestamp: new Date().toISOString(),
+      });
+      throw errorObj;
+    }
+  }
+
+  private hydrateFromLegacyStorageInMemoryOnly(): void {
+    if (!this.legacyStorage) return;
+    const rawRepo = this.legacyStorage.getItem(LEGACY_REPO_STORAGE_KEY);
+    if (rawRepo) {
+      try {
+        const parsed = JSON.parse(rawRepo) as Partial<RepositoryRootState>;
+        if (parsed && parsed.version === 2 && parsed.businesses) {
+          this.mergeBusinessesIntoRoot(parsed.businesses);
+        }
+      } catch {
+        // Leave default seeded state
+      }
+    }
+    const rawAdmin = this.legacyStorage.getItem(ADMIN_SETTINGS_STORAGE_KEY);
+    if (rawAdmin) {
+      this.adminSettingsState = loadAdminSettings(this.legacyStorage);
+    }
+  }
+
+  private mergeBusinessesIntoRoot(
+    sourceBusinesses: Record<string, Partial<StoredBusinessBucket>>,
+  ): void {
+    const defaults = createSeededRootState();
+    const merged: Record<string, StoredBusinessBucket> = {};
+    const allIds = new Set([
+      ...Object.keys(defaults.businesses),
+      ...Object.keys(sourceBusinesses),
+    ]);
+
+    for (const bizId of allIds) {
+      const incoming = sourceBusinesses[bizId];
+      const fallback = defaults.businesses[bizId] ?? createEmptyBucket(bizId);
+      if (!incoming) {
+        merged[bizId] = fallback;
+      } else {
+        merged[bizId] = {
+          businessId: bizId,
+          items: Array.isArray(incoming.items) ? incoming.items : fallback.items,
+          movements: Array.isArray(incoming.movements) ? incoming.movements : fallback.movements,
+          invoices: Array.isArray(incoming.invoices) ? incoming.invoices : fallback.invoices,
+          heldBills: Array.isArray(incoming.heldBills) ? incoming.heldBills : fallback.heldBills,
+          physicalCounts: Array.isArray(incoming.physicalCounts)
+            ? incoming.physicalCounts
+            : fallback.physicalCounts,
+          purchaseBills: Array.isArray(incoming.purchaseBills)
+            ? incoming.purchaseBills
+            : fallback.purchaseBills,
+          vendors: Array.isArray(incoming.vendors) ? incoming.vendors : fallback.vendors,
+          vendorLedger: Array.isArray(incoming.vendorLedger)
+            ? incoming.vendorLedger
+            : fallback.vendorLedger,
+          offlineOcrQueue: Array.isArray(incoming.offlineOcrQueue)
+            ? incoming.offlineOcrQueue
+            : fallback.offlineOcrQueue,
+        };
+      }
+      this.countersState[bizId] = defaultInvoiceCounterForBucket(merged[bizId]);
+    }
+    this.rootState = { version: 2, businesses: merged };
+  }
+
+  private async migrateFromLegacyLocalStorage(
+    legacyRawRepo: string | null,
+    legacyRawAdmin: string | null,
+  ): Promise<void> {
+    if (!this.db) return;
+
+    // 1. Keep a backup copy in localStorage until the user confirms migration
+    if (this.legacyStorage) {
+      const backupEnvelope = JSON.stringify({
+        backedUpAt: new Date().toISOString(),
+        repoRaw: legacyRawRepo,
+        adminRaw: legacyRawAdmin,
+      });
+      try {
+        this.legacyStorage.setItem(LEGACY_BACKUP_STORAGE_KEY, backupEnvelope);
+      } catch {
+        // Legacy keys themselves still remain intact until confirmed
+      }
+    }
+
+    if (legacyRawRepo) {
+      const parsed = JSON.parse(legacyRawRepo) as Partial<RepositoryRootState>;
+      if (parsed && parsed.businesses) {
+        this.mergeBusinessesIntoRoot(parsed.businesses);
+      }
+    }
+
+    if (legacyRawAdmin && this.legacyStorage) {
+      this.adminSettingsState = loadAdminSettings(this.legacyStorage);
+    }
+
+    const migratedAt = new Date().toISOString();
+    const nextStatus: MigrationStatusInfo = {
+      migratedFromLocalStorage: true,
+      migratedAt,
+      confirmed: false,
+      legacyBackupPresent: true,
+    };
+
+    await this.persistFullStateToDb('migrate_localstorage_to_idb', nextStatus);
+    this.migrationStatus = nextStatus;
+  }
+
+  async confirmLegacyMigrationAndClearBackup(): Promise<void> {
+    if (this.legacyStorage?.removeItem) {
+      this.legacyStorage.removeItem(LEGACY_BACKUP_STORAGE_KEY);
+      this.legacyStorage.removeItem(LEGACY_REPO_STORAGE_KEY);
+      this.legacyStorage.removeItem(ADMIN_SETTINGS_STORAGE_KEY);
+    }
+    const confirmedStatus: MigrationStatusInfo = {
+      ...this.migrationStatus,
+      confirmed: true,
+      legacyBackupPresent: false,
+    };
+    this.migrationStatus = confirmedStatus;
+    if (this.db) {
+      await this.db.meta.put({
+        key: MIGRATION_META_KEY,
+        value: confirmedStatus,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  }
+
+  private async persistFullStateToDb(
+    operation: string,
+    migrationRecord?: MigrationStatusInfo,
+  ): Promise<void> {
+    if (!this.db) return;
+    const db = this.db;
+    const allTables = [
+      db.adminSettings,
+      db.counters,
+      db.items,
+      db.movements,
+      db.invoices,
+      db.heldBills,
+      db.physicalCounts,
+      db.purchaseBills,
+      db.vendors,
+      db.vendorLedger,
+      db.offlineOcrQueue,
+      db.blobs,
+      db.meta,
+    ];
+
+    await db.transaction('rw', allTables, async () => {
+      await this.runBeforeCommitHook(operation);
+      const now = new Date().toISOString();
+
+      await Promise.all([
+        db.items.clear(),
+        db.movements.clear(),
+        db.invoices.clear(),
+        db.heldBills.clear(),
+        db.physicalCounts.clear(),
+        db.purchaseBills.clear(),
+        db.vendors.clear(),
+        db.vendorLedger.clear(),
+        db.offlineOcrQueue.clear(),
+        db.blobs.clear(),
+        db.counters.clear(),
+      ]);
+
+      await db.adminSettings.put({
+        id: 'store',
+        store: this.adminSettingsState,
+        updatedAt: now,
+      });
+
+      const allBlobs: StoredBlobRecord[] = [];
+      for (const [bizId, bucket] of Object.entries(this.rootState.businesses)) {
+        const nextSeq = this.countersState[bizId] ?? defaultInvoiceCounterForBucket(bucket);
+        await db.counters.put({ businessId: bizId, nextInvoiceSeq: nextSeq, updatedAt: now });
+
+        if (bucket.items.length) await db.items.bulkPut(bucket.items);
+        if (bucket.movements.length) await db.movements.bulkPut(bucket.movements);
+        if (bucket.invoices.length) await db.invoices.bulkPut(bucket.invoices);
+        if (bucket.heldBills.length) await db.heldBills.bulkPut(bucket.heldBills);
+        if (bucket.physicalCounts.length) await db.physicalCounts.bulkPut(bucket.physicalCounts);
+        if (bucket.vendors.length) await db.vendors.bulkPut(bucket.vendors);
+        if (bucket.vendorLedger.length) await db.vendorLedger.bulkPut(bucket.vendorLedger);
+
+        const pbRows: StoredPurchaseBillRecord[] = [];
+        for (const pb of bucket.purchaseBills) {
+          const { row, blob } = extractBlobFromPurchaseBill(bizId, pb);
+          pbRows.push(row);
+          if (blob) allBlobs.push(blob);
+        }
+        if (pbRows.length) await db.purchaseBills.bulkPut(pbRows);
+
+        const ocrRows = [];
+        for (const q of bucket.offlineOcrQueue) {
+          const { row, blobs } = extractBlobsFromOcrQueueItem(bizId, q);
+          ocrRows.push(row);
+          allBlobs.push(...blobs);
+        }
+        if (ocrRows.length) await db.offlineOcrQueue.bulkPut(ocrRows);
+      }
+
+      if (allBlobs.length) {
+        await db.blobs.bulkPut(allBlobs);
+      }
+
+      if (migrationRecord) {
+        await db.meta.put({
+          key: MIGRATION_META_KEY,
+          value: migrationRecord,
+          updatedAt: now,
+        });
+      }
+    });
+  }
+
+  private async hydrateAllFromDb(): Promise<void> {
+    if (!this.db) return;
+    const db = this.db;
+
+    const [
+      settingsRow,
+      counterRows,
+      items,
+      movements,
+      invoices,
+      heldBills,
+      physicalCounts,
+      rawPurchaseBills,
+      vendors,
+      vendorLedger,
+      rawOcrQueue,
+      blobs,
+    ] = await Promise.all([
+      db.adminSettings.get('store'),
+      db.counters.toArray(),
+      db.items.toArray(),
+      db.movements.toArray(),
+      db.invoices.toArray(),
+      db.heldBills.toArray(),
+      db.physicalCounts.toArray(),
+      db.purchaseBills.toArray(),
+      db.vendors.toArray(),
+      db.vendorLedger.toArray(),
+      db.offlineOcrQueue.toArray(),
+      db.blobs.toArray(),
+    ]);
+
+    if (settingsRow?.store) {
+      const defaults = createDefaultAdminSettings();
+      const mergedBusinesses = { ...defaults.businesses };
+      for (const [id, biz] of Object.entries(settingsRow.store.businesses || {})) {
+        const base = defaults.businesses[id] ?? Object.values(defaults.businesses)[0];
+        mergedBusinesses[id] = {
+          ...base,
+          ...biz,
+          featureFlags: { ...base.featureFlags, ...(biz.featureFlags ?? {}) },
+          templates: {
+            a4: { ...base.templates.a4, ...(biz.templates?.a4 ?? {}) },
+            thermal80: { ...base.templates.thermal80, ...(biz.templates?.thermal80 ?? {}) },
+            thermal58: { ...base.templates.thermal58, ...(biz.templates?.thermal58 ?? {}) },
+          },
+          printer: { ...base.printer, ...(biz.printer ?? {}) },
+          whatsapp: { ...base.whatsapp, ...(biz.whatsapp ?? {}) },
+          pdf: { ...base.pdf, ...(biz.pdf ?? {}) },
+          device: { ...base.device, ...(biz.device ?? {}) },
+        };
+      }
+      this.adminSettingsState = {
+        activeBusinessId: mergedBusinesses[settingsRow.store.activeBusinessId]
+          ? settingsRow.store.activeBusinessId
+          : defaults.activeBusinessId,
+        businesses: mergedBusinesses,
       };
     }
-    const b = root.businesses[businessId];
-    if (!Array.isArray(b.purchaseBills)) b.purchaseBills = [];
-    if (!Array.isArray(b.vendors)) b.vendors = [];
-    if (!Array.isArray(b.vendorLedger)) b.vendorLedger = [];
-    if (!Array.isArray(b.offlineOcrQueue)) b.offlineOcrQueue = [];
-    return b;
+
+    const blobMap = new Map<string, StoredBlobRecord>();
+    for (const b of blobs) {
+      blobMap.set(b.id, b);
+    }
+
+    const businesses: Record<string, StoredBusinessBucket> = {};
+    const ensure = (bizId: string): StoredBusinessBucket => {
+      if (!businesses[bizId]) businesses[bizId] = createEmptyBucket(bizId);
+      return businesses[bizId];
+    };
+
+    for (const bizId of Object.keys(this.adminSettingsState.businesses)) {
+      ensure(bizId);
+    }
+    for (const r of items) ensure(r.businessId).items.push(r);
+    for (const r of movements) ensure(r.businessId || 'biz-ks-electronics').movements.push(r);
+    for (const r of invoices) ensure(r.businessId).invoices.push(r);
+    for (const r of heldBills) ensure(r.businessId || 'biz-ks-electronics').heldBills.push(r);
+    for (const r of physicalCounts) ensure(r.businessId).physicalCounts.push(r);
+    for (const r of rawPurchaseBills) {
+      ensure(r.businessId).purchaseBills.push(hydratePurchaseBillFromBlobs(r, blobMap));
+    }
+    for (const r of vendors) ensure(r.businessId).vendors.push(r);
+    for (const r of vendorLedger) ensure(r.businessId).vendorLedger.push(r);
+    for (const r of rawOcrQueue) {
+      ensure(r.businessId || 'biz-ks-electronics').offlineOcrQueue.push(
+        hydrateOcrQueueItemFromBlobs(r, blobMap),
+      );
+    }
+
+    // Ensure seeded demo businesses exist if DB was partially initialized
+    const defaults = createSeededRootState();
+    for (const [bizId, seedBucket] of Object.entries(defaults.businesses)) {
+      if (!businesses[bizId] || (businesses[bizId].items.length === 0 && items.length === 0)) {
+        businesses[bizId] = seedBucket;
+      }
+    }
+
+    this.rootState = { version: 2, businesses };
+    const counterMap: Record<string, number> = {};
+    for (const row of counterRows) {
+      counterMap[row.businessId] = row.nextInvoiceSeq;
+    }
+    for (const [bizId, bucket] of Object.entries(businesses)) {
+      counterMap[bizId] = counterMap[bizId] ?? defaultInvoiceCounterForBucket(bucket);
+    }
+    this.countersState = counterMap;
+  }
+
+  private ensureBucket(businessId: string): StoredBusinessBucket {
+    if (!this.rootState.businesses[businessId]) {
+      this.rootState.businesses[businessId] = createEmptyBucket(businessId);
+      this.countersState[businessId] = 1;
+    }
+    return this.rootState.businesses[businessId];
+  }
+
+  private async writeBusinessBucketInTransaction(
+    operation: string,
+    businessId: string,
+    bucket: StoredBusinessBucket,
+    counterSeq: number,
+  ): Promise<void> {
+    if (!this.db) return;
+    const db = this.db;
+    const tables = [
+      db.counters,
+      db.items,
+      db.movements,
+      db.invoices,
+      db.heldBills,
+      db.physicalCounts,
+      db.purchaseBills,
+      db.vendors,
+      db.vendorLedger,
+      db.offlineOcrQueue,
+      db.blobs,
+    ];
+
+    await db.transaction('rw', tables, async () => {
+      await this.runBeforeCommitHook(operation);
+      const now = new Date().toISOString();
+
+      await Promise.all([
+        db.items.where('businessId').equals(businessId).delete(),
+        db.movements.where('businessId').equals(businessId).delete(),
+        db.invoices.where('businessId').equals(businessId).delete(),
+        db.heldBills.where('businessId').equals(businessId).delete(),
+        db.physicalCounts.where('businessId').equals(businessId).delete(),
+        db.purchaseBills.where('businessId').equals(businessId).delete(),
+        db.vendors.where('businessId').equals(businessId).delete(),
+        db.vendorLedger.where('businessId').equals(businessId).delete(),
+        db.offlineOcrQueue.where('businessId').equals(businessId).delete(),
+        db.blobs.where('businessId').equals(businessId).delete(),
+      ]);
+
+      await db.counters.put({
+        businessId,
+        nextInvoiceSeq: counterSeq,
+        updatedAt: now,
+      });
+
+      const blobs: StoredBlobRecord[] = [];
+      const pbRows: StoredPurchaseBillRecord[] = [];
+      for (const pb of bucket.purchaseBills) {
+        const { row, blob } = extractBlobFromPurchaseBill(businessId, pb);
+        pbRows.push(row);
+        if (blob) blobs.push(blob);
+      }
+
+      const ocrRows = [];
+      for (const q of bucket.offlineOcrQueue) {
+        const { row, blobs: pageBlobs } = extractBlobsFromOcrQueueItem(businessId, q);
+        ocrRows.push(row);
+        blobs.push(...pageBlobs);
+      }
+
+      if (bucket.items.length) await db.items.bulkPut(bucket.items);
+      if (bucket.movements.length) await db.movements.bulkPut(bucket.movements);
+      if (bucket.invoices.length) await db.invoices.bulkPut(bucket.invoices);
+      if (bucket.heldBills.length) await db.heldBills.bulkPut(bucket.heldBills);
+      if (bucket.physicalCounts.length) await db.physicalCounts.bulkPut(bucket.physicalCounts);
+      if (pbRows.length) await db.purchaseBills.bulkPut(pbRows);
+      if (bucket.vendors.length) await db.vendors.bulkPut(bucket.vendors);
+      if (bucket.vendorLedger.length) await db.vendorLedger.bulkPut(bucket.vendorLedger);
+      if (ocrRows.length) await db.offlineOcrQueue.bulkPut(ocrRows);
+      if (blobs.length) await db.blobs.bulkPut(blobs);
+    });
+  }
+
+  async retryFailedPersistence(): Promise<void> {
+    if (!this.db) {
+      this.setStorageError(null);
+      return;
+    }
+    await this.enqueueDbCommit('retry_full_persistence', undefined, async () => {
+      await this.persistFullStateToDb('retry_full_persistence');
+    });
+    await this.flush();
   }
 
   getAdminSettings(): AdminSettingsStore {
-    return loadAdminSettings(this.storage);
+    return JSON.parse(JSON.stringify(this.adminSettingsState)) as AdminSettingsStore;
   }
 
   saveAdminSettings(settings: AdminSettingsStore): void {
-    saveAdminSettings(settings, this.storage);
+    this.adminSettingsState = JSON.parse(JSON.stringify(settings)) as AdminSettingsStore;
+    const snapshot = this.adminSettingsState;
+    this.enqueueDbCommit('saveAdminSettings', undefined, async () => {
+      if (!this.db) return;
+      await this.db.transaction('rw', [this.db.adminSettings], async () => {
+        await this.runBeforeCommitHook('saveAdminSettings');
+        await this.db!.adminSettings.put({
+          id: 'store',
+          store: snapshot,
+          updatedAt: new Date().toISOString(),
+        });
+      });
+    });
   }
 
   updateBusinessFeatureFlags(
@@ -1494,32 +2094,68 @@ export class LocalBillingRepository implements IKsBillingRepository {
     return next;
   }
 
+  getInvoiceCounter(businessId: string): number {
+    const bucket = this.ensureBucket(businessId);
+    if (typeof this.countersState[businessId] !== 'number') {
+      this.countersState[businessId] = defaultInvoiceCounterForBucket(bucket);
+    }
+    return this.countersState[businessId];
+  }
+
+  saveInvoiceCounter(businessId: string, nextSeq: number): number {
+    const normalized = Math.max(1, Math.floor(nextSeq));
+    this.countersState[businessId] = normalized;
+    this.enqueueDbCommit('saveInvoiceCounter', businessId, async () => {
+      if (!this.db) return;
+      await this.db.transaction('rw', [this.db.counters], async () => {
+        await this.runBeforeCommitHook('saveInvoiceCounter');
+        await this.db!.counters.put({
+          businessId,
+          nextInvoiceSeq: normalized,
+          updatedAt: new Date().toISOString(),
+        });
+      });
+    });
+    return normalized;
+  }
+
   listItems(businessId: string): ManagedProduct[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
+    const bucket = this.ensureBucket(businessId);
     return bucket.items
       .filter((i) => i.businessId === businessId)
       .map(fromStoredItem);
   }
 
   saveItem(businessId: string, item: ManagedProduct): ManagedProduct {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
+    const bucket = this.ensureBucket(businessId);
     const stored = toStoredItem(businessId, item);
     const exists = bucket.items.some((i) => i.id === stored.id);
     bucket.items = exists
       ? bucket.items.map((i) => (i.id === stored.id ? stored : i))
       : [stored, ...bucket.items];
-    this.writeRoot(root);
+    this.enqueueDbCommit('saveItem', businessId, async () => {
+      if (!this.db) return;
+      await this.db.transaction('rw', [this.db.items], async () => {
+        await this.runBeforeCommitHook('saveItem');
+        await this.db!.items.put(stored);
+      });
+    });
     return fromStoredItem(stored);
   }
 
   saveItems(businessId: string, items: ManagedProduct[]): ManagedProduct[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
-    bucket.items = items.map((i) => toStoredItem(businessId, i));
-    this.writeRoot(root);
-    return bucket.items.map(fromStoredItem);
+    const bucket = this.ensureBucket(businessId);
+    const storedRows = items.map((i) => toStoredItem(businessId, i));
+    bucket.items = storedRows;
+    this.enqueueDbCommit('saveItems', businessId, async () => {
+      if (!this.db) return;
+      await this.db.transaction('rw', [this.db.items], async () => {
+        await this.runBeforeCommitHook('saveItems');
+        await this.db!.items.where('businessId').equals(businessId).delete();
+        if (storedRows.length) await this.db!.items.bulkPut(storedRows);
+      });
+    });
+    return storedRows.map(fromStoredItem);
   }
 
   bulkUpdateSellable(
@@ -1568,60 +2204,77 @@ export class LocalBillingRepository implements IKsBillingRepository {
   }
 
   listMovements(businessId: string): StockMovement[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
+    const bucket = this.ensureBucket(businessId);
     return bucket.movements.filter((m) => m.businessId === businessId);
   }
 
   saveMovements(businessId: string, movements: StockMovement[]): StockMovement[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
-    bucket.movements = movements.map((m) => ({
+    const bucket = this.ensureBucket(businessId);
+    const rows = movements.map((m) => ({
       ...m,
       id: isValidUuid(m.id) ? m.id : generateUuid(),
       businessId,
     }));
-    this.writeRoot(root);
-    return bucket.movements;
+    bucket.movements = rows;
+    this.enqueueDbCommit('saveMovements', businessId, async () => {
+      if (!this.db) return;
+      await this.db.transaction('rw', [this.db.movements], async () => {
+        await this.runBeforeCommitHook('saveMovements');
+        await this.db!.movements.where('businessId').equals(businessId).delete();
+        if (rows.length) await this.db!.movements.bulkPut(rows);
+      });
+    });
+    return rows;
   }
 
   listInvoices(businessId: string): CompletedBill[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
+    const bucket = this.ensureBucket(businessId);
     return bucket.invoices
       .filter((inv) => inv.businessId === businessId)
       .map(fromStoredInvoice);
   }
 
   saveInvoices(businessId: string, invoices: CompletedBill[]): CompletedBill[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
-    bucket.invoices = invoices.map((inv) => toStoredInvoice(businessId, inv));
-    this.writeRoot(root);
-    return bucket.invoices.map(fromStoredInvoice);
+    const bucket = this.ensureBucket(businessId);
+    const rows = invoices.map((inv) => toStoredInvoice(businessId, inv));
+    bucket.invoices = rows;
+    this.enqueueDbCommit('saveInvoices', businessId, async () => {
+      if (!this.db) return;
+      await this.db.transaction('rw', [this.db.invoices], async () => {
+        await this.runBeforeCommitHook('saveInvoices');
+        await this.db!.invoices.where('businessId').equals(businessId).delete();
+        if (rows.length) await this.db!.invoices.bulkPut(rows);
+      });
+    });
+    return rows.map(fromStoredInvoice);
   }
 
   listHeldBills(businessId: string): HeldBill[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
+    const bucket = this.ensureBucket(businessId);
     return bucket.heldBills.filter((h) => !h.businessId || h.businessId === businessId);
   }
 
   saveHeldBills(businessId: string, heldBills: HeldBill[]): HeldBill[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
-    bucket.heldBills = heldBills.map((h) => ({
+    const bucket = this.ensureBucket(businessId);
+    const rows = heldBills.map((h) => ({
       ...h,
       id: isValidUuid(h.id) ? h.id : generateUuid(),
       businessId,
     }));
-    this.writeRoot(root);
-    return bucket.heldBills;
+    bucket.heldBills = rows;
+    this.enqueueDbCommit('saveHeldBills', businessId, async () => {
+      if (!this.db) return;
+      await this.db.transaction('rw', [this.db.heldBills], async () => {
+        await this.runBeforeCommitHook('saveHeldBills');
+        await this.db!.heldBills.where('businessId').equals(businessId).delete();
+        if (rows.length) await this.db!.heldBills.bulkPut(rows);
+      });
+    });
+    return rows;
   }
 
   listPhysicalCounts(businessId: string): PhysicalStockCountRecord[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
+    const bucket = this.ensureBucket(businessId);
     return bucket.physicalCounts.filter((p) => p.businessId === businessId);
   }
 
@@ -1629,68 +2282,108 @@ export class LocalBillingRepository implements IKsBillingRepository {
     businessId: string,
     counts: PhysicalStockCountRecord[],
   ): PhysicalStockCountRecord[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
-    bucket.physicalCounts = counts.map((c) => ({
+    const bucket = this.ensureBucket(businessId);
+    const rows = counts.map((c) => ({
       ...c,
       id: isValidUuid(c.id) ? c.id : generateUuid(),
       businessId,
     }));
-    this.writeRoot(root);
-    return bucket.physicalCounts;
+    bucket.physicalCounts = rows;
+    this.enqueueDbCommit('savePhysicalCounts', businessId, async () => {
+      if (!this.db) return;
+      await this.db.transaction('rw', [this.db.physicalCounts], async () => {
+        await this.runBeforeCommitHook('savePhysicalCounts');
+        await this.db!.physicalCounts.where('businessId').equals(businessId).delete();
+        if (rows.length) await this.db!.physicalCounts.bulkPut(rows);
+      });
+    });
+    return rows;
   }
 
   listPurchaseBills(businessId: string): PurchaseBill[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
+    const bucket = this.ensureBucket(businessId);
     return bucket.purchaseBills
       .filter((b) => b.businessId === businessId)
       .map(fromStoredPurchaseBill);
   }
 
   savePurchaseBills(businessId: string, bills: PurchaseBill[]): PurchaseBill[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
-    bucket.purchaseBills = bills.map((b) => toStoredPurchaseBill(businessId, b));
-    this.writeRoot(root);
-    return bucket.purchaseBills.map(fromStoredPurchaseBill);
+    const bucket = this.ensureBucket(businessId);
+    const storedRows = bills.map((b) => toStoredPurchaseBill(businessId, b));
+    bucket.purchaseBills = storedRows;
+    this.enqueueDbCommit('savePurchaseBills', businessId, async () => {
+      if (!this.db) return;
+      await this.db.transaction('rw', [this.db.purchaseBills, this.db.blobs], async () => {
+        await this.runBeforeCommitHook('savePurchaseBills');
+        await this.db!.purchaseBills.where('businessId').equals(businessId).delete();
+        const existingPhotoBlobs = await this.db!.blobs
+          .where('businessId')
+          .equals(businessId)
+          .filter((b) => b.ownerType === 'purchase_bill_photo')
+          .primaryKeys();
+        if (existingPhotoBlobs.length) {
+          await this.db!.blobs.bulkDelete(existingPhotoBlobs);
+        }
+        const pbRows: StoredPurchaseBillRecord[] = [];
+        const newBlobs: StoredBlobRecord[] = [];
+        for (const pb of storedRows) {
+          const { row, blob } = extractBlobFromPurchaseBill(businessId, pb);
+          pbRows.push(row);
+          if (blob) newBlobs.push(blob);
+        }
+        if (pbRows.length) await this.db!.purchaseBills.bulkPut(pbRows);
+        if (newBlobs.length) await this.db!.blobs.bulkPut(newBlobs);
+      });
+    });
+    return storedRows.map(fromStoredPurchaseBill);
   }
 
   listVendors(businessId: string): VendorRecord[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
+    const bucket = this.ensureBucket(businessId);
     return bucket.vendors
       .filter((v) => v.businessId === businessId)
       .map(fromStoredVendor);
   }
 
   saveVendors(businessId: string, vendors: VendorRecord[]): VendorRecord[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
-    bucket.vendors = vendors.map((v) => toStoredVendor(businessId, v));
-    this.writeRoot(root);
-    return bucket.vendors.map(fromStoredVendor);
+    const bucket = this.ensureBucket(businessId);
+    const rows = vendors.map((v) => toStoredVendor(businessId, v));
+    bucket.vendors = rows;
+    this.enqueueDbCommit('saveVendors', businessId, async () => {
+      if (!this.db) return;
+      await this.db.transaction('rw', [this.db.vendors], async () => {
+        await this.runBeforeCommitHook('saveVendors');
+        await this.db!.vendors.where('businessId').equals(businessId).delete();
+        if (rows.length) await this.db!.vendors.bulkPut(rows);
+      });
+    });
+    return rows.map(fromStoredVendor);
   }
 
   listVendorLedger(businessId: string): VendorLedgerEntry[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
+    const bucket = this.ensureBucket(businessId);
     return bucket.vendorLedger
       .filter((e) => e.businessId === businessId)
       .map(fromStoredVendorLedger);
   }
 
   saveVendorLedger(businessId: string, entries: VendorLedgerEntry[]): VendorLedgerEntry[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
-    bucket.vendorLedger = entries.map((e) => toStoredVendorLedger(businessId, e));
-    this.writeRoot(root);
-    return bucket.vendorLedger.map(fromStoredVendorLedger);
+    const bucket = this.ensureBucket(businessId);
+    const rows = entries.map((e) => toStoredVendorLedger(businessId, e));
+    bucket.vendorLedger = rows;
+    this.enqueueDbCommit('saveVendorLedger', businessId, async () => {
+      if (!this.db) return;
+      await this.db.transaction('rw', [this.db.vendorLedger], async () => {
+        await this.runBeforeCommitHook('saveVendorLedger');
+        await this.db!.vendorLedger.where('businessId').equals(businessId).delete();
+        if (rows.length) await this.db!.vendorLedger.bulkPut(rows);
+      });
+    });
+    return rows.map(fromStoredVendorLedger);
   }
 
   listOfflineOcrQueue(businessId: string): OfflineOcrQueueItem[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
+    const bucket = this.ensureBucket(businessId);
     return bucket.offlineOcrQueue.filter((q) => q.businessId === businessId);
   }
 
@@ -1698,28 +2391,49 @@ export class LocalBillingRepository implements IKsBillingRepository {
     businessId: string,
     items: OfflineOcrQueueItem[],
   ): OfflineOcrQueueItem[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
-    bucket.offlineOcrQueue = items.map((q) => ({
+    const bucket = this.ensureBucket(businessId);
+    const normalized = items.map((q) => ({
       ...q,
       id: isValidUuid(q.id) ? q.id : generateUuid(),
       businessId,
     }));
-    this.writeRoot(root);
-    return bucket.offlineOcrQueue;
+    bucket.offlineOcrQueue = normalized;
+    this.enqueueDbCommit('saveOfflineOcrQueue', businessId, async () => {
+      if (!this.db) return;
+      await this.db.transaction('rw', [this.db.offlineOcrQueue, this.db.blobs], async () => {
+        await this.runBeforeCommitHook('saveOfflineOcrQueue');
+        await this.db!.offlineOcrQueue.where('businessId').equals(businessId).delete();
+        const oldOcrBlobs = await this.db!.blobs
+          .where('businessId')
+          .equals(businessId)
+          .filter((b) => b.ownerType === 'ocr_page')
+          .primaryKeys();
+        if (oldOcrBlobs.length) {
+          await this.db!.blobs.bulkDelete(oldOcrBlobs);
+        }
+        const ocrRows = [];
+        const newBlobs: StoredBlobRecord[] = [];
+        for (const q of normalized) {
+          const { row, blobs } = extractBlobsFromOcrQueueItem(businessId, q);
+          ocrRows.push(row);
+          newBlobs.push(...blobs);
+        }
+        if (ocrRows.length) await this.db!.offlineOcrQueue.bulkPut(ocrRows);
+        if (newBlobs.length) await this.db!.blobs.bulkPut(newBlobs);
+      });
+    });
+    return normalized;
   }
 
-  runAtomicTransaction<T>(
+  private stageAtomicTransaction<T>(
     businessId: string,
     work: (tx: AtomicTransactionContext) => T,
-  ): T {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
-
-    // Stage deep-cloned working copies so any thrown error leaves storage 100% untouched
+  ): { result: T; nextBucket: StoredBusinessBucket; nextCounter: number } {
+    const bucket = this.ensureBucket(businessId);
     let stagedItems: ManagedProduct[] = bucket.items.map(fromStoredItem);
     let stagedMovements: StockMovement[] = bucket.movements.map((m) => ({ ...m }));
     let stagedInvoices: CompletedBill[] = bucket.invoices.map(fromStoredInvoice);
+    let stagedCounter: number = this.getInvoiceCounter(businessId);
     let stagedCounts: PhysicalStockCountRecord[] = bucket.physicalCounts.map((c) => ({
       ...c,
       entries: c.entries.map((e) => ({ ...e })),
@@ -1748,6 +2462,10 @@ export class LocalBillingRepository implements IKsBillingRepository {
           id: inv.id && isValidUuid(inv.id) ? inv.id : generateUuid(),
           businessId,
         }));
+      },
+      getInvoiceCounter: () => stagedCounter,
+      saveInvoiceCounter: (nextSeq) => {
+        stagedCounter = Math.max(1, Math.floor(nextSeq));
       },
       getPhysicalCounts: () => stagedCounts.map((c) => ({ ...c })),
       savePhysicalCounts: (next) => {
@@ -1790,9 +2508,7 @@ export class LocalBillingRepository implements IKsBillingRepository {
     };
 
     const result = work(tx);
-
-    // Commit atomically in one write
-    root.businesses[businessId] = {
+    const nextBucket: StoredBusinessBucket = {
       ...bucket,
       items: stagedItems.map((i) => toStoredItem(businessId, i)),
       movements: stagedMovements,
@@ -1802,26 +2518,247 @@ export class LocalBillingRepository implements IKsBillingRepository {
       vendors: stagedVendors.map((v) => toStoredVendor(businessId, v)),
       vendorLedger: stagedVendorLedger.map((e) => toStoredVendorLedger(businessId, e)),
     };
-    this.writeRoot(root);
+    return { result, nextBucket, nextCounter: stagedCounter };
+  }
+
+  runAtomicTransaction<T>(
+    businessId: string,
+    work: (tx: AtomicTransactionContext) => T,
+  ): T {
+    const { result, nextBucket, nextCounter } = this.stageAtomicTransaction(businessId, work);
+    this.rootState.businesses[businessId] = nextBucket;
+    this.countersState[businessId] = nextCounter;
+    const commitBucket = cloneBucket(nextBucket);
+
+    this.enqueueDbCommit('runAtomicTransaction', businessId, async () => {
+      await this.writeBusinessBucketInTransaction(
+        'runAtomicTransaction',
+        businessId,
+        commitBucket,
+        nextCounter,
+      );
+    });
     return result;
   }
 
+  async runAtomicTransactionAsync<T>(
+    businessId: string,
+    work: (tx: AtomicTransactionContext) => T,
+  ): Promise<T> {
+    const previousBucket = cloneBucket(this.ensureBucket(businessId));
+    const previousCounter = this.getInvoiceCounter(businessId);
+    const { result, nextBucket, nextCounter } = this.stageAtomicTransaction(businessId, work);
+    const commitBucket = cloneBucket(nextBucket);
+
+    this.rootState.businesses[businessId] = nextBucket;
+    this.countersState[businessId] = nextCounter;
+
+    try {
+      await this.enqueueDbCommit('runAtomicTransactionAsync', businessId, async () => {
+        await this.writeBusinessBucketInTransaction(
+          'runAtomicTransactionAsync',
+          businessId,
+          commitBucket,
+          nextCounter,
+        );
+      });
+      return result;
+    } catch (err) {
+      // Roll back in-memory mirror if IndexedDB commit failed
+      this.rootState.businesses[businessId] = previousBucket;
+      this.countersState[businessId] = previousCounter;
+      throw err;
+    }
+  }
+
+  async getStorageUsage(): Promise<StorageUsageInfo> {
+    let usageBytes = 0;
+    let quotaBytes = 0;
+    let persisted: boolean | null = this.persistedFlag;
+    let estimatedFromRecords = false;
+
+    if (typeof navigator !== 'undefined' && navigator.storage) {
+      if (typeof navigator.storage.persisted === 'function') {
+        try {
+          persisted = await navigator.storage.persisted();
+          this.persistedFlag = persisted;
+        } catch {
+          // ignore
+        }
+      }
+      if (typeof navigator.storage.estimate === 'function') {
+        try {
+          const est = await navigator.storage.estimate();
+          usageBytes = est.usage ?? 0;
+          quotaBytes = est.quota ?? 0;
+        } catch {
+          // fallback below
+        }
+      }
+    }
+
+    let tableCounts = {
+      items: 0,
+      invoices: 0,
+      purchaseBills: 0,
+      movements: 0,
+      vendors: 0,
+      blobs: 0,
+    };
+    let blobBytes = 0;
+
+    if (this.db) {
+      const [items, invoices, purchaseBills, movements, vendors, blobs] = await Promise.all([
+        this.db.items.count(),
+        this.db.invoices.count(),
+        this.db.purchaseBills.count(),
+        this.db.movements.count(),
+        this.db.vendors.count(),
+        this.db.blobs.toArray(),
+      ]);
+      tableCounts = {
+        items,
+        invoices,
+        purchaseBills,
+        movements,
+        vendors,
+        blobs: blobs.length,
+      };
+      blobBytes = blobs.reduce((sum, b) => sum + (b.sizeBytes || b.data.length), 0);
+    } else {
+      for (const b of Object.values(this.rootState.businesses)) {
+        tableCounts.items += b.items.length;
+        tableCounts.invoices += b.invoices.length;
+        tableCounts.purchaseBills += b.purchaseBills.length;
+        tableCounts.movements += b.movements.length;
+        tableCounts.vendors += b.vendors.length;
+      }
+    }
+
+    if (usageBytes === 0) {
+      estimatedFromRecords = true;
+      const serializedSize = JSON.stringify({
+        admin: this.adminSettingsState,
+        businesses: this.rootState.businesses,
+      }).length;
+      usageBytes = serializedSize + blobBytes;
+      if (quotaBytes === 0) {
+        quotaBytes = 250 * 1024 * 1024;
+      }
+    }
+
+    const percentUsed =
+      quotaBytes > 0 ? Math.min(100, Math.round((usageBytes / quotaBytes) * 1000) / 10) : 0;
+
+    return {
+      usageBytes,
+      quotaBytes,
+      percentUsed,
+      persisted,
+      estimatedFromRecords,
+      tableCounts,
+      blobBytes,
+    };
+  }
+
+  async exportBackupJson(): Promise<string> {
+    await this.flush().catch(() => {
+      // Allow emergency export even when IndexedDB failed so user never loses UI data!
+    });
+    return JSON.stringify(
+      {
+        schema: 'ks-billing-backup-v1',
+        exportedAt: new Date().toISOString(),
+        adminSettings: this.adminSettingsState,
+        counters: this.countersState,
+        businesses: this.rootState.businesses,
+      },
+      null,
+      2,
+    );
+  }
+
+  async importBackupJson(jsonText: string): Promise<{
+    businessCount: number;
+    itemCount: number;
+    invoiceCount: number;
+    purchaseBillCount: number;
+  }> {
+    let parsed: {
+      schema?: string;
+      adminSettings?: AdminSettingsStore;
+      counters?: Record<string, number>;
+      businesses?: Record<string, Partial<StoredBusinessBucket>>;
+    };
+    try {
+      parsed = JSON.parse(jsonText);
+    } catch {
+      throw new Error('Invalid JSON backup file.');
+    }
+
+    if (!parsed || typeof parsed !== 'object' || !parsed.businesses) {
+      throw new Error('Backup file is missing KS Billing business records.');
+    }
+
+    const prevRoot = JSON.parse(JSON.stringify(this.rootState)) as RepositoryRootState;
+    const prevAdmin = JSON.parse(JSON.stringify(this.adminSettingsState)) as AdminSettingsStore;
+    const prevCounters = { ...this.countersState };
+
+    try {
+      if (parsed.adminSettings?.businesses) {
+        this.adminSettingsState = parsed.adminSettings;
+      }
+      this.mergeBusinessesIntoRoot(parsed.businesses);
+      if (parsed.counters && typeof parsed.counters === 'object') {
+        this.countersState = { ...this.countersState, ...parsed.counters };
+      }
+
+      if (this.db) {
+        await this.enqueueDbCommit('importBackupJson', undefined, async () => {
+          await this.persistFullStateToDb('importBackupJson');
+        });
+        await this.flush();
+      }
+    } catch (err) {
+      this.rootState = prevRoot;
+      this.adminSettingsState = prevAdmin;
+      this.countersState = prevCounters;
+      throw err;
+    }
+
+    const buckets = Object.values(this.rootState.businesses);
+    return {
+      businessCount: buckets.length,
+      itemCount: buckets.reduce((s, b) => s + b.items.length, 0),
+      invoiceCount: buckets.reduce((s, b) => s + b.invoices.length, 0),
+      purchaseBillCount: buckets.reduce((s, b) => s + b.purchaseBills.length, 0),
+    };
+  }
+
   inspectRawStoredItems(businessId: string): StoredItemRecord[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
+    const bucket = this.ensureBucket(businessId);
     return bucket.items.map((i) => ({ ...i }));
   }
 
   inspectRawStoredInvoices(businessId: string): StoredInvoiceRecord[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
+    const bucket = this.ensureBucket(businessId);
     return bucket.invoices.map((i) => ({ ...i }));
   }
 
   inspectRawStoredPurchaseBills(businessId: string): StoredPurchaseBillRecord[] {
-    const root = this.readRoot();
-    const bucket = this.ensureBucket(root, businessId);
+    const bucket = this.ensureBucket(businessId);
     return bucket.purchaseBills.map((b) => ({ ...b }));
+  }
+
+  async inspectRawBlobs(businessId: string): Promise<StoredBlobRecord[]> {
+    if (!this.db) return [];
+    await this.flush().catch(() => {});
+    return this.db.blobs.where('businessId').equals(businessId).toArray();
+  }
+
+  /** Exposed strictly for tests/verification to inspect normalized Dexie tables directly. */
+  getDexieDb(): KsBillingDexieDb | null {
+    return this.db;
   }
 }
 
