@@ -1,6 +1,8 @@
 import {
   AdminSettingsStore,
+  BusinessFeatureFlags,
   BusinessInvoiceConfig,
+  BusinessPresetType,
   DetectedDeviceCapabilities,
   InvoiceFormat,
   PreviewInvoiceData,
@@ -10,6 +12,55 @@ import { CompletedBill } from '../types/billing';
 import { calculateBillSummary, formatCurrency } from './billing';
 
 export const ADMIN_SETTINGS_STORAGE_KEY = 'ks_billing_admin_settings_v1';
+
+export function createFeatureFlagsForPreset(presetType: BusinessPresetType): BusinessFeatureFlags {
+  if (presetType === 'restaurant') {
+    return {
+      presetType: 'restaurant',
+      enableRawMaterials: true,
+      enableRecipes: true,
+      enablePortionVariants: true,
+      enableServices: true,
+      allowNegativeStock: true,
+      stockDeductionTrigger: 'bill_save',
+      defaultRecipeMarginType: 'percent',
+      defaultRecipeMarginValue: 65,
+      ocrProvider: 'gemini',
+      purchasePricingMode: 'margin',
+      voiceGeminiFallbackEnabled: false,
+    };
+  }
+  if (presetType === 'retail') {
+    return {
+      presetType: 'retail',
+      enableRawMaterials: false,
+      enableRecipes: false,
+      enablePortionVariants: false,
+      enableServices: true,
+      allowNegativeStock: false,
+      stockDeductionTrigger: 'bill_save',
+      defaultRecipeMarginType: 'percent',
+      defaultRecipeMarginValue: 25,
+      ocrProvider: 'gemini',
+      purchasePricingMode: 'margin',
+      voiceGeminiFallbackEnabled: false,
+    };
+  }
+  return {
+    presetType: 'computer_shop',
+    enableRawMaterials: false,
+    enableRecipes: false,
+    enablePortionVariants: false,
+    enableServices: true,
+    allowNegativeStock: false,
+    stockDeductionTrigger: 'bill_save',
+    defaultRecipeMarginType: 'percent',
+    defaultRecipeMarginValue: 28,
+    ocrProvider: 'gemini',
+    purchasePricingMode: 'margin',
+    voiceGeminiFallbackEnabled: false,
+  };
+}
 
 export const PRINTER_OPTIONS = {
   a4: [
@@ -52,13 +103,18 @@ export function createBusinessConfig(
     gstin: string;
     registrationDetails: string;
     defaultFormat?: InvoiceFormat;
+    presetType?: BusinessPresetType;
+    isDemoBusiness?: boolean;
   },
 ): BusinessInvoiceConfig {
   const defaultFormat = overrides.defaultFormat ?? 'thermal80';
+  const presetType = overrides.presetType ?? 'computer_shop';
   return {
     businessId,
     businessName: overrides.businessName,
     businessTagline: overrides.businessTagline,
+    isDemoBusiness: overrides.isDemoBusiness ?? false,
+    featureFlags: createFeatureFlagsForPreset(presetType),
     defaultFormat,
     defaultLanguage: 'en',
     customerShareFormat: 'a4',
@@ -182,6 +238,8 @@ export function createDefaultAdminSettings(): AdminSettingsStore {
     gstin: '33AABCK7740M1Z4',
     registrationDetails: 'UDYAM-TN-02-0048219 · ISO 9001:2015',
     defaultFormat: 'thermal80',
+    presetType: 'computer_shop',
+    isDemoBusiness: true,
   });
 
   const supermart = createBusinessConfig('biz-ks-supermart', {
@@ -196,6 +254,24 @@ export function createDefaultAdminSettings(): AdminSettingsStore {
     gstin: '33AACCK4192R1Z8',
     registrationDetails: 'FSSAI: 12423008001924 · TN Shop Reg: CBE/2026/412',
     defaultFormat: 'thermal58',
+    presetType: 'retail',
+    isDemoBusiness: true,
+  });
+
+  const restaurant = createBusinessConfig('biz-ks-restaurant', {
+    businessName: 'KS Spice Kitchen & Hotel (Demo)',
+    businessNameTamil: 'கே.எஸ் ஸ்பைஸ் கிச்சன் & ஹோட்டல் (டெமோ)',
+    businessTagline: 'Biryani · South Indian Kitchen · Raw Materials & Recipes',
+    logoText: 'SK',
+    fullAddress: '28 Cathedral Road, Gopalapuram, Chennai, Tamil Nadu - 600086',
+    shortAddress: '28 Cathedral Rd, Gopalapuram, Chennai',
+    phone: '+91 98409 77512',
+    whatsappNumber: '+91 98409 77512',
+    gstin: '33AADCK9921H1Z2',
+    registrationDetails: 'FSSAI: 12426002004811 · Hospitality POS',
+    defaultFormat: 'thermal80',
+    presetType: 'restaurant',
+    isDemoBusiness: true,
   });
 
   return {
@@ -203,6 +279,7 @@ export function createDefaultAdminSettings(): AdminSettingsStore {
     businesses: {
       [electronics.businessId]: electronics,
       [supermart.businessId]: supermart,
+      [restaurant.businessId]: restaurant,
     },
   };
 }
@@ -224,6 +301,10 @@ export function loadAdminSettings(storage?: Pick<Storage, 'getItem'>): AdminSett
         mergedBusinesses[id] = {
           ...base,
           ...biz,
+          featureFlags: {
+            ...base.featureFlags,
+            ...(biz.featureFlags ?? {}),
+          },
           templates: {
             a4: { ...base.templates.a4, ...biz.templates.a4 },
             thermal80: { ...base.templates.thermal80, ...biz.templates.thermal80 },

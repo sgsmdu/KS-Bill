@@ -294,7 +294,7 @@ test('Machine Mode Scenarios 7 & 8: invalid code shows Product Not Found; Backsp
 test('Admin Settings: multi-business template isolation, selective reset, and localStorage persistence', () => {
   const store = createDefaultAdminSettings();
   const bizIds = Object.keys(store.businesses);
-  assert.equal(bizIds.length, 2);
+  assert.equal(bizIds.length, 3);
 
   const bizA = store.businesses[bizIds[0]];
   const bizB = store.businesses[bizIds[1]];

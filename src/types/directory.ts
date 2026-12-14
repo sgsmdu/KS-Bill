@@ -28,6 +28,7 @@ export interface AuditLogEntry {
 
 export interface PartyBaseRecord {
   id: string;
+  businessId?: string;
   name: string;
   phone: string;
   alternatePhone?: string;
@@ -80,6 +81,7 @@ export type CustomerLedgerEntryType =
 
 export interface CustomerLedgerEntry {
   id: string;
+  businessId?: string;
   customerId: string;
   date: string;
   reference: string;
@@ -110,7 +112,9 @@ export type VendorLedgerEntryType =
 
 export interface VendorLedgerEntry {
   id: string;
+  businessId?: string;
   vendorId: string;
+  purchaseBillId?: string;
   date: string;
   reference: string;
   type: VendorLedgerEntryType;

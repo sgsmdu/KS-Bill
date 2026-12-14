@@ -587,9 +587,26 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
                         <span className="text-[10px] sm:text-[11px] font-semibold text-slate-900 leading-[1.2] line-clamp-2 break-words">
                           {product.shortName}
                         </span>
-                        <span className="font-mono tabular-nums text-[10px] sm:text-xs font-bold text-blue-700 leading-tight mt-auto pt-0.5">
-                          {formatCompactPrice(product.price)}
-                        </span>
+                        <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-0.5 mt-auto pt-0.5">
+                          <span className="font-mono tabular-nums text-[10px] sm:text-xs font-bold text-blue-700 leading-tight">
+                            {formatCompactPrice(product.price)}
+                          </span>
+                          {product.sellMode === 'recipe' &&
+                            typeof product.canMakePortions === 'number' && (
+                              <span
+                                data-testid={`tile-can-make-${product.plu}`}
+                                className={`font-mono text-[8px] sm:text-[9.5px] font-bold px-1 py-0.5 rounded leading-none whitespace-nowrap shrink-0 ${
+                                  product.canMakePortions <= 0
+                                    ? 'bg-rose-100 text-rose-700'
+                                    : product.canMakePortions <= 5
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-emerald-50 text-emerald-700'
+                                }`}
+                              >
+                                {product.canMakePortions} left
+                              </span>
+                            )}
+                        </div>
                       </div>
                     </button>
 

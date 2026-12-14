@@ -338,8 +338,9 @@ describe('Multilingual Voice Billing Parser (Tamil / English / Tanglish)', () =>
     assert.equal(res.items[0].matchedProduct?.id, 'p-136');
     assert.equal(res.items[0].quantity, 2);
 
-    assert.equal(res.items[1].status, 'matched');
-    assert.equal(res.items[1].matchedProduct?.id, 'p-102');
+    assert.equal(res.items[1].status, 'ambiguous');
+    assert.ok((res.items[1].candidateProducts ?? []).some((p) => p.id === 'p-102'));
+    assert.ok((res.items[1].candidateProducts ?? []).length <= 5);
     assert.equal(res.items[1].quantity, 3);
 
     assert.equal(res.items[2].status, 'matched');

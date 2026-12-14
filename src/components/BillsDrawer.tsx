@@ -1,5 +1,5 @@
-import React from 'react';
-import { Clock, PauseCircle, Printer, X } from 'lucide-react';
+import React, { useState } from 'react';
+import { AlertTriangle, Clock, PauseCircle, Printer, RotateCcw, X } from 'lucide-react';
 import { CompletedBill, HeldBill } from '../types/billing';
 import { calculateBillSummary, formatCompactPrice } from '../utils/billing';
 
@@ -11,6 +11,11 @@ interface BillsDrawerProps {
   recentBills: CompletedBill[];
   onResumeHeld: (held: HeldBill) => void;
   onViewReceipt: (bill: CompletedBill) => void;
+  onCancelOrReturnBill?: (
+    bill: CompletedBill,
+    mode: 'Cancelled' | 'Returned',
+    reason: string,
+  ) => void;
   onClose: () => void;
 }
 
@@ -22,8 +27,13 @@ export const BillsDrawer: React.FC<BillsDrawerProps> = ({
   recentBills,
   onResumeHeld,
   onViewReceipt,
+  onCancelOrReturnBill,
   onClose,
 }) => {
+  const [confirmingKey, setConfirmingKey] = useState<string | null>(null);
+  const [confirmMode, setConfirmMode] = useState<'Cancelled' | 'Returned'>('Cancelled');
+  const [reason, setReason] = useState<string>('');
+
   if (!isOpen) return null;
 
   return (
@@ -36,7 +46,7 @@ export const BillsDrawer: React.FC<BillsDrawerProps> = ({
       <div className="bg-white w-full max-w-md h-full shadow-2xl border-l border-slate-200 flex flex-col">
         <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
           <h2 id="bills-drawer-title" className="text-base font-bold text-slate-900">
-            {activeTab === 'held' ? 'Hold Bills' : 'Recent Bills'}
+            {activeTab === 'held' ? 'Hold Bills' : 'Recent Bills / சமீபத்திய பில்கள்'}
           </h2>
           <button
             type="button"
@@ -126,34 +136,139 @@ export const BillsDrawer: React.FC<BillsDrawerProps> = ({
             )
           ) : recentBills.length === 0 ? (
             <div className="py-12 text-center text-xs text-slate-500">
-              No recent bills yet. Completed bills will appear here for quick preview and print.
+              No recent bills yet. Completed bills will appear here for quick preview, print, or
+              atomic cancel/return.
             </div>
           ) : (
             <div className="divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden bg-white">
-              {recentBills.map((bill) => (
-                <button
-                  key={bill.invoiceNumber}
-                  type="button"
-                  onClick={() => onViewReceipt(bill)}
-                  aria-label={`Open bill ${bill.invoiceNumber} for ${bill.customer.name}`}
-                  className="w-full px-4 py-3 text-left hover:bg-slate-50 transition-colors flex items-center justify-between gap-3 cursor-pointer"
-                >
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-slate-900 truncate">
-                      {bill.customer.name}
+              {recentBills.map((bill) => {
+                const status = bill.status ?? 'Confirmed';
+                const isReversed = status === 'Cancelled' || status === 'Returned';
+                const billKey = bill.id || bill.invoiceNumber;
+                const isConfirming = confirmingKey === billKey;
+
+                return (
+                  <div
+                    key={billKey}
+                    className={`px-4 py-3 space-y-2 ${isReversed ? 'bg-slate-50/80' : 'hover:bg-slate-50/50'}`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onViewReceipt(bill)}
+                        aria-label={`Open bill ${bill.invoiceNumber} for ${bill.customer.name}`}
+                        className="min-w-0 flex-1 text-left cursor-pointer"
+                      >
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-sm font-semibold text-slate-900 truncate">
+                            {bill.customer.name}
+                          </span>
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                              status === 'Cancelled'
+                                ? 'bg-rose-100 text-rose-800'
+                                : status === 'Returned'
+                                  ? 'bg-amber-100 text-amber-900'
+                                  : 'bg-emerald-50 text-emerald-700'
+                            }`}
+                          >
+                            {status}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 font-mono mt-0.5">
+                          {bill.invoiceNumber} · {bill.paymentMethod} · {bill.summary.totalQty} Qty
+                        </div>
+                      </button>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-mono tabular-nums text-sm font-bold text-slate-900">
+                          {formatCompactPrice(bill.summary.grandTotal)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onViewReceipt(bill)}
+                          aria-label={`Preview ${bill.invoiceNumber}`}
+                          className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-600 cursor-pointer"
+                        >
+                          <Printer className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="text-[11px] text-slate-500 font-mono mt-0.5">
-                      {bill.invoiceNumber} · {bill.paymentMethod} · {bill.summary.totalQty} Qty
-                    </div>
+
+                    {bill.negativeStockWarnings && bill.negativeStockWarnings.length > 0 && (
+                      <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[11px] text-amber-900 flex items-start gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                        <span>{bill.negativeStockWarnings.join('; ')}</span>
+                      </div>
+                    )}
+
+                    {onCancelOrReturnBill && !isReversed && !isConfirming && (
+                      <div className="flex items-center gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          data-testid={`btn-cancel-bill-${bill.invoiceNumber}`}
+                          onClick={() => {
+                            setConfirmingKey(billKey);
+                            setConfirmMode('Cancelled');
+                            setReason('');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 hover:bg-rose-100 px-2 py-1 text-[11px] font-semibold text-rose-700 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Cancel Bill (Reverse Stock)</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`btn-return-bill-${bill.invoiceNumber}`}
+                          onClick={() => {
+                            setConfirmingKey(billKey);
+                            setConfirmMode('Returned');
+                            setReason('');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 hover:bg-amber-100 px-2 py-1 text-[11px] font-semibold text-amber-900 cursor-pointer"
+                        >
+                          <span>Return</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {isConfirming && onCancelOrReturnBill && (
+                      <div className="rounded-lg border border-rose-200 bg-rose-50/70 p-2.5 space-y-2">
+                        <div className="text-[11px] font-bold text-rose-900">
+                          Confirm {confirmMode} &amp; Reverse Stock Movements / இருப்பு திரும்பச் சேர்
+                        </div>
+                        <input
+                          type="text"
+                          value={reason}
+                          onChange={(e) => setReason(e.target.value)}
+                          placeholder="Reason (e.g. Wrong order / Customer return)"
+                          className="w-full h-8 px-2 rounded border border-rose-200 bg-white text-xs text-slate-900"
+                        />
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setConfirmingKey(null)}
+                            className="h-7 px-2.5 rounded border border-slate-300 bg-white text-[11px] font-semibold text-slate-700 cursor-pointer"
+                          >
+                            Back
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`confirm-cancel-bill-${bill.invoiceNumber}`}
+                            onClick={() => {
+                              onCancelOrReturnBill(bill, confirmMode, reason.trim());
+                              setConfirmingKey(null);
+                            }}
+                            className="h-7 px-3 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer"
+                          >
+                            Confirm {confirmMode}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="font-mono tabular-nums text-sm font-bold text-slate-900">
-                      {formatCompactPrice(bill.summary.grandTotal)}
-                    </span>
-                    <Printer className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
-                  </div>
-                </button>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

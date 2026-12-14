@@ -1,180 +1,231 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Camera,
   CheckCircle2,
-  AlertCircle,
+  Flashlight,
+  Focus,
+  Plus,
+  PlusCircle,
   ScanBarcode,
   Volume2,
   VolumeX,
-  Plus,
 } from 'lucide-react';
 import { Product, ScanLogEntry } from '../types/billing';
+import {
+  CameraScannerError,
+  LiveCameraSession,
+  startLiveBarcodeCamera,
+  triggerScanFeedback,
+} from '../utils/barcodeScannerEngine';
 import { formatCompactPrice, parseScanInput } from '../utils/billing';
 
 interface ScanBillingViewProps {
   products: Product[];
   onAddProduct: (product: Product, qty?: number) => void;
-}
-
-function playBeep(success: boolean) {
-  try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.value = success ? 1320 : 340;
-    gain.gain.value = 0.06;
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + (success ? 0.08 : 0.16));
-  } catch {
-    // Ignore audio context restrictions
-  }
+  onAddUnknownBarcodeProduct?: (barcode: string) => void;
 }
 
 export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
   products,
   onAddProduct,
+  onAddUnknownBarcodeProduct,
 }) => {
   const [scanInput, setScanInput] = useState('');
   const [multiplier, setMultiplier] = useState<number>(1);
-  const [cameraActive, setCameraActive] = useState<boolean>(true);
   const [beepEnabled, setBeepEnabled] = useState<boolean>(true);
   const [scanPulse, setScanPulse] = useState<boolean>(false);
   const [scanLog, setScanLog] = useState<ScanLogEntry[]>([]);
   const [lastScannedProduct, setLastScannedProduct] = useState<Product | null>(null);
-  const [liveCameraStatus, setLiveCameraStatus] = useState<'idle' | 'active' | 'denied'>('idle');
-  const [cameraNotice, setCameraNotice] = useState<string>('');
+  const [unknownBarcodePrompt, setUnknownBarcodePrompt] = useState<string | null>(null);
+
+  // Live rear-camera scanner state
+  const [liveCameraStatus, setLiveCameraStatus] = useState<'idle' | 'starting' | 'active' | 'error'>('idle');
+  const [cameraEngineLabel, setCameraEngineLabel] = useState<string>('');
+  const [cameraError, setCameraError] = useState<CameraScannerError | null>(null);
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
+  const [focusSupported, setFocusSupported] = useState(false);
+  const [focusRing, setFocusRing] = useState<{ x: number; y: number } | null>(null);
+
   const inputRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const lastScanRef = useRef<{ code: string; at: number } | null>(null);
+  const sessionRef = useRef<LiveCameraSession | null>(null);
+  const lastUsbScanRef = useRef<{ code: string; at: number } | null>(null);
+  const multiplierRef = useRef<number>(multiplier);
+  const beepRef = useRef<boolean>(beepEnabled);
+  const productsRef = useRef<Product[]>(products);
+  const onAddProductRef = useRef(onAddProduct);
+
+  multiplierRef.current = multiplier;
+  beepRef.current = beepEnabled;
+  productsRef.current = products;
+  onAddProductRef.current = onAddProduct;
+
+  const stopLiveCamera = useCallback(() => {
+    if (sessionRef.current) {
+      sessionRef.current.stop();
+      sessionRef.current = null;
+    }
+    setTorchOn(false);
+    setTorchSupported(false);
+    setFocusSupported(false);
+    setLiveCameraStatus('idle');
+    setCameraEngineLabel('');
+  }, []);
 
   useEffect(() => {
     inputRef.current?.focus();
     return () => {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-        streamRef.current = null;
-      }
+      stopLiveCamera();
     };
-  }, []);
+  }, [stopLiveCamera]);
 
-  const stopLiveCamera = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
-    setLiveCameraStatus('idle');
-  };
+  const processDetectedCode = useCallback(
+    (rawValue: string, source: 'usb' | 'camera' | 'demo') => {
+      const trimmed = rawValue.trim();
+      if (!trimmed) return;
+
+      // USB keyboard-wedge debounce (camera already has 1.5s dedup in BarcodeScanLoopController)
+      if (source === 'usb') {
+        const nowMs = Date.now();
+        if (
+          lastUsbScanRef.current &&
+          lastUsbScanRef.current.code === trimmed &&
+          nowMs - lastUsbScanRef.current.at < 450
+        ) {
+          setScanInput('');
+          return;
+        }
+        lastUsbScanRef.current = { code: trimmed, at: nowMs };
+      }
+
+      const activeMultiplier = multiplierRef.current;
+      const effectiveRaw =
+        activeMultiplier > 1 && !/^\d+\s*[*xX]/.test(trimmed)
+          ? `${activeMultiplier}*${trimmed}`
+          : trimmed;
+
+      const parsed = parseScanInput(effectiveRaw, productsRef.current);
+      const now = new Date().toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+
+      if (parsed.matched && parsed.product) {
+        onAddProductRef.current(parsed.product, parsed.qty);
+        setLastScannedProduct(parsed.product);
+        setUnknownBarcodePrompt(null);
+        setScanLog((prev) => [
+          {
+            id: `${Date.now()}-${Math.random()}`,
+            timestamp: now,
+            rawCode: effectiveRaw,
+            status: 'added',
+            productName: parsed.product!.shortName,
+            qtyAdded: parsed.qty,
+            unitPrice: parsed.product!.price,
+          },
+          ...prev.slice(0, 14),
+        ]);
+        triggerScanFeedback({ beep: beepRef.current, success: true, vibrate: true });
+        setScanPulse(true);
+        window.setTimeout(() => setScanPulse(false), 260);
+      } else {
+        setUnknownBarcodePrompt(trimmed.replace(/^\d+\*/, '').trim() || trimmed);
+        setScanLog((prev) => [
+          {
+            id: `${Date.now()}-${Math.random()}`,
+            timestamp: now,
+            rawCode: effectiveRaw,
+            status: 'not_found',
+          },
+          ...prev.slice(0, 14),
+        ]);
+        triggerScanFeedback({ beep: beepRef.current, success: false, vibrate: true });
+      }
+
+      setScanInput('');
+      setMultiplier(1);
+      if (source === 'usb') {
+        inputRef.current?.focus();
+      }
+    },
+    [],
+  );
 
   const startLiveCamera = async () => {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setLiveCameraStatus('denied');
-      setCameraNotice('Browser camera API unavailable — use USB scanner or sample barcodes below.');
+    stopLiveCamera();
+    setCameraError(null);
+    setLiveCameraStatus('starting');
+
+    if (!videoRef.current) {
+      setLiveCameraStatus('error');
       return;
     }
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
+      const session = await startLiveBarcodeCamera({
+        videoElement: videoRef.current,
+        dedupMs: 1500,
+        throttleMs: 150,
+        onDetected: (code) => {
+          processDetectedCode(code, 'camera');
+        },
       });
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-      }
+      sessionRef.current = session;
+      setTorchSupported(session.torchSupported);
+      setFocusSupported(session.focusSupported);
+      setCameraEngineLabel(
+        session.engine === 'native-barcode-detector' ? 'Native BarcodeDetector' : 'ZXing Engine',
+      );
       setLiveCameraStatus('active');
-      setCameraNotice('Mobile camera active. Align barcode inside frame.');
-    } catch {
-      setLiveCameraStatus('denied');
-      setCameraNotice('Camera permission unavailable on this device — USB scanner & sample triggers remain ready.');
+    } catch (err) {
+      const camErr =
+        err && typeof err === 'object' && 'code' in err && 'message' in err
+          ? (err as CameraScannerError)
+          : { code: 'UNKNOWN' as const, message: 'Unable to start camera scanner.' };
+      setCameraError(camErr);
+      setLiveCameraStatus('error');
     }
   };
 
-  const triggerScan = (rawValue: string) => {
-    const trimmed = rawValue.trim();
-    if (!trimmed) return;
+  const handleToggleTorch = async () => {
+    if (!sessionRef.current || !torchSupported) return;
+    const next = !torchOn;
+    const ok = await sessionRef.current.setTorch(next);
+    if (ok) setTorchOn(next);
+  };
 
-    // 450ms single-scan duplicate guard so one USB trigger never double-increments quantity
-    const nowMs = Date.now();
-    if (
-      lastScanRef.current &&
-      lastScanRef.current.code === trimmed &&
-      nowMs - lastScanRef.current.at < 450
-    ) {
-      setScanInput('');
-      return;
-    }
-    lastScanRef.current = { code: trimmed, at: nowMs };
-
-    const effectiveRaw =
-      multiplier > 1 && !/^\d+\s*[*xX]/.test(trimmed)
-        ? `${multiplier}*${trimmed}`
-        : trimmed;
-
-    const parsed = parseScanInput(effectiveRaw, products);
-    const now = new Date().toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
-
-    if (parsed.matched && parsed.product) {
-      onAddProduct(parsed.product, parsed.qty);
-      setLastScannedProduct(parsed.product);
-      setScanLog((prev) => [
-        {
-          id: `${Date.now()}-${Math.random()}`,
-          timestamp: now,
-          rawCode: effectiveRaw,
-          status: 'added',
-          productName: parsed.product!.shortName,
-          qtyAdded: parsed.qty,
-          unitPrice: parsed.product!.price,
-        },
-        ...prev.slice(0, 14),
-      ]);
-      if (beepEnabled) playBeep(true);
-      setScanPulse(true);
-      window.setTimeout(() => setScanPulse(false), 260);
-    } else {
-      setScanLog((prev) => [
-        {
-          id: `${Date.now()}-${Math.random()}`,
-          timestamp: now,
-          rawCode: effectiveRaw,
-          status: 'not_found',
-        },
-        ...prev.slice(0, 14),
-      ]);
-      if (beepEnabled) playBeep(false);
-    }
-
-    setScanInput('');
-    setMultiplier(1);
-    inputRef.current?.focus();
+  const handleViewfinderTap = async (e: React.MouseEvent<HTMLDivElement>) => {
+    if (liveCameraStatus !== 'active' || !sessionRef.current) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const xNorm = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const yNorm = (e.clientY - rect.top) / Math.max(1, rect.height);
+    setFocusRing({ x: xNorm * 100, y: yNorm * 100 });
+    window.setTimeout(() => setFocusRing(null), 650);
+    await sessionRef.current.tapToFocus(xNorm, yNorm);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    triggerScan(scanInput);
+    processDetectedCode(scanInput, 'usb');
   };
 
   return (
     <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
-      {/* Left: Barcode Input + USB & Mobile Camera Scanner + Test Barcodes */}
+      {/* Left: Barcode Input + Real Rear Camera Scanner + Demo Triggers */}
       <div className="xl:col-span-7 flex flex-col gap-3">
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex items-center justify-between gap-2 mb-3">
             <div>
               <h2 className="text-sm font-bold text-slate-900">
-                Barcode &amp; QR Scanner Input
+                Barcode &amp; QR Scanner / பார்கோடு ஸ்கேனர்
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Supports USB Barcode Scanner (keyboard wedge) &amp; Mobile Camera. Prefix qty e.g.{' '}
-                <span className="font-mono text-slate-700">3*8901002</span>.
+                USB keyboard-wedge scanner &amp; live rear camera (EAN-13, EAN-8, UPC-A, Code 128, QR).
+                Prefix qty e.g. <span className="font-mono text-slate-700">3*8901002</span>.
               </p>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -193,27 +244,33 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
               </button>
               <button
                 type="button"
+                data-testid="scan-billing-camera-toggle"
                 onClick={() => {
-                  if (liveCameraStatus === 'active') {
+                  if (liveCameraStatus === 'active' || liveCameraStatus === 'starting') {
                     stopLiveCamera();
                   } else {
-                    setCameraActive(true);
                     void startLiveCamera();
                   }
                 }}
-                className={`h-8 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1 cursor-pointer ${
+                className={`h-8 px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1 cursor-pointer ${
                   liveCameraStatus === 'active'
                     ? 'border-emerald-600 bg-emerald-50 text-emerald-700'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    : 'border-blue-600 bg-blue-600 text-white hover:bg-blue-700'
                 }`}
               >
                 <Camera className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>{liveCameraStatus === 'active' ? 'Stop Camera' : 'Camera Scan'}</span>
+                <span>
+                  {liveCameraStatus === 'active'
+                    ? 'Stop Camera'
+                    : liveCameraStatus === 'starting'
+                      ? 'Starting...'
+                      : 'Start Camera'}
+                </span>
               </button>
             </div>
           </div>
 
-          {/* Scanner Input Form */}
+          {/* USB Keyboard-Wedge Scanner Input Form */}
           <form onSubmit={handleSubmit} className="flex flex-col sm:flex-row gap-2">
             <div className="relative flex-1">
               <label htmlFor="scan-barcode-input" className="sr-only">
@@ -226,16 +283,18 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
               <input
                 ref={inputRef}
                 id="scan-barcode-input"
+                data-testid="scan-billing-usb-input"
                 type="text"
                 value={scanInput}
                 onChange={(e) => setScanInput(e.target.value)}
-                placeholder="Scan barcode (8901001–8901035) or type 2*8901003..."
+                placeholder="Scan barcode with USB scanner or type code..."
                 autoComplete="off"
                 className="w-full h-11 pl-10 pr-3 rounded-lg border-2 border-blue-600/70 bg-white font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none"
               />
             </div>
             <button
               type="submit"
+              data-testid="scan-billing-submit-btn"
               className="h-11 px-5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
               Scan &amp; Add
@@ -250,6 +309,7 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
                 <button
                   key={mult}
                   type="button"
+                  data-testid={`scan-qty-x${mult}`}
                   onClick={() => setMultiplier(mult)}
                   aria-pressed={multiplier === mult}
                   className={`h-7 px-2.5 rounded-md font-mono text-xs font-semibold transition-colors cursor-pointer ${
@@ -274,74 +334,198 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
               </button>
             )}
           </div>
+
+          {/* Unknown Barcode Prompt ("Not found - add product?") */}
+          {unknownBarcodePrompt && (
+            <div
+              data-testid="scan-unknown-product-banner"
+              className="mt-3 rounded-xl border border-amber-300 bg-amber-50 p-3 flex flex-wrap items-center justify-between gap-2"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="text-xs">
+                  <div className="font-bold text-amber-950">
+                    Not found — add product? / பொருள் இல்லை
+                  </div>
+                  <div className="text-amber-900 font-mono text-[11px]">
+                    Barcode &ldquo;{unknownBarcodePrompt}&rdquo; is not in your catalog (never
+                    auto-created).
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onAddUnknownBarcodeProduct && (
+                  <button
+                    type="button"
+                    data-testid="scan-add-unknown-product-btn"
+                    onClick={() => {
+                      stopLiveCamera();
+                      onAddUnknownBarcodeProduct(unknownBarcodePrompt);
+                    }}
+                    className="h-8 px-3 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <PlusCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Add Product</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setUnknownBarcodePrompt(null)}
+                  className="h-8 px-2.5 rounded-lg border border-amber-300 bg-white text-xs font-semibold text-amber-900 cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
-        {/* Camera Viewfinder + Instant Sample Barcodes */}
-        <div className="bg-white border border-slate-200 rounded-xl p-4">
-          {cameraActive && (
+        {/* Live Camera Viewfinder + Demo Test Barcodes */}
+        <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-4">
+          {cameraError && (
             <div
-              className={`relative rounded-xl bg-slate-950 h-36 sm:h-40 mb-4 overflow-hidden flex flex-col items-center justify-center border transition-colors ${
-                scanPulse ? 'border-emerald-400' : 'border-slate-800'
-              }`}
+              data-testid="scan-camera-error"
+              className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900 flex items-start gap-2"
             >
-              <video
-                ref={videoRef}
-                autoPlay
-                playsInline
-                muted
-                className={`absolute inset-0 w-full h-full object-cover ${
-                  liveCameraStatus === 'active' ? 'opacity-80' : 'opacity-0 pointer-events-none'
-                }`}
-              />
-              {/* Framing reticle corners */}
-              <div className="relative z-10 w-56 h-20 flex items-center justify-center">
-                <span className="absolute top-0 left-0 w-4 h-4 border-t-2 border-l-2 border-blue-400 rounded-tl-sm" />
-                <span className="absolute top-0 right-0 w-4 h-4 border-t-2 border-r-2 border-blue-400 rounded-tr-sm" />
-                <span className="absolute bottom-0 left-0 w-4 h-4 border-b-2 border-l-2 border-blue-400 rounded-bl-sm" />
-                <span className="absolute bottom-0 right-0 w-4 h-4 border-b-2 border-r-2 border-blue-400 rounded-br-sm" />
-                <div
-                  className={`w-full h-0.5 transition-colors ${
-                    scanPulse ? 'bg-emerald-400' : 'bg-red-500/80'
-                  }`}
-                />
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+              <div>
+                <div className="font-bold">Camera Unavailable ({cameraError.code})</div>
+                <p className="mt-0.5">{cameraError.message}</p>
               </div>
-              <p className="relative z-10 text-[11px] font-mono text-slate-300 mt-2 px-3 text-center">
-                {scanPulse
-                  ? 'Barcode captured — added to bill (single-scan guarded)'
-                  : cameraNotice || 'Align barcode within frame, scan via USB, or tap a sample barcode below'}
-              </p>
             </div>
           )}
 
+          <div
+            onClick={handleViewfinderTap}
+            className={`relative rounded-xl bg-slate-950 h-44 sm:h-52 overflow-hidden flex flex-col items-center justify-center border transition-colors ${
+              scanPulse ? 'border-emerald-400' : 'border-slate-800'
+            } ${liveCameraStatus === 'active' ? 'cursor-crosshair' : ''}`}
+          >
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              className={`absolute inset-0 w-full h-full object-cover ${
+                liveCameraStatus === 'active' ? 'opacity-90' : 'opacity-0 pointer-events-none'
+              }`}
+            />
+
+            {/* Top Camera Overlay Controls: Torch + Engine Label */}
+            {liveCameraStatus === 'active' && (
+              <div className="absolute top-2 left-2 right-2 z-20 flex items-center justify-between gap-2">
+                <span className="rounded-md bg-slate-900/80 px-2 py-1 text-[10px] font-mono font-semibold text-emerald-300">
+                  LIVE · {cameraEngineLabel} · 1.5s dedup
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {focusSupported && (
+                    <span className="rounded-md bg-slate-900/80 px-2 py-1 text-[10px] text-slate-200 inline-flex items-center gap-1">
+                      <Focus className="w-3 h-3" aria-hidden="true" />
+                      Tap to focus
+                    </span>
+                  )}
+                  {torchSupported && (
+                    <button
+                      type="button"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        void handleToggleTorch();
+                      }}
+                      className={`h-7 px-2 rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer ${
+                        torchOn
+                          ? 'bg-amber-400 text-slate-950'
+                          : 'bg-slate-900/80 text-white hover:bg-slate-800'
+                      }`}
+                    >
+                      <Flashlight className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{torchOn ? 'Torch On' : 'Torch'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Tap-to-focus visual ring */}
+            {focusRing && (
+              <span
+                className="pointer-events-none absolute z-20 w-10 h-10 -ml-5 -mt-5 rounded-full border-2 border-amber-400 animate-ping"
+                style={{ left: `${focusRing.x}%`, top: `${focusRing.y}%` }}
+              />
+            )}
+
+            {/* Framing reticle corners */}
+            <div className="relative z-10 w-56 h-20 flex items-center justify-center">
+              <span className="absolute top-0 left-0 w-4 h-4 border-t-2 border-l-2 border-blue-400 rounded-tl-sm" />
+              <span className="absolute top-0 right-0 w-4 h-4 border-t-2 border-r-2 border-blue-400 rounded-tr-sm" />
+              <span className="absolute bottom-0 left-0 w-4 h-4 border-b-2 border-l-2 border-blue-400 rounded-bl-sm" />
+              <span className="absolute bottom-0 right-0 w-4 h-4 border-b-2 border-r-2 border-blue-400 rounded-br-sm" />
+              <div
+                className={`w-full h-0.5 transition-colors ${
+                  scanPulse ? 'bg-emerald-400' : 'bg-red-500/80'
+                }`}
+              />
+            </div>
+            <p className="relative z-10 text-[11px] font-mono text-slate-300 mt-2 px-3 text-center">
+              {scanPulse
+                ? 'Barcode captured — added to bill (1.5s duplicate guard)'
+                : liveCameraStatus === 'active'
+                  ? 'Point rear camera at EAN-13, EAN-8, UPC-A, Code 128, or QR'
+                  : 'Tap "Start Camera" for live rear-camera scanning or use USB scanner above'}
+            </p>
+          </div>
+
+          {/* Demo Test Barcodes (Clearly labelled Demo) */}
           <div>
             <div className="flex items-center justify-between mb-2">
               <h3 className="text-xs font-bold text-slate-800">
-                Sample Barcodes (Prototype Test Triggers)
+                Demo Barcodes (Simulated Test Triggers)
               </h3>
-              <span className="text-[11px] text-slate-500">Tap any barcode to simulate scan</span>
+              <span className="text-[11px] text-slate-500">Demo · Tap to test scan flow</span>
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-              {products.slice(0, 6).map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => triggerScan(p.barcode)}
-                  className="p-2.5 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-blue-50 hover:border-blue-300 text-left transition-colors cursor-pointer"
-                >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="font-mono text-[11px] font-bold text-slate-800">
-                      {p.barcode}
-                    </span>
-                    <ScanBarcode className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
-                  </div>
-                  <div className="text-xs font-semibold text-slate-900 truncate mt-1">
-                    {p.shortName}
-                  </div>
-                  <div className="font-mono tabular-nums text-[11px] text-blue-700 font-semibold mt-0.5">
-                    {formatCompactPrice(p.price)}
-                  </div>
-                </button>
-              ))}
+              {products
+                .filter((p) => p.barcode)
+                .slice(0, 5)
+                .map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => processDetectedCode(p.barcode, 'demo')}
+                    className="p-2.5 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-blue-50 hover:border-blue-300 text-left transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-mono text-[11px] font-bold text-slate-800">
+                        {p.barcode}
+                      </span>
+                      <ScanBarcode className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                    </div>
+                    <div className="text-xs font-semibold text-slate-900 truncate mt-1">
+                      {p.shortName}
+                    </div>
+                    <div className="font-mono tabular-nums text-[11px] text-blue-700 font-semibold mt-0.5">
+                      {formatCompactPrice(p.price)}
+                    </div>
+                  </button>
+                ))}
+              <button
+                type="button"
+                data-testid="demo-scan-unknown-billing"
+                onClick={() => processDetectedCode('8909988177665', 'demo')}
+                className="p-2.5 rounded-lg border border-amber-300 bg-amber-50/70 hover:bg-amber-100 text-left transition-colors cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="font-mono text-[11px] font-bold text-amber-900">
+                    8909988177665
+                  </span>
+                  <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" aria-hidden="true" />
+                </div>
+                <div className="text-xs font-semibold text-amber-950 truncate mt-1">
+                  Demo: Unknown Code
+                </div>
+                <div className="text-[11px] text-amber-800 mt-0.5">
+                  Tests &ldquo;Not found&rdquo; flow
+                </div>
+              </button>
             </div>
           </div>
         </div>
@@ -350,7 +534,7 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
       {/* Right: Live Scan Activity Feed */}
       <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
         <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between">
-          <h2 className="text-xs font-bold text-slate-800">Live Scan Log</h2>
+          <h2 className="text-xs font-bold text-slate-800">Live Scan Log / ஸ்கேன் பதிவு</h2>
           <span className="font-mono tabular-nums text-[11px] text-slate-500">
             {scanLog.length} scans
           </span>
@@ -361,7 +545,7 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
             <ScanBarcode className="w-8 h-8 text-slate-300 mb-2" aria-hidden="true" />
             <p className="text-sm font-semibold text-slate-700">Waiting for first scan</p>
             <p className="text-xs text-slate-500 mt-1 max-w-xs">
-              Scan an item or click one of the sample barcodes on the left to add items instantly.
+              Scan with your USB scanner, tap Start Camera, or use a Demo barcode on the left.
             </p>
           </div>
         ) : (
@@ -387,7 +571,7 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
                     <div className="text-xs font-semibold text-slate-900 truncate">
                       {entry.status === 'added'
                         ? `${entry.qtyAdded} × ${entry.productName}`
-                        : `Unrecognized barcode: ${entry.rawCode}`}
+                        : `Not found: ${entry.rawCode}`}
                     </div>
                     <div className="text-[11px] text-slate-500 font-mono">
                       {entry.rawCode} · {entry.timestamp}

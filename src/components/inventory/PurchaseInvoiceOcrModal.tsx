@@ -1,61 +1,120 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Camera,
   CheckCircle2,
+  Clock,
+  FileText,
   FileUp,
+  Loader2,
   Plus,
+  RefreshCw,
   Search,
   Sparkles,
+  Trash2,
   UserPlus,
+  WifiOff,
   X,
 } from 'lucide-react';
-import { createSampleOcrDraft } from '../../data/sampleModules';
+import { OcrProviderType, PricingCalcMode } from '../../types/adminSettings';
 import { VendorRecord } from '../../types/directory';
 import {
   ManagedProduct,
   OcrInvoiceDraft,
   OcrLineItem,
   OcrMatchAction,
+  OfflineOcrQueueItem,
+  PurchaseBill,
 } from '../../types/inventory';
 import { formatCurrency } from '../../utils/billing';
+import { calculateOcrTotals, roundMoney } from '../../utils/inventoryLogic';
+import { generateUuid } from '../../utils/money';
 import {
-  calculateOcrTotals,
-  roundMoney,
-  validateOcrDraft,
-} from '../../utils/inventoryLogic';
+  OcrImagePage,
+  convertOcrDraftToPurchaseBillInput,
+  createOcrProvider,
+  preprocessOcrFile,
+  validateOcrExtraction,
+} from '../../utils/ocrProviders';
+import {
+  PurchaseBillDraftInput,
+  calcPricingFromPercent,
+  calcPricingFromSalePrice,
+} from '../../utils/purchaseBillLogic';
 
 interface PurchaseInvoiceOcrModalProps {
   isOpen: boolean;
+  businessId: string;
+  defaultProvider: OcrProviderType;
+  pricingMode: PricingCalcMode;
   products: ManagedProduct[];
   vendors: VendorRecord[];
-  existingPurchaseInvoiceNumbers: string[];
-  onQuickCreateVendor: (name: string, phone: string, gstin?: string) => VendorRecord;
-  onConfirmPurchase: (draft: OcrInvoiceDraft) => void;
+  existingBills: PurchaseBill[];
+  offlineQueue: OfflineOcrQueueItem[];
+  onQuickAddVendor: (vendor: {
+    name: string;
+    phone: string;
+    gstin: string;
+    address: string;
+  }) => VendorRecord;
+  onSaveToOfflineQueue: (item: OfflineOcrQueueItem) => void;
+  onRemoveFromOfflineQueue: (queueId: string) => void;
+  onHandoffToPurchaseBill: (input: PurchaseBillDraftInput) => void;
+  onSaveOcrAsDraft: (input: PurchaseBillDraftInput) => void;
   onClose: () => void;
 }
 
 export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = ({
   isOpen,
+  businessId,
+  defaultProvider,
+  pricingMode,
   products,
   vendors,
-  existingPurchaseInvoiceNumbers,
-  onQuickCreateVendor,
-  onConfirmPurchase,
+  existingBills,
+  offlineQueue,
+  onQuickAddVendor,
+  onSaveToOfflineQueue,
+  onRemoveFromOfflineQueue,
+  onHandoffToPurchaseBill,
+  onSaveOcrAsDraft,
   onClose,
 }) => {
-  const [step, setStep] = useState<'input' | 'verify'>('input');
+  const [step, setStep] = useState<'input' | 'processing' | 'verify'>('input');
+  const [selectedProvider, setSelectedProvider] = useState<OcrProviderType>(defaultProvider);
+  const [pages, setPages] = useState<OcrImagePage[]>([]);
+  const [sourceMethod, setSourceMethod] = useState<'camera' | 'upload'>('upload');
+  const [activeQueueId, setActiveQueueId] = useState<string | null>(null);
+
+  const [progressPct, setProgressPct] = useState(0);
+  const [progressStage, setProgressStage] = useState('');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [preparingFiles, setPreparingFiles] = useState(false);
+
   const [draft, setDraft] = useState<OcrInvoiceDraft | null>(null);
   const [vendorSearch, setVendorSearch] = useState('');
   const [showAddVendorInline, setShowAddVendorInline] = useState(false);
   const [newVendorName, setNewVendorName] = useState('');
   const [newVendorPhone, setNewVendorPhone] = useState('');
   const [newVendorGstin, setNewVendorGstin] = useState('');
-  const [duplicateTestMode, setDuplicateTestMode] = useState(false);
-  const [cameraNotice, setCameraNotice] = useState<string | null>(null);
+  const [newVendorAddress, setNewVendorAddress] = useState('');
 
+  const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
+
+  const isOfflineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+
+  useEffect(() => {
+    setSelectedProvider(defaultProvider);
+  }, [defaultProvider]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    }
+  }, [isOpen]);
 
   const filteredVendors = useMemo(() => {
     const q = vendorSearch.trim().toLowerCase();
@@ -68,8 +127,8 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
   }, [vendorSearch, vendors]);
 
   const warnings = useMemo(
-    () => (draft ? validateOcrDraft(draft, existingPurchaseInvoiceNumbers) : []),
-    [draft, existingPurchaseInvoiceNumbers],
+    () => (draft ? validateOcrExtraction(draft, existingBills) : []),
+    [draft, existingBills],
   );
 
   const totals = useMemo(() => (draft ? calculateOcrTotals(draft) : null), [draft]);
@@ -77,41 +136,166 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
   if (!isOpen) return null;
 
   const hasBlockingError = warnings.some((w) => w.severity === 'error');
+  const pricingLabel = pricingMode === 'margin' ? 'Margin %' : 'Markup %';
 
-  const launchExtraction = (method: 'camera' | 'upload', fileName?: string) => {
-    const nextDraft = createSampleOcrDraft(method, fileName, duplicateTestMode);
-    setDraft(nextDraft);
-    setVendorSearch(nextDraft.vendorName);
-    setStep('verify');
-  };
-
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>, method: 'camera' | 'upload') => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    launchExtraction(method, file.name);
-    e.target.value = '';
-  };
-
-  const handleCameraCaptureClick = async () => {
-    setCameraNotice(null);
-    // Support mobile camera capture via file input + desktop sample capture fallback
-    if (
-      typeof navigator !== 'undefined' &&
-      navigator.mediaDevices &&
-      typeof navigator.mediaDevices.getUserMedia === 'function'
-    ) {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'environment' },
-        });
-        stream.getTracks().forEach((t) => t.stop());
-      } catch {
-        setCameraNotice(
-          'Camera permission unavailable on this device — loaded sample Camera Capture invoice for verification.',
-        );
+  const handleFilesSelected = async (
+    fileList: FileList | null,
+    method: 'camera' | 'upload',
+  ) => {
+    if (!fileList || fileList.length === 0) return;
+    setErrorMsg(null);
+    setPreparingFiles(true);
+    setSourceMethod(method);
+    try {
+      const incoming = Array.from(fileList).slice(0, Math.max(1, 10 - pages.length));
+      const processed: OcrImagePage[] = [];
+      for (const file of incoming) {
+        const page = await preprocessOcrFile(file);
+        processed.push(page);
       }
+      setPages((prev) => [...prev, ...processed].slice(0, 10));
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Could not prepare the selected invoice file(s). Please try another image or PDF.',
+      );
+    } finally {
+      setPreparingFiles(false);
     }
-    launchExtraction('camera', 'Camera Capture — Supplier Invoice Photo');
+  };
+
+  const handleRemovePage = (pageId: string) => {
+    setPages((prev) => prev.filter((p) => p.id !== pageId));
+  };
+
+  const handleQueueForLater = () => {
+    if (pages.length === 0) return;
+    const item: OfflineOcrQueueItem = {
+      id: generateUuid(),
+      businessId,
+      createdAt: new Date().toISOString(),
+      sourceMethod,
+      sourceLabel:
+        pages.length > 1
+          ? `${pages[0].name} (+${pages.length - 1} pages)`
+          : pages[0].name,
+      provider: selectedProvider,
+      status: 'Queued',
+      pages: pages.map((p) => ({
+        name: p.name,
+        mimeType: p.mimeType,
+        dataUrl: p.dataUrl,
+      })),
+    };
+    onSaveToOfflineQueue(item);
+    setPages([]);
+    setErrorMsg(null);
+  };
+
+  const runOcrExtraction = async (
+    targetPages: OcrImagePage[],
+    providerOverride?: OcrProviderType,
+    methodOverride?: 'camera' | 'upload',
+    queueId?: string | null,
+  ) => {
+    if (targetPages.length === 0) {
+      setErrorMsg('Upload or capture at least one invoice page first.');
+      return;
+    }
+
+    const activeProviderType = providerOverride ?? selectedProvider;
+    if (activeProviderType === 'gemini' && isOfflineNow) {
+      setErrorMsg(
+        'You are currently offline. Switch to "Basic (offline)" OCR for image photos, or click "Save to Offline Queue" to scan with Gemini AI once internet returns.',
+      );
+      return;
+    }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setErrorMsg(null);
+    setProgressPct(6);
+    setProgressStage('Starting OCR extraction...');
+    setStep('processing');
+    setActiveQueueId(queueId ?? null);
+
+    try {
+      const provider = createOcrProvider(activeProviderType);
+      const extracted = await provider.extract(targetPages, {
+        signal: controller.signal,
+        existingProducts: products,
+        method: methodOverride ?? sourceMethod,
+        onProgress: (pct, stage) => {
+          setProgressPct(pct);
+          setProgressStage(stage);
+        },
+      });
+
+      // Auto-link vendor by GSTIN or name match if found in existing vendors
+      const matchedVendor = vendors.find(
+        (v) =>
+          (extracted.vendorGstin &&
+            v.gstin &&
+            v.gstin.trim().toLowerCase() === extracted.vendorGstin.trim().toLowerCase()) ||
+          (extracted.vendorName &&
+            v.name.trim().toLowerCase() === extracted.vendorName.trim().toLowerCase()),
+      );
+
+      const hydratedDraft: OcrInvoiceDraft = matchedVendor
+        ? {
+            ...extracted,
+            vendorId: matchedVendor.id,
+            vendorName: matchedVendor.name,
+            vendorGstin: matchedVendor.gstin || extracted.vendorGstin,
+          }
+        : extracted;
+
+      setDraft(hydratedDraft);
+      setVendorSearch(hydratedDraft.vendorName);
+      setStep('verify');
+
+      if (queueId) {
+        onRemoveFromOfflineQueue(queueId);
+        setActiveQueueId(null);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setStep('input');
+        setErrorMsg('OCR extraction cancelled.');
+        return;
+      }
+      setStep('input');
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'OCR extraction failed. Check your connection and retry, or switch to Basic (offline).',
+      );
+    } finally {
+      abortRef.current = null;
+    }
+  };
+
+  const handleProcessQueuedItem = (queued: OfflineOcrQueueItem) => {
+    const restoredPages: OcrImagePage[] = queued.pages.map((p) => {
+      const base64Data = p.dataUrl.split(',')[1] || '';
+      return {
+        id: generateUuid(),
+        name: p.name,
+        mimeType: p.mimeType,
+        base64Data,
+        dataUrl: p.dataUrl,
+        sizeBytes: Math.round((base64Data.length * 3) / 4),
+      };
+    });
+    setPages(restoredPages);
+    void runOcrExtraction(restoredPages, queued.provider, 'upload', queued.id);
+  };
+
+  const handleCancelProcessing = () => {
+    abortRef.current?.abort();
   };
 
   const updateItem = (itemId: string, updater: (item: OcrLineItem) => OcrLineItem) => {
@@ -142,6 +326,40 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
     });
   };
 
+  const handleAddEmptyVerifyRow = () => {
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const newRow: OcrLineItem = {
+        id: generateUuid(),
+        extractedName: '',
+        barcode: '',
+        hsnCode: '',
+        quantity: 1,
+        unit: 'Nos',
+        purchasePrice: 0,
+        discountType: 'amount',
+        discountValue: 0,
+        gstRate: 18,
+        gstAmount: 0,
+        lineTotal: 0,
+        matchAction: 'create_new',
+        confidence: 'medium',
+        lowConfidenceFields: [],
+        setPricingNow: false,
+        pendingSalePrice: true,
+        pendingRack: true,
+        pendingStockPutAway: true,
+      };
+      return { ...prev, items: [...prev.items, newRow] };
+    });
+  };
+
+  const handleDeleteVerifyRow = (itemId: string) => {
+    setDraft((prev) =>
+      prev ? { ...prev, items: prev.items.filter((i) => i.id !== itemId) } : prev,
+    );
+  };
+
   const handleSelectVendor = (vendor: VendorRecord) => {
     setDraft((prev) =>
       prev
@@ -158,16 +376,61 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
 
   const handleCreateVendorInline = () => {
     if (!newVendorName.trim()) return;
-    const created = onQuickCreateVendor(
-      newVendorName.trim(),
-      newVendorPhone.trim(),
-      newVendorGstin.trim().toUpperCase(),
-    );
+    const created = onQuickAddVendor({
+      name: newVendorName.trim(),
+      phone: newVendorPhone.trim(),
+      gstin: newVendorGstin.trim().toUpperCase(),
+      address: newVendorAddress.trim(),
+    });
     handleSelectVendor(created);
     setShowAddVendorInline(false);
     setNewVendorName('');
     setNewVendorPhone('');
     setNewVendorGstin('');
+    setNewVendorAddress('');
+  };
+
+  const buildDraftHandoff = (): PurchaseBillDraftInput | null => {
+    if (!draft) return null;
+    let vendorId = draft.vendorId || '';
+    let vendorName = draft.vendorName.trim();
+    let vendorPhone = draft.vendorPhone || '';
+    let vendorGstin = draft.vendorGstin || '';
+
+    const matchedVendor = vendorId
+      ? vendors.find((v) => v.id === vendorId)
+      : vendors.find(
+          (v) => v.name.trim().toLowerCase() === vendorName.toLowerCase(),
+        );
+
+    if (matchedVendor) {
+      vendorId = matchedVendor.id;
+      vendorName = matchedVendor.name;
+      vendorPhone = matchedVendor.phone;
+      vendorGstin = matchedVendor.gstin || vendorGstin;
+    } else if (vendorName) {
+      const created = onQuickAddVendor({
+        name: vendorName,
+        phone: vendorPhone,
+        gstin: vendorGstin,
+        address: '',
+      });
+      vendorId = created.id;
+      vendorName = created.name;
+      vendorPhone = created.phone;
+      vendorGstin = created.gstin || '';
+    }
+
+    return convertOcrDraftToPurchaseBillInput({
+      draft,
+      businessId,
+      pricingMode,
+      products,
+      vendorId,
+      vendorName,
+      vendorPhone,
+      vendorGstin,
+    });
   };
 
   return (
@@ -176,19 +439,21 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
       aria-modal="true"
       aria-labelledby="purchase-ocr-title"
       data-testid="purchase-ocr-modal"
-      className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4"
+      className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4"
     >
       <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-5xl max-h-[94vh] shadow-2xl flex flex-col overflow-hidden">
         {/* Header */}
         <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
-          <div>
+          <div className="min-w-0">
             <h2 id="purchase-ocr-title" className="text-sm sm:text-base font-bold text-slate-900">
-              Purchase Invoice OCR — Camera Capture &amp; PDF/Image Upload
+              Purchase Invoice OCR / கொள்முதல் ரசீது ஸ்கேன்
             </h2>
             <p className="text-[11px] text-slate-500">
               {step === 'input'
-                ? 'Choose either Camera Capture or PDF/Image Upload. Stock and Vendor Ledger update only after manual verification.'
-                : `Verifying extracted invoice from ${draft?.sourceLabel}. Review all warnings and product matches before confirming.`}
+                ? 'Upload multi-page photos or PDFs. Stock & Vendor Ledger NEVER change until you review and confirm the Purchase Bill.'
+                : step === 'processing'
+                  ? 'Extracting vendor header, line items, HSN, GST & totals...'
+                  : `Verifying ${draft?.sourceLabel} (${draft?.provider === 'tesseract' ? 'Basic Offline OCR' : 'Gemini AI OCR'}).`}
             </p>
           </div>
           <button
@@ -202,486 +467,774 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
         </div>
 
         {/* Body */}
-        <div className="p-4 sm:p-5 overflow-y-auto ks-scroll-y flex-1 space-y-4">
-          {step === 'input' ? (
+        <div className="p-3.5 sm:p-5 overflow-y-auto ks-scroll-y flex-1 space-y-4">
+          {errorMsg && (
+            <div
+              role="alert"
+              data-testid="ocr-error-banner"
+              className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-900 flex items-start justify-between gap-2"
+            >
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{errorMsg}</span>
+              </div>
+              {pages.length > 0 && step === 'input' && (
+                <button
+                  type="button"
+                  data-testid="ocr-retry-btn"
+                  onClick={() => void runOcrExtraction(pages)}
+                  className="shrink-0 h-7 px-2.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                  <span>Retry</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* STEP 1: INPUT */}
+          {step === 'input' && (
             <>
-              {cameraNotice && (
-                <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
-                  {cameraNotice}
+              {/* Provider Selector Bar */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs">
+                  <div className="font-bold text-slate-900">
+                    OCR Engine / OCR இயந்திரம்
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Default follows Admin Settings. Switch here anytime for this bill.
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="ocr-provider-gemini"
+                    onClick={() => setSelectedProvider('gemini')}
+                    className={`h-8 px-3 rounded-lg border text-xs font-semibold cursor-pointer ${
+                      selectedProvider === 'gemini'
+                        ? 'bg-blue-700 border-blue-700 text-white'
+                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    Gemini AI OCR
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="ocr-provider-tesseract"
+                    onClick={() => setSelectedProvider('tesseract')}
+                    className={`h-8 px-3 rounded-lg border text-xs font-semibold cursor-pointer ${
+                      selectedProvider === 'tesseract'
+                        ? 'bg-slate-900 border-slate-900 text-white'
+                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    Basic (offline)
+                  </button>
+                </div>
+              </div>
+
+              {isOfflineNow && selectedProvider === 'gemini' && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 flex items-center gap-2">
+                  <WifiOff className="w-4 h-4 text-amber-700 shrink-0" aria-hidden="true" />
+                  <span>
+                    Device is offline. You can save invoice photos to the{' '}
+                    <strong>Offline Queue</strong> below or switch to{' '}
+                    <strong>Basic (offline)</strong> OCR right now.
+                  </span>
                 </div>
               )}
 
-              {/* Both Mandatory Input Methods Side-by-Side */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* Method 1: Device Camera Capture */}
-                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-5 flex flex-col justify-between gap-4">
-                  <div className="space-y-2">
-                    <div className="w-10 h-10 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center">
+              {/* Upload / Camera Capture Cards */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                <div className="rounded-xl border border-slate-200 bg-white p-4 flex flex-col justify-between gap-3">
+                  <div className="space-y-1.5">
+                    <div className="w-9 h-9 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center">
                       <Camera className="w-5 h-5" aria-hidden="true" />
                     </div>
                     <h3 className="text-sm font-bold text-slate-900">
-                      1. Capture Purchase Invoice (Camera)
+                      1. Capture Invoice Photo / கேமரா படம்
                     </h3>
                     <p className="text-xs text-slate-600 leading-relaxed">
-                      Snap a photo of a printed supplier bill on mobile, tablet, or webcam. Extracts
-                      vendor GSTIN, invoice number, item rows, decimal rates (e.g. ₹100.10), and GST.
+                      Snap one or multiple pages using your rear camera. Images are auto-rotated,
+                      resized, and compressed on-device before extraction.
                     </p>
                   </div>
-
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      data-testid="ocr-camera-capture-btn"
-                      onClick={handleCameraCaptureClick}
-                      className="h-10 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Camera className="w-4 h-4" aria-hidden="true" />
-                      <span>Capture via Camera</span>
-                    </button>
-                    <label className="h-10 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
-                      <span>Native Camera Photo</span>
-                      <input
-                        ref={cameraInputRef}
-                        type="file"
-                        accept="image/*"
-                        capture="environment"
-                        onChange={(e) => handleFileChange(e, 'camera')}
-                        className="sr-only"
-                      />
-                    </label>
-                  </div>
+                  <label
+                    data-testid="ocr-camera-input-label"
+                    className="h-10 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4" aria-hidden="true" />
+                    <span>Capture Camera Photo</span>
+                    <input
+                      ref={cameraInputRef}
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      onChange={(e) => {
+                        void handleFilesSelected(e.target.files, 'camera');
+                        e.target.value = '';
+                      }}
+                      className="sr-only"
+                    />
+                  </label>
                 </div>
 
-                {/* Method 2: PDF / Image Upload */}
-                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-5 flex flex-col justify-between gap-4">
-                  <div className="space-y-2">
-                    <div className="w-10 h-10 rounded-xl bg-slate-900 text-white flex items-center justify-center">
+                <div className="rounded-xl border border-slate-200 bg-white p-4 flex flex-col justify-between gap-3">
+                  <div className="space-y-1.5">
+                    <div className="w-9 h-9 rounded-xl bg-slate-900 text-white flex items-center justify-center">
                       <FileUp className="w-5 h-5" aria-hidden="true" />
                     </div>
                     <h3 className="text-sm font-bold text-slate-900">
-                      2. Upload Purchase Invoice (PDF / Image)
+                      2. Upload PDF or Multi-Page Images / கோப்பு பதிவேற்றம்
                     </h3>
                     <p className="text-xs text-slate-600 leading-relaxed">
-                      Upload a supplier PDF, JPG, or PNG bill from your computer or phone storage.
-                      Automatically checks duplicate invoice numbers, GST totals, and item matching.
+                      Select supplier PDF, JPG, PNG, or WebP files (up to 10 pages per invoice).
+                      Extracts vendor GSTIN, bill no, HSN, rates, discounts &amp; GST.
                     </p>
                   </div>
-
-                  <div className="flex flex-wrap gap-2">
-                    <label
-                      data-testid="ocr-upload-file-label"
-                      className="h-10 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <FileUp className="w-4 h-4" aria-hidden="true" />
-                      <span>Upload PDF / Image</span>
-                      <input
-                        ref={fileInputRef}
-                        type="file"
-                        accept=".pdf,image/*"
-                        onChange={(e) => handleFileChange(e, 'upload')}
-                        className="sr-only"
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      data-testid="ocr-sample-upload-btn"
-                      onClick={() =>
-                        launchExtraction('upload', 'southern_electronics_bill_4429.pdf')
-                      }
-                      className="h-10 px-3.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold cursor-pointer"
-                    >
-                      Load Sample PDF
-                    </button>
-                  </div>
+                  <label
+                    data-testid="ocr-upload-file-label"
+                    className="h-10 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <FileUp className="w-4 h-4" aria-hidden="true" />
+                    <span>Select PDF / Photos</span>
+                    <input
+                      ref={fileInputRef}
+                      data-testid="ocr-file-input"
+                      type="file"
+                      multiple
+                      accept=".pdf,image/*"
+                      onChange={(e) => {
+                        void handleFilesSelected(e.target.files, 'upload');
+                        e.target.value = '';
+                      }}
+                      className="sr-only"
+                    />
+                  </label>
                 </div>
               </div>
 
-              {/* Prototype toggle to demo duplicate invoice check */}
-              <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="text-slate-600">
-                  Sample OCR verification never auto-saves or modifies stock until you click{' '}
-                  <strong className="text-slate-900">Confirm &amp; Update Stock</strong>.
-                </span>
-                <label className="inline-flex items-center gap-2 font-medium text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={duplicateTestMode}
-                    onChange={(e) => setDuplicateTestMode(e.target.checked)}
-                  />
-                  <span>Simulate Duplicate Invoice Warning (PUR-2026-4410)</span>
-                </label>
-              </div>
-            </>
-          ) : (
-            draft &&
-            totals && (
-              <div data-testid="ocr-verification-screen" className="space-y-4">
-                {/* Warnings Banner */}
-                {warnings.length > 0 && (
-                  <div
-                    data-testid="ocr-warnings-panel"
-                    className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 space-y-1.5"
-                  >
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
-                      <AlertTriangle className="w-4 h-4 text-amber-700" aria-hidden="true" />
-                      <span>Manual Verification Required ({warnings.length} alert{warnings.length === 1 ? '' : 's'})</span>
-                    </div>
-                    <ul className="space-y-1 text-xs text-amber-900 list-disc pl-5">
-                      {warnings.map((w) => (
-                        <li
-                          key={w.id}
-                          className={w.severity === 'error' ? 'font-bold text-red-700' : ''}
-                        >
-                          {w.message}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
+              {/* Staged Multi-Page Preview */}
+              {preparingFiles && (
+                <div className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs text-blue-900 flex items-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                  <span>Auto-rotating &amp; compressing selected invoice pages...</span>
+                </div>
+              )}
 
-                {/* Vendor Search & Selection in Purchase Entry */}
-                <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+              {pages.length > 0 && (
+                <div
+                  data-testid="ocr-staged-pages"
+                  className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-3"
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600">
-                      Vendor &amp; Invoice Header (Editable)
-                    </h3>
-                    <button
-                      type="button"
-                      data-testid="ocr-add-new-vendor-toggle"
-                      onClick={() => setShowAddVendorInline((s) => !s)}
-                      className="text-xs font-semibold text-blue-700 hover:underline flex items-center gap-1 cursor-pointer"
-                    >
-                      <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Add New Vendor</span>
-                    </button>
-                  </div>
-
-                  {/* Vendor Search */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                    <div className="sm:col-span-2 relative">
-                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        Search Vendor (Name or Mobile)
-                      </label>
-                      <div className="relative">
-                        <Search
-                          className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2"
-                          aria-hidden="true"
-                        />
-                        <input
-                          type="text"
-                          data-testid="purchase-vendor-search"
-                          value={vendorSearch}
-                          onChange={(e) => {
-                            setVendorSearch(e.target.value);
-                            setDraft((prev) =>
-                              prev ? { ...prev, vendorName: e.target.value } : prev,
-                            );
-                          }}
-                          placeholder="Search vendor by name or phone..."
-                          className="w-full h-9 pl-8 pr-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
-                        />
-                      </div>
-                      {vendorSearch.trim() && (
-                        <div className="mt-1 flex flex-wrap gap-1.5">
-                          {filteredVendors.slice(0, 4).map((v) => (
-                            <button
-                              key={v.id}
-                              type="button"
-                              onClick={() => handleSelectVendor(v)}
-                              className={`px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer ${
-                                draft.vendorId === v.id
-                                  ? 'bg-blue-700 border-blue-700 text-white'
-                                  : 'bg-white border-slate-200 text-slate-700 hover:bg-blue-50'
-                              }`}
-                            >
-                              {v.name} {v.phone ? `· ${v.phone}` : ''}
-                            </button>
-                          ))}
-                        </div>
-                      )}
+                    <div className="text-xs font-bold text-slate-900">
+                      Selected Pages ({pages.length} / 10)
                     </div>
-
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        Vendor GSTIN
-                      </label>
-                      <input
-                        type="text"
-                        value={draft.vendorGstin}
-                        onChange={(e) =>
-                          setDraft((prev) =>
-                            prev ? { ...prev, vendorGstin: e.target.value.toUpperCase() } : prev,
-                          )
-                        }
-                        className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white font-mono text-xs text-slate-900"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        Invoice Number{' '}
-                        {draft.lowConfidenceHeaderFields.includes('invoiceNumber') && (
-                          <span className="text-amber-700">(Verify)</span>
-                        )}
-                      </label>
-                      <input
-                        type="text"
-                        data-testid="ocr-invoice-number-input"
-                        value={draft.invoiceNumber}
-                        onChange={(e) =>
-                          setDraft((prev) =>
-                            prev
-                              ? {
-                                  ...prev,
-                                  invoiceNumber: e.target.value,
-                                  lowConfidenceHeaderFields: prev.lowConfidenceHeaderFields.filter(
-                                    (f) => f !== 'invoiceNumber',
-                                  ),
-                                }
-                              : prev,
-                          )
-                        }
-                        className={`w-full h-9 px-2.5 rounded-lg border font-mono text-xs text-slate-900 ${
-                          draft.lowConfidenceHeaderFields.includes('invoiceNumber')
-                            ? 'border-amber-400 bg-amber-50'
-                            : 'border-slate-300 bg-white'
-                        }`}
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        Invoice Date
-                      </label>
-                      <input
-                        type="date"
-                        value={draft.invoiceDate}
-                        onChange={(e) =>
-                          setDraft((prev) =>
-                            prev ? { ...prev, invoiceDate: e.target.value } : prev,
-                          )
-                        }
-                        className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white font-mono text-xs text-slate-900"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        Extracted Invoice Total (₹)
-                      </label>
-                      <input
-                        type="number"
-                        step="0.01"
-                        value={draft.declaredInvoiceTotal}
-                        onChange={(e) =>
-                          setDraft((prev) =>
-                            prev
-                              ? {
-                                  ...prev,
-                                  declaredInvoiceTotal: parseFloat(e.target.value) || 0,
-                                  lowConfidenceHeaderFields: prev.lowConfidenceHeaderFields.filter(
-                                    (f) => f !== 'declaredInvoiceTotal',
-                                  ),
-                                }
-                              : prev,
-                          )
-                        }
-                        className={`w-full h-9 px-2.5 rounded-lg border font-mono text-xs text-slate-900 ${
-                          draft.lowConfidenceHeaderFields.includes('declaredInvoiceTotal')
-                            ? 'border-amber-400 bg-amber-50'
-                            : 'border-slate-300 bg-white'
-                        }`}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Quick Inline Add New Vendor */}
-                  {showAddVendorInline && (
-                    <div className="p-3 rounded-lg bg-white border border-blue-200 grid grid-cols-1 sm:grid-cols-4 gap-2 items-end">
-                      <div>
-                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                          Vendor Name *
-                        </label>
-                        <input
-                          type="text"
-                          value={newVendorName}
-                          onChange={(e) => setNewVendorName(e.target.value)}
-                          placeholder="Supplier name"
-                          className="w-full h-8 px-2 rounded border border-slate-300 text-xs"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                          Mobile (optional)
-                        </label>
-                        <input
-                          type="text"
-                          value={newVendorPhone}
-                          onChange={(e) => setNewVendorPhone(e.target.value)}
-                          placeholder="98XXXXXXXX"
-                          className="w-full h-8 px-2 rounded border border-slate-300 font-mono text-xs"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                          GSTIN (optional)
-                        </label>
-                        <input
-                          type="text"
-                          value={newVendorGstin}
-                          onChange={(e) => setNewVendorGstin(e.target.value)}
-                          placeholder="33XXXXX..."
-                          className="w-full h-8 px-2 rounded border border-slate-300 font-mono text-xs"
-                        />
-                      </div>
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        onClick={handleCreateVendorInline}
-                        className="h-8 px-3 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
+                        data-testid="ocr-save-offline-queue-btn"
+                        onClick={handleQueueForLater}
+                        className="h-9 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
-                        <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>Save Vendor</span>
+                        <Clock className="w-3.5 h-3.5 text-amber-600" aria-hidden="true" />
+                        <span>Save to Offline Queue</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="ocr-run-extract-btn"
+                        onClick={() => void runOcrExtraction(pages)}
+                        className="h-9 px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>
+                          Extract with {selectedProvider === 'tesseract' ? 'Basic (offline)' : 'Gemini AI'}
+                        </span>
                       </button>
                     </div>
-                  )}
-                </section>
-
-                {/* Editable Line Items + Product Matching */}
-                <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-                  <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
-                    <span className="text-xs font-bold text-slate-800">
-                      Extracted Line Items &amp; Product Matching
-                    </span>
-                    <span className="text-[11px] text-slate-500">
-                      Supports decimal rates (e.g. ₹100.10)
-                    </span>
                   </div>
 
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-xs">
-                      <thead>
-                        <tr className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-600 text-left">
-                          <th className="py-2 px-3">Extracted Item Name</th>
-                          <th className="py-2 px-2">Product Match</th>
-                          <th className="py-2 px-2 text-right">Qty</th>
-                          <th className="py-2 px-2">Unit</th>
-                          <th className="py-2 px-2 text-right">Purchase ₹</th>
-                          <th className="py-2 px-2 text-right">GST %</th>
-                          <th className="py-2 px-2 text-right">GST ₹</th>
-                          <th className="py-2 px-3 text-right">Total</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {draft.items.map((item) => (
-                          <tr
-                            key={item.id}
-                            className={item.confidence === 'low' ? 'bg-amber-50/40' : ''}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    {pages.map((page, idx) => (
+                      <div
+                        key={page.id}
+                        className="rounded-lg border border-slate-200 bg-white p-2 flex flex-col gap-1.5 relative"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleRemovePage(page.id)}
+                          aria-label={`Remove page ${page.name}`}
+                          className="absolute top-1.5 right-1.5 w-6 h-6 rounded-md bg-white/90 border border-slate-200 hover:bg-red-50 hover:text-red-700 flex items-center justify-center text-slate-500 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" aria-hidden="true" />
+                        </button>
+                        {page.mimeType.startsWith('image/') ? (
+                          <img
+                            src={page.dataUrl}
+                            alt={`Invoice page ${idx + 1}`}
+                            className="w-full h-24 object-cover rounded border border-slate-100 bg-slate-50"
+                          />
+                        ) : (
+                          <div className="w-full h-24 rounded border border-slate-100 bg-slate-50 flex flex-col items-center justify-center text-slate-500 gap-1">
+                            <FileText className="w-6 h-6 text-blue-700" aria-hidden="true" />
+                            <span className="text-[10px] font-bold">PDF Document</span>
+                          </div>
+                        )}
+                        <div className="text-[11px] font-semibold text-slate-800 truncate">
+                          P{idx + 1}: {page.name}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-500">
+                          {Math.max(1, Math.round(page.sizeBytes / 1024))} KB
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Offline OCR Queue List */}
+              {offlineQueue.length > 0 && (
+                <div
+                  data-testid="ocr-offline-queue-section"
+                  className="rounded-xl border border-amber-200 bg-amber-50/50 p-3.5 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-amber-950 flex items-center gap-1.5">
+                      <Clock className="w-4 h-4 text-amber-700" aria-hidden="true" />
+                      <span>
+                        Offline OCR Queue / வரிசையில் உள்ள ரசீதுகள் ({offlineQueue.length})
+                      </span>
+                    </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    {offlineQueue.map((q) => (
+                      <div
+                        key={q.id}
+                        className="rounded-lg border border-amber-200 bg-white px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-900 truncate">
+                            {q.sourceLabel}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {q.pages.length} page(s) · Saved{' '}
+                            {new Date(q.createdAt).toLocaleString([], {
+                              day: '2-digit',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid={`process-queued-ocr-${q.id}`}
+                            onClick={() => handleProcessQueuedItem(q)}
+                            className="h-8 px-2.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-bold cursor-pointer"
                           >
-                            <td className="py-2 px-3 min-w-[180px]">
+                            Process Now
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onRemoveFromOfflineQueue(q.id)}
+                            aria-label={`Remove queued invoice ${q.sourceLabel}`}
+                            className="h-8 px-2 rounded-lg border border-slate-200 hover:bg-red-50 hover:text-red-700 text-slate-500 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+
+          {/* STEP 2: PROCESSING PROGRESS + CANCEL */}
+          {step === 'processing' && (
+            <div
+              data-testid="ocr-processing-state"
+              className="py-10 px-4 flex flex-col items-center justify-center text-center space-y-4"
+            >
+              <div className="w-12 h-12 rounded-2xl bg-blue-100 text-blue-700 flex items-center justify-center">
+                <Loader2 className="w-6 h-6 animate-spin" aria-hidden="true" />
+              </div>
+              <div className="space-y-1 max-w-md">
+                <h3 className="text-sm font-bold text-slate-900">
+                  Extracting Purchase Invoice ({progressPct}%)
+                </h3>
+                <p className="text-xs text-slate-600">{progressStage}</p>
+              </div>
+              <div className="w-full max-w-md h-2.5 bg-slate-200 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-blue-700 transition-all duration-300"
+                  style={{ width: `${Math.max(5, Math.min(100, progressPct))}%` }}
+                />
+              </div>
+              <button
+                type="button"
+                data-testid="ocr-cancel-extract-btn"
+                onClick={handleCancelProcessing}
+                className="h-9 px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+              >
+                Cancel Extraction
+              </button>
+            </div>
+          )}
+
+          {/* STEP 3: VERIFY SCREEN */}
+          {step === 'verify' && draft && totals && (
+            <div data-testid="ocr-verification-screen" className="space-y-4">
+              {/* Warnings Banner */}
+              {warnings.length > 0 && (
+                <div
+                  data-testid="ocr-warnings-panel"
+                  className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 space-y-1.5"
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
+                    <AlertTriangle className="w-4 h-4 text-amber-700" aria-hidden="true" />
+                    <span>
+                      Verify Before Continuing ({warnings.length} alert
+                      {warnings.length === 1 ? '' : 's'})
+                    </span>
+                  </div>
+                  <ul className="space-y-1 text-xs text-amber-900 list-disc pl-5">
+                    {warnings.map((w) => (
+                      <li
+                        key={w.id}
+                        className={w.severity === 'error' ? 'font-bold text-red-700' : ''}
+                      >
+                        {w.message}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Vendor & Invoice Header */}
+              <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600">
+                    Vendor &amp; Bill Header / விற்பனையாளர் &amp; பில் விவரம்
+                  </h3>
+                  <button
+                    type="button"
+                    data-testid="ocr-add-new-vendor-toggle"
+                    onClick={() => setShowAddVendorInline((s) => !s)}
+                    className="text-xs font-semibold text-blue-700 hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Quick Add Vendor</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Vendor Name (Search or Type)
+                      {draft.lowConfidenceHeaderFields.includes('vendorName') && (
+                        <span className="ml-1 text-amber-700">(Low confidence)</span>
+                      )}
+                    </label>
+                    <div className="relative">
+                      <Search
+                        className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="text"
+                        data-testid="purchase-vendor-search"
+                        value={vendorSearch}
+                        onChange={(e) => {
+                          setVendorSearch(e.target.value);
+                          setDraft((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  vendorId: undefined,
+                                  vendorName: e.target.value,
+                                  lowConfidenceHeaderFields: prev.lowConfidenceHeaderFields.filter(
+                                    (f) => f !== 'vendorName',
+                                  ),
+                                }
+                              : prev,
+                          );
+                        }}
+                        placeholder="Search vendor by name or phone..."
+                        className={`w-full h-9 pl-8 pr-2.5 rounded-lg border text-xs text-slate-900 ${
+                          draft.lowConfidenceHeaderFields.includes('vendorName')
+                            ? 'border-amber-400 bg-amber-50'
+                            : 'border-slate-300 bg-white'
+                        }`}
+                      />
+                    </div>
+                    {vendorSearch.trim() && (
+                      <div className="mt-1 flex flex-wrap gap-1.5">
+                        {filteredVendors.slice(0, 4).map((v) => (
+                          <button
+                            key={v.id}
+                            type="button"
+                            onClick={() => handleSelectVendor(v)}
+                            className={`px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer ${
+                              draft.vendorId === v.id
+                                ? 'bg-blue-700 border-blue-700 text-white'
+                                : 'bg-white border-slate-200 text-slate-700 hover:bg-blue-50'
+                            }`}
+                          >
+                            {v.name} {v.phone ? `· ${v.phone}` : ''}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Vendor GSTIN
+                    </label>
+                    <input
+                      type="text"
+                      value={draft.vendorGstin}
+                      onChange={(e) =>
+                        setDraft((prev) =>
+                          prev ? { ...prev, vendorGstin: e.target.value.toUpperCase() } : prev,
+                        )
+                      }
+                      className={`w-full h-9 px-2.5 rounded-lg border font-mono text-xs text-slate-900 ${
+                        draft.lowConfidenceHeaderFields.includes('vendorGstin')
+                          ? 'border-amber-400 bg-amber-50'
+                          : 'border-slate-300 bg-white'
+                      }`}
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Vendor Bill Number *
+                      {draft.lowConfidenceHeaderFields.includes('invoiceNumber') && (
+                        <span className="ml-1 text-amber-700">(Verify)</span>
+                      )}
+                    </label>
+                    <input
+                      type="text"
+                      data-testid="ocr-invoice-number-input"
+                      value={draft.invoiceNumber}
+                      onChange={(e) =>
+                        setDraft((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                invoiceNumber: e.target.value,
+                                lowConfidenceHeaderFields: prev.lowConfidenceHeaderFields.filter(
+                                  (f) => f !== 'invoiceNumber',
+                                ),
+                              }
+                            : prev,
+                        )
+                      }
+                      className={`w-full h-9 px-2.5 rounded-lg border font-mono text-xs text-slate-900 ${
+                        draft.lowConfidenceHeaderFields.includes('invoiceNumber')
+                          ? 'border-amber-400 bg-amber-50'
+                          : 'border-slate-300 bg-white'
+                      }`}
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Bill Date
+                    </label>
+                    <input
+                      type="date"
+                      value={draft.invoiceDate}
+                      onChange={(e) =>
+                        setDraft((prev) =>
+                          prev ? { ...prev, invoiceDate: e.target.value } : prev,
+                        )
+                      }
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white font-mono text-xs text-slate-900"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Other Charges (₹)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={draft.otherCharges ?? 0}
+                      onChange={(e) =>
+                        setDraft((prev) =>
+                          prev
+                            ? { ...prev, otherCharges: parseFloat(e.target.value) || 0 }
+                            : prev,
+                        )
+                      }
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white font-mono text-xs text-slate-900"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Printed Bill Total (₹)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={draft.declaredInvoiceTotal}
+                      onChange={(e) =>
+                        setDraft((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                declaredInvoiceTotal: parseFloat(e.target.value) || 0,
+                                lowConfidenceHeaderFields: prev.lowConfidenceHeaderFields.filter(
+                                  (f) => f !== 'declaredInvoiceTotal',
+                                ),
+                              }
+                            : prev,
+                        )
+                      }
+                      className={`w-full h-9 px-2.5 rounded-lg border font-mono text-xs text-slate-900 ${
+                        draft.lowConfidenceHeaderFields.includes('declaredInvoiceTotal')
+                          ? 'border-amber-400 bg-amber-50'
+                          : 'border-slate-300 bg-white'
+                      }`}
+                    />
+                  </div>
+                </div>
+
+                {showAddVendorInline && (
+                  <div className="p-3 rounded-lg bg-white border border-blue-200 grid grid-cols-1 sm:grid-cols-5 gap-2 items-end">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Vendor Name *
+                      </label>
+                      <input
+                        type="text"
+                        value={newVendorName}
+                        onChange={(e) => setNewVendorName(e.target.value)}
+                        placeholder="Supplier name"
+                        className="w-full h-8 px-2 rounded border border-slate-300 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Phone
+                      </label>
+                      <input
+                        type="text"
+                        value={newVendorPhone}
+                        onChange={(e) => setNewVendorPhone(e.target.value)}
+                        placeholder="98XXXXXXXX"
+                        className="w-full h-8 px-2 rounded border border-slate-300 font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        GSTIN
+                      </label>
+                      <input
+                        type="text"
+                        value={newVendorGstin}
+                        onChange={(e) => setNewVendorGstin(e.target.value)}
+                        placeholder="33XXXXX..."
+                        className="w-full h-8 px-2 rounded border border-slate-300 font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Address
+                      </label>
+                      <input
+                        type="text"
+                        value={newVendorAddress}
+                        onChange={(e) => setNewVendorAddress(e.target.value)}
+                        placeholder="City / Street"
+                        className="w-full h-8 px-2 rounded border border-slate-300 text-xs"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleCreateVendorInline}
+                      className="h-8 px-3 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Save Vendor</span>
+                    </button>
+                  </div>
+                )}
+              </section>
+
+              {/* Editable Line Items + Matching + Set Pricing Now vs Later */}
+              <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800">
+                    Extracted Items ({draft.items.length}) — Match Existing or Create New
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleAddEmptyVerifyRow}
+                    className="h-7 px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-800 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" aria-hidden="true" />
+                    <span>Add Row</span>
+                  </button>
+                </div>
+
+                <div className="divide-y divide-slate-200">
+                  {draft.items.map((item) => {
+                    const priceCalc =
+                      item.setPricingNow && typeof item.salePrice === 'number' && item.salePrice > 0
+                        ? calcPricingFromSalePrice(item.purchasePrice, item.salePrice, pricingMode)
+                        : null;
+
+                    return (
+                      <div
+                        key={item.id}
+                        className={`p-3 space-y-2.5 text-xs ${
+                          item.confidence === 'low' ? 'bg-amber-50/40' : 'bg-white'
+                        }`}
+                      >
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-start">
+                          <div className="sm:col-span-4 space-y-1">
+                            <label className="block text-[10px] font-semibold text-slate-500">
+                              Extracted Item Name · Confidence:{' '}
+                              <span
+                                className={
+                                  item.confidence === 'low'
+                                    ? 'text-amber-700 font-bold'
+                                    : 'text-emerald-700 font-semibold'
+                                }
+                              >
+                                {item.confidence}
+                              </span>
+                            </label>
+                            <input
+                              type="text"
+                              value={item.extractedName}
+                              onChange={(e) =>
+                                updateItem(item.id, (prev) => ({
+                                  ...prev,
+                                  extractedName: e.target.value,
+                                  lowConfidenceFields: prev.lowConfidenceFields.filter(
+                                    (f) => f !== 'name',
+                                  ),
+                                }))
+                              }
+                              placeholder="Product name"
+                              className={`w-full h-8 px-2 rounded border text-xs ${
+                                item.lowConfidenceFields.includes('name')
+                                  ? 'border-amber-400 bg-amber-50'
+                                  : 'border-slate-300 bg-white'
+                              }`}
+                            />
+                            <div className="grid grid-cols-2 gap-1.5">
                               <input
                                 type="text"
-                                value={item.extractedName}
+                                value={item.barcode || ''}
                                 onChange={(e) =>
                                   updateItem(item.id, (prev) => ({
                                     ...prev,
-                                    extractedName: e.target.value,
-                                    lowConfidenceFields: prev.lowConfidenceFields.filter(
-                                      (f) => f !== 'name',
-                                    ),
+                                    barcode: e.target.value,
                                   }))
                                 }
-                                className={`w-full h-8 px-2 rounded border text-xs ${
-                                  item.lowConfidenceFields.includes('name')
-                                    ? 'border-amber-400 bg-amber-50'
-                                    : 'border-slate-300 bg-white'
-                                }`}
+                                placeholder="Barcode (if printed)"
+                                className="h-7 px-2 rounded border border-slate-200 font-mono text-[11px]"
                               />
-                              <div className="text-[10px] text-slate-500 mt-0.5">
-                                OCR confidence:{' '}
-                                <span
-                                  className={
-                                    item.confidence === 'low'
-                                      ? 'font-bold text-amber-700'
-                                      : 'font-semibold text-emerald-700'
-                                  }
-                                >
-                                  {item.confidence}
-                                </span>
-                              </div>
-                            </td>
-
-                            <td className="py-2 px-2 min-w-[200px] space-y-1">
-                              <select
-                                aria-label={`Match action for ${item.extractedName}`}
-                                value={item.matchAction}
-                                onChange={(e) => {
-                                  const nextAction = e.target.value as OcrMatchAction;
+                              <input
+                                type="text"
+                                value={item.hsnCode || ''}
+                                onChange={(e) =>
                                   updateItem(item.id, (prev) => ({
                                     ...prev,
-                                    matchAction: nextAction,
-                                    matchedProductId:
-                                      nextAction === 'create_new'
-                                        ? undefined
-                                        : prev.matchedProductId || products[0]?.id,
-                                  }));
-                                }}
-                                className="w-full h-8 px-2 rounded border border-slate-300 bg-white text-[11px] font-semibold"
+                                    hsnCode: e.target.value,
+                                  }))
+                                }
+                                placeholder="HSN"
+                                className="h-7 px-2 rounded border border-slate-200 font-mono text-[11px]"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="sm:col-span-3 space-y-1">
+                            <label className="block text-[10px] font-semibold text-slate-500">
+                              Catalog Match
+                            </label>
+                            <select
+                              value={item.matchAction}
+                              onChange={(e) => {
+                                const nextAction = e.target.value as OcrMatchAction;
+                                updateItem(item.id, (prev) => ({
+                                  ...prev,
+                                  matchAction: nextAction,
+                                  matchedProductId:
+                                    nextAction === 'create_new'
+                                      ? undefined
+                                      : prev.matchedProductId || products[0]?.id,
+                                }));
+                              }}
+                              className="w-full h-8 px-2 rounded border border-slate-300 bg-white text-[11px] font-semibold"
+                            >
+                              <option value="matched">Match Existing Product</option>
+                              <option value="map_existing">Map to Existing Product</option>
+                              <option value="create_new">Create New (No Fake Barcode)</option>
+                            </select>
+                            {item.matchAction !== 'create_new' && (
+                              <select
+                                value={item.matchedProductId || ''}
+                                onChange={(e) =>
+                                  updateItem(item.id, (prev) => ({
+                                    ...prev,
+                                    matchedProductId: e.target.value || undefined,
+                                  }))
+                                }
+                                className="w-full h-7 px-2 rounded border border-slate-200 bg-slate-50 text-[11px]"
                               >
-                                <option value="matched">Match Existing Product</option>
-                                <option value="map_existing">Map Unknown to Existing</option>
-                                <option value="create_new">Create New Product</option>
+                                <option value="">Select catalog item...</option>
+                                {products.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    #{p.plu} {p.name}
+                                  </option>
+                                ))}
                               </select>
+                            )}
+                          </div>
 
-                              {item.matchAction !== 'create_new' && (
-                                <select
-                                  aria-label={`Select catalog product for ${item.extractedName}`}
-                                  value={item.matchedProductId || ''}
-                                  onChange={(e) =>
-                                    updateItem(item.id, (prev) => ({
-                                      ...prev,
-                                      matchedProductId: e.target.value || undefined,
-                                    }))
-                                  }
-                                  className="w-full h-7 px-2 rounded border border-slate-200 bg-slate-50 text-[11px]"
-                                >
-                                  <option value="">Select catalog item...</option>
-                                  {products.map((p) => (
-                                    <option key={p.id} value={p.id}>
-                                      #{p.plu} {p.shortName}
-                                    </option>
-                                  ))}
-                                </select>
-                              )}
-                            </td>
-
-                            <td className="py-2 px-2">
+                          <div className="sm:col-span-4 grid grid-cols-4 gap-1.5">
+                            <div>
+                              <label className="block text-[10px] font-semibold text-slate-500">
+                                Qty
+                              </label>
                               <input
                                 type="number"
-                                step="1"
-                                min="1"
+                                step="0.01"
+                                min="0.01"
                                 value={item.quantity}
                                 onChange={(e) =>
                                   updateItem(item.id, (prev) => ({
                                     ...prev,
-                                    quantity: Math.max(1, parseFloat(e.target.value) || 1),
+                                    quantity: Math.max(0.01, parseFloat(e.target.value) || 1),
+                                    lowConfidenceFields: prev.lowConfidenceFields.filter(
+                                      (f) => f !== 'qty',
+                                    ),
                                   }))
                                 }
-                                className="w-16 h-8 px-2 rounded border border-slate-300 font-mono text-right text-xs"
+                                className={`w-full h-8 px-1.5 rounded border font-mono text-right text-xs ${
+                                  item.lowConfidenceFields.includes('qty')
+                                    ? 'border-amber-400 bg-amber-50'
+                                    : 'border-slate-300 bg-white'
+                                }`}
                               />
-                            </td>
-
-                            <td className="py-2 px-2">
-                              <input
-                                type="text"
-                                value={item.unit}
-                                onChange={(e) =>
-                                  updateItem(item.id, (prev) => ({ ...prev, unit: e.target.value }))
-                                }
-                                className="w-14 h-8 px-2 rounded border border-slate-300 text-xs"
-                              />
-                            </td>
-
-                            <td className="py-2 px-2">
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-semibold text-slate-500">
+                                Rate ₹
+                              </label>
                               <input
                                 type="number"
                                 step="0.01"
@@ -695,91 +1248,181 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
                                     ),
                                   }))
                                 }
-                                className={`w-24 h-8 px-2 rounded border font-mono text-right text-xs ${
+                                className={`w-full h-8 px-1.5 rounded border font-mono text-right text-xs ${
                                   item.lowConfidenceFields.includes('purchasePrice')
                                     ? 'border-amber-400 bg-amber-50'
                                     : 'border-slate-300 bg-white'
                                 }`}
                               />
-                            </td>
-
-                            <td className="py-2 px-2">
-                              <input
-                                type="number"
-                                step="1"
-                                value={item.gstRate}
-                                onChange={(e) =>
-                                  updateItem(item.id, (prev) => ({
-                                    ...prev,
-                                    gstRate: parseFloat(e.target.value) || 0,
-                                  }))
-                                }
-                                className="w-14 h-8 px-2 rounded border border-slate-300 font-mono text-right text-xs"
-                              />
-                            </td>
-
-                            <td className="py-2 px-2 text-right">
-                              <div className="flex items-center justify-end gap-1">
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-semibold text-slate-500">
+                                GST %
+                              </label>
+                              <div className="flex items-center gap-0.5">
                                 <input
                                   type="number"
-                                  step="0.01"
-                                  value={item.gstAmount}
+                                  step="1"
+                                  value={item.gstRate}
                                   onChange={(e) =>
                                     updateItem(item.id, (prev) => ({
                                       ...prev,
-                                      gstAmount: parseFloat(e.target.value) || 0,
+                                      gstRate: parseFloat(e.target.value) || 0,
                                     }))
                                   }
-                                  className="w-20 h-8 px-2 rounded border border-slate-300 font-mono text-right text-xs"
+                                  className="w-full h-8 px-1.5 rounded border border-slate-300 font-mono text-right text-xs"
                                 />
                                 <button
                                   type="button"
-                                  title="Auto-calculate GST from rate"
+                                  title="Recalculate GST"
                                   onClick={() => handleRecalculateItemGst(item.id)}
-                                  className="h-8 px-1.5 rounded border border-slate-200 hover:bg-slate-100 text-slate-600 cursor-pointer"
+                                  className="h-8 px-1 rounded border border-slate-200 hover:bg-slate-100 text-slate-600 cursor-pointer shrink-0"
                                 >
                                   <Sparkles className="w-3 h-3" aria-hidden="true" />
                                 </button>
                               </div>
-                            </td>
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-semibold text-slate-500">
+                                Line Total
+                              </label>
+                              <div className="h-8 px-1.5 rounded bg-slate-50 border border-slate-200 font-mono font-bold text-slate-900 flex items-center justify-end text-[11px]">
+                                {formatCurrency(item.lineTotal)}
+                              </div>
+                            </div>
+                          </div>
 
-                            <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-slate-900 whitespace-nowrap">
-                              {formatCurrency(item.lineTotal)}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
+                          <div className="sm:col-span-1 flex justify-end pt-4">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteVerifyRow(item.id)}
+                              aria-label={`Remove ${item.extractedName || 'row'}`}
+                              className="w-8 h-8 rounded-lg border border-slate-200 hover:bg-red-50 hover:text-red-700 flex items-center justify-center text-slate-500 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                        </div>
 
-                {/* Calculated Summary */}
-                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 flex flex-wrap items-center justify-between gap-4 text-xs">
-                  <div className="text-slate-600">
-                    Confirming posts a <strong className="text-slate-900">Confirmed Purchase</strong>{' '}
-                    movement to Stock History and adds a Purchase Bill strictly to the{' '}
-                    <strong className="text-slate-900">Vendor Ledger</strong>.
+                        {/* Pricing: Set Now vs Set Later (Pending Items) */}
+                        <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-3">
+                          <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-800 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(item.setPricingNow)}
+                              onChange={(e) =>
+                                updateItem(item.id, (prev) => ({
+                                  ...prev,
+                                  setPricingNow: e.target.checked,
+                                  pendingSalePrice: !e.target.checked,
+                                }))
+                              }
+                            />
+                            <span>Set selling price now</span>
+                          </label>
+
+                          {item.setPricingNow ? (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <input
+                                type="number"
+                                step="0.01"
+                                placeholder="Sale Price ₹"
+                                value={item.salePrice ?? ''}
+                                onChange={(e) => {
+                                  const sp = parseFloat(e.target.value);
+                                  updateItem(item.id, (prev) => {
+                                    if (!Number.isFinite(sp) || sp <= 0) {
+                                      return { ...prev, salePrice: undefined, pendingSalePrice: true };
+                                    }
+                                    const calc = calcPricingFromSalePrice(
+                                      prev.purchasePrice,
+                                      sp,
+                                      pricingMode,
+                                    );
+                                    return {
+                                      ...prev,
+                                      salePrice: calc.salePrice,
+                                      pricingPercent: calc.percent,
+                                      pendingSalePrice: false,
+                                    };
+                                  });
+                                }}
+                                className="w-24 h-7 px-2 rounded border border-slate-300 font-mono text-[11px]"
+                              />
+                              <input
+                                type="number"
+                                step="0.1"
+                                placeholder={pricingLabel}
+                                value={item.pricingPercent ?? ''}
+                                onChange={(e) => {
+                                  const pct = parseFloat(e.target.value);
+                                  updateItem(item.id, (prev) => {
+                                    if (!Number.isFinite(pct)) {
+                                      return { ...prev, pricingPercent: undefined };
+                                    }
+                                    const calc = calcPricingFromPercent(
+                                      prev.purchasePrice,
+                                      pct,
+                                      pricingMode,
+                                    );
+                                    return {
+                                      ...prev,
+                                      salePrice: calc.salePrice,
+                                      pricingPercent: calc.percent,
+                                      pendingSalePrice: false,
+                                    };
+                                  });
+                                }}
+                                className="w-24 h-7 px-2 rounded border border-slate-300 font-mono text-[11px]"
+                              />
+                              {priceCalc && (
+                                <span className="text-[11px] font-mono text-emerald-700 font-semibold">
+                                  Profit {formatCurrency(priceCalc.profitPerUnit)}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded font-medium">
+                              Set later → Pending Items (Sale price &amp; rack stay pending; blocked
+                              from billing until set)
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+
+              {/* Summary Strip */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 flex flex-wrap items-center justify-between gap-4 text-xs">
+                <div className="text-slate-600">
+                  Stock and Vendor Ledger update{' '}
+                  <strong className="text-slate-900">only after</strong> you confirm the Purchase
+                  Bill.
+                </div>
+                <div className="flex flex-wrap items-center gap-4 font-mono tabular-nums">
+                  <div>
+                    <span className="text-slate-500">Subtotal: </span>
+                    <span className="font-semibold text-slate-900">
+                      {formatCurrency(totals.subtotal)}
+                    </span>
                   </div>
-                  <div className="flex flex-wrap items-center gap-4 font-mono tabular-nums">
-                    <div>
-                      <span className="text-slate-500">Subtotal: </span>
-                      <span className="font-semibold text-slate-900">
-                        {formatCurrency(totals.subtotal)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500">GST: </span>
-                      <span className="font-semibold text-slate-900">
-                        {formatCurrency(totals.enteredGstTotal)}
-                      </span>
-                    </div>
-                    <div className="text-sm font-extrabold text-blue-800">
-                      Total: {formatCurrency(totals.calculatedGrandTotal)}
-                    </div>
+                  <div>
+                    <span className="text-slate-500">GST: </span>
+                    <span className="font-semibold text-slate-900">
+                      {formatCurrency(totals.enteredGstTotal)}
+                    </span>
+                  </div>
+                  <div className="text-sm font-extrabold text-blue-800">
+                    Total:{' '}
+                    {formatCurrency(
+                      roundMoney(totals.calculatedGrandTotal + (draft.otherCharges || 0)),
+                    )}
                   </div>
                 </div>
               </div>
-            )
+            </div>
           )}
         </div>
 
@@ -794,7 +1437,7 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
               }}
               className="h-9 px-3.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
             >
-              Choose Different Invoice
+              Back / Scan Another
             </button>
           ) : (
             <button
@@ -802,24 +1445,42 @@ export const PurchaseInvoiceOcrModal: React.FC<PurchaseInvoiceOcrModalProps> = (
               onClick={onClose}
               className="h-9 px-3.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
             >
-              Cancel
+              Close
             </button>
           )}
 
           {step === 'verify' && draft && (
-            <button
-              type="button"
-              data-testid="ocr-confirm-purchase-btn"
-              disabled={hasBlockingError}
-              onClick={() => {
-                onConfirmPurchase(draft);
-                onClose();
-              }}
-              className="h-9 px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-            >
-              <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
-              <span>Confirm &amp; Update Stock + Vendor Ledger</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="ocr-save-draft-btn"
+                disabled={hasBlockingError}
+                onClick={() => {
+                  const input = buildDraftHandoff();
+                  if (!input) return;
+                  onSaveOcrAsDraft(input);
+                  onClose();
+                }}
+                className="h-9 px-3.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-45 text-slate-800 text-xs font-bold cursor-pointer"
+              >
+                Save Draft Bill
+              </button>
+              <button
+                type="button"
+                data-testid="ocr-handoff-purchase-btn"
+                disabled={hasBlockingError}
+                onClick={() => {
+                  const input = buildDraftHandoff();
+                  if (!input) return;
+                  onHandoffToPurchaseBill(input);
+                  onClose();
+                }}
+                className="h-9 px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                <span>Open in Purchase Bill Entry</span>
+              </button>
+            </div>
           )}
         </div>
       </div>

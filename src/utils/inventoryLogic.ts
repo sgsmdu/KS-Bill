@@ -85,7 +85,8 @@ export function computeSellingPriceFromMargin(
 }
 
 export function getStockStatus(stock: number, minStock: number): StockStatus {
-  if (stock <= 0) return 'Out of Stock';
+  if (stock < 0) return 'Negative Stock';
+  if (stock === 0) return 'Out of Stock';
   if (stock <= minStock) return 'Low Stock';
   return 'In Stock';
 }
@@ -109,11 +110,17 @@ export function getProductAvatarTone(shortcutCode: string): { bg: string; text: 
 
 export interface ApplyStockMovementInput {
   productId: string;
+  businessId?: string;
+  invoiceId?: string;
   type: StockMovementType;
   deltaQty: number;
   reference: string;
   employee: string;
   notes: string;
+  reason?: string;
+  unitCostPaise?: number;
+  totalCostPaise?: number;
+  allowNegativeStock?: boolean;
   syncStatus?: StockSyncStatus;
   reversedMovementId?: string;
 }
@@ -133,12 +140,18 @@ export function applyStockMovement(
   }
 
   const previousQty = target.stock;
-  const changedQty = roundMoney(input.deltaQty);
-  const newQty = roundMoney(Math.max(0, previousQty + changedQty));
-  const actualDelta = roundMoney(newQty - previousQty);
+  const changedQty = Math.round((input.deltaQty + Number.EPSILON) * 10000) / 10000;
+  const rawNewQty = Math.round((previousQty + changedQty + Number.EPSILON) * 10000) / 10000;
+  const newQty = input.allowNegativeStock ? rawNewQty : Math.max(0, rawNewQty);
+  const actualDelta = Math.round((newQty - previousQty + Number.EPSILON) * 10000) / 10000;
 
   const movement: StockMovement = {
-    id: `mov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id:
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `mov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    businessId: input.businessId ?? target.businessId,
+    invoiceId: input.invoiceId,
     reference: input.reference,
     productId: target.id,
     productName: target.shortName || target.name,
@@ -146,7 +159,7 @@ export function applyStockMovement(
     previousQty,
     changedQty: actualDelta,
     newQty,
-    unit: target.unit,
+    unit: target.unitConfig?.stockUnit || target.unit,
     employee: input.employee,
     timestamp: new Date().toLocaleString([], {
       day: '2-digit',
@@ -156,6 +169,9 @@ export function applyStockMovement(
       minute: '2-digit',
     }),
     notes: input.notes,
+    reason: input.reason,
+    unitCostPaise: input.unitCostPaise,
+    totalCostPaise: input.totalCostPaise,
     syncStatus: input.syncStatus ?? 'Synced',
     reversedMovementId: input.reversedMovementId,
   };
@@ -271,6 +287,7 @@ export function validateOcrDraft(
 export function parseProductCsv(
   csvText: string,
   existingProducts: ManagedProduct[],
+  businessId?: string,
 ): {
   imported: ManagedProduct[];
   skipped: { row: number; reason: string }[];
@@ -313,13 +330,19 @@ export function parseProductCsv(
       ? Math.max(0, parseFloat(stockStr || '0'))
       : 0;
     const now = new Date().toISOString();
+    const unit = unitStr || 'Nos';
 
     const product: ManagedProduct = {
-      id: `p-csv-${Date.now()}-${i}`,
+      id:
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `p-csv-${Date.now()}-${i}`,
+      businessId: businessId ?? existingProducts[0]?.businessId ?? 'biz-ks-electronics',
       plu,
       shortcutCode,
       sku: `SKU-${plu}`,
-      barcode: barcode || `890${plu.padStart(4, '0')}`,
+      // Never fabricate fake barcodes when the CSV column is blank
+      barcode,
       name,
       shortName: name.length > 18 ? `${name.slice(0, 16)}…` : name,
       tamilName: name,
@@ -328,13 +351,17 @@ export function parseProductCsv(
       purchasePrice,
       taxRate: 18,
       gstMode: 'exclusive',
-      unit: unitStr || 'Nos',
+      unit,
       stock,
       minStock: 5,
+      trackStock: true,
+      sellable: true,
+      sellMode: 'direct',
       brand: 'General',
       rackNumber: 'R-01',
       marginType: 'percent',
-      marginValue: purchasePrice > 0 ? roundMoney(((sellingPrice - purchasePrice) / purchasePrice) * 100) : 0,
+      marginValue:
+        purchasePrice > 0 ? roundMoney(((sellingPrice - purchasePrice) / purchasePrice) * 100) : 0,
       description: 'Imported via CSV',
       status: 'active',
       createdAt: now,

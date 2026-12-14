@@ -11,8 +11,11 @@ export interface Category {
   accentText: string;
 }
 
+export type SellMode = 'direct' | 'recipe' | 'service';
+
 export interface Product {
   id: string;
+  businessId?: string;
   plu: string;
   shortcutCode: string;
   sku: string;
@@ -26,15 +29,50 @@ export interface Product {
   unit: string;
   stock: number;
   image?: string;
+  trackStock?: boolean;
+  sellable?: boolean;
+  sellMode?: SellMode;
+  canMakePortions?: number | null;
+  variantLabel?: string;
+  hsnCode?: string;
+  aliases?: string[];
+  pendingSalePrice?: boolean;
+  pendingRack?: boolean;
+  pendingStockPutAway?: boolean;
+  putAwayLocation?: string;
 }
 
 export interface Customer {
   id: string;
+  businessId?: string;
   name: string;
   phone: string;
   gstin?: string;
   city?: string;
   type: 'Cash Bill' | 'Retail' | 'Business';
+}
+
+export interface IngredientConsumptionSnapshot {
+  stockItemId: string;
+  stockItemName: string;
+  qtyPerPortion: number;
+  usageUnit: string;
+  wastagePercent: number;
+  totalConsumedUsageQty: number;
+  totalConsumedStockQty: number;
+  stockUnit: string;
+  unitCostPaise: number;
+  totalCostPaise: number;
+}
+
+export interface InvoiceLineConsumptionSnapshot {
+  sellMode: SellMode;
+  trackStock: boolean;
+  capturedAt: string;
+  unitCostPaise: number;
+  totalCostPaise: number;
+  wastagePercent?: number;
+  ingredients?: IngredientConsumptionSnapshot[];
 }
 
 export interface CartItem {
@@ -51,6 +89,8 @@ export interface CartItem {
   discountPercent: number;
   taxRate: number;
   categoryId: string;
+  sellMode?: SellMode;
+  consumptionSnapshot?: InvoiceLineConsumptionSnapshot;
 }
 
 export interface BillDiscount {
@@ -83,6 +123,7 @@ export interface BillSummary {
 
 export interface HeldBill {
   id: string;
+  businessId?: string;
   label: string;
   createdAt: string;
   customer: Customer;
@@ -93,7 +134,11 @@ export interface HeldBill {
   note: string;
 }
 
+export type CompletedBillStatus = 'Confirmed' | 'Cancelled' | 'Returned';
+
 export interface CompletedBill {
+  id?: string;
+  businessId?: string;
   invoiceNumber: string;
   createdAt: string;
   customer: Customer;
@@ -106,6 +151,11 @@ export interface CompletedBill {
   changeDue: number;
   note: string;
   modeUsed: BillingMode;
+  status?: CompletedBillStatus;
+  cancelledAt?: string;
+  cancellationReason?: string;
+  stockDeductedOn?: 'bill_save' | 'kot_confirm';
+  negativeStockWarnings?: string[];
 }
 
 export interface ScanLogEntry {

@@ -1,10 +1,17 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownUp,
+  BarChart3,
   Camera,
+  ChefHat,
+  ClipboardCheck,
+  ClipboardList,
+  CreditCard,
   Edit3,
+  EyeOff,
   FileSpreadsheet,
+  FileText,
   History,
   Layers,
   Package,
@@ -13,69 +20,161 @@ import {
   ScanBarcode,
   Search,
   SlidersHorizontal,
+  Tag,
   WifiOff,
   X,
 } from 'lucide-react';
 import { CATEGORIES } from '../../data/catalog';
-import { RolePermissions, VendorRecord } from '../../types/directory';
+import { BusinessFeatureFlags } from '../../types/adminSettings';
+import { CompletedBill } from '../../types/billing';
+import { RolePermissions, VendorLedgerEntry, VendorRecord } from '../../types/directory';
 import {
   ManagedProduct,
-  OcrInvoiceDraft,
+  MarginType,
+  OfflineOcrQueueItem,
+  PhysicalStockCountRecord,
+  PurchaseBill,
+  PurchasePaymentMode,
   StockMovement,
   StockMovementType,
 } from '../../types/inventory';
 import { formatCurrency } from '../../utils/billing';
+import { getStockStatus, parseProductCsv } from '../../utils/inventoryLogic';
+import { calculateRecipeMetrics } from '../../utils/itemRecipeLogic';
 import {
-  getStockStatus,
-  parseProductCsv,
-} from '../../utils/inventoryLogic';
+  PurchaseBillDraftInput,
+  VendorBillAllocation,
+  collectPendingSetupItems,
+} from '../../utils/purchaseBillLogic';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
+import { InventoryReportsView } from './InventoryReportsView';
+import { MakeSellableModal } from './MakeSellableModal';
+import { PayVendorModal } from './PayVendorModal';
+import { PendingItemsView } from './PendingItemsView';
+import { PhysicalStockCountView } from './PhysicalStockCountView';
 import { ProductAvatar } from './ProductAvatar';
-import { ProductFormModal } from './ProductFormModal';
+import { ItemFormPresetMode, ProductFormModal } from './ProductFormModal';
+import { PurchaseBillEntryModal } from './PurchaseBillEntryModal';
+import { PurchaseBillsListView } from './PurchaseBillsListView';
 import { PurchaseInvoiceOcrModal } from './PurchaseInvoiceOcrModal';
 
 interface InventoryModuleProps {
+  businessId: string;
+  featureFlags: BusinessFeatureFlags;
   products: ManagedProduct[];
   movements: StockMovement[];
+  invoices: CompletedBill[];
+  physicalCounts: PhysicalStockCountRecord[];
   vendors: VendorRecord[];
-  existingPurchaseInvoiceNumbers: string[];
+  vendorLedger: VendorLedgerEntry[];
+  purchaseBills: PurchaseBill[];
+  offlineOcrQueue: OfflineOcrQueueItem[];
+  initialPrefillBarcode?: string | null;
+  onClearPrefillBarcode?: () => void;
   permissions: RolePermissions;
   actorName: string;
   onSaveProduct: (product: ManagedProduct, isEdit: boolean) => void;
   onImportProducts: (imported: ManagedProduct[]) => void;
   onToggleProductStatus: (productId: string) => void;
+  onBulkUpdateSellable: (payload: {
+    itemIds: string[];
+    sellable: boolean;
+    fixedPrice?: number;
+    marginType?: MarginType;
+    marginValue?: number;
+    categoryId?: string;
+  }) => void;
   onRecordStockMovement: (params: {
     productId: string;
     type: StockMovementType;
     deltaQty: number;
     reference: string;
     notes: string;
+    reason?: string;
     reversedMovementId?: string;
   }) => void;
-  onQuickCreateVendor: (name: string, phone: string, gstin?: string) => VendorRecord;
-  onConfirmOcrPurchase: (draft: OcrInvoiceDraft) => void;
+  onPostPhysicalStockCount: (payload: {
+    countedQuantities: Record<string, number>;
+    notes: string;
+  }) => void;
+  onQuickAddVendor: (vendor: {
+    name: string;
+    phone: string;
+    gstin: string;
+    address: string;
+  }) => VendorRecord;
+  onSavePurchaseDraft: (input: PurchaseBillDraftInput) => void;
+  onConfirmPurchaseBill: (input: PurchaseBillDraftInput, editReason?: string) => void;
+  onCancelPurchaseBill: (billId: string, reason: string) => void;
+  onSettleVendorBills: (payload: {
+    vendorId: string;
+    allocations: VendorBillAllocation[];
+    mode: Exclude<PurchasePaymentMode, 'Credit'>;
+    referenceNo: string;
+    paidAt: string;
+    notes: string;
+  }) => void;
+  onResolvePendingItem: (payload: {
+    purchaseBillId: string;
+    lineId: string;
+    salePrice?: number;
+    pricingPercent?: number;
+    rackNumber?: string;
+    putAwayLocation?: string;
+    markStockPlaced?: boolean;
+  }) => void;
+  onSaveToOfflineOcrQueue: (item: OfflineOcrQueueItem) => void;
+  onRemoveFromOfflineOcrQueue: (queueId: string) => void;
 }
 
 const SAMPLE_CSV = `Name,SellingPrice,PurchasePrice,Stock,Unit,Barcode,Category
 Dell Monitor 24 Pro,12450.50,9800,8,Nos,8902101,monitors
-Logitech Wireless Combo,1890.00,1350,15,Set,8902102,accessories`;
+Logitech Wireless Combo,1890.00,1350,15,Set,,accessories`;
 
 export const InventoryModule: React.FC<InventoryModuleProps> = ({
+  businessId,
+  featureFlags,
   products,
   movements,
+  invoices,
+  physicalCounts,
   vendors,
-  existingPurchaseInvoiceNumbers,
+  vendorLedger,
+  purchaseBills,
+  offlineOcrQueue,
+  initialPrefillBarcode,
+  onClearPrefillBarcode,
   permissions,
   onSaveProduct,
   onImportProducts,
   onToggleProductStatus,
+  onBulkUpdateSellable,
   onRecordStockMovement,
-  onQuickCreateVendor,
-  onConfirmOcrPurchase,
+  onPostPhysicalStockCount,
+  onQuickAddVendor,
+  onSavePurchaseDraft,
+  onConfirmPurchaseBill,
+  onCancelPurchaseBill,
+  onSettleVendorBills,
+  onResolvePendingItem,
+  onSaveToOfflineOcrQueue,
+  onRemoveFromOfflineOcrQueue,
 }) => {
-  const [subTab, setSubTab] = useState<'overview' | 'simple_stock' | 'history'>('overview');
+  const [subTab, setSubTab] = useState<
+    | 'overview'
+    | 'purchase_bills'
+    | 'pending_items'
+    | 'simple_stock'
+    | 'physical_count'
+    | 'reports'
+    | 'history'
+  >('overview');
+  const [itemListTab, setItemListTab] = useState<'all' | 'stock' | 'sale'>('all');
+  const [selectedItemIds, setSelectedItemIds] = useState<string[]>([]);
+  const [makeSellableOpen, setMakeSellableOpen] = useState(false);
+
   const [searchQuery, setSearchQuery] = useState('');
-  const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'out' | 'in'>('all');
+  const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'out' | 'negative' | 'in'>('all');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [movementTypeFilter, setMovementTypeFilter] = useState<string>('all');
   const [simulateOffline, setSimulateOffline] = useState(
@@ -85,51 +184,121 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
   // Modals
   const [productFormOpen, setProductFormOpen] = useState(false);
   const [productFormAdvanced, setProductFormAdvanced] = useState(false);
+  const [productFormPreset, setProductFormPreset] = useState<ItemFormPresetMode>('direct');
+  const [seedIngredientId, setSeedIngredientId] = useState<string | undefined>(undefined);
   const [editingProduct, setEditingProduct] = useState<ManagedProduct | null>(null);
   const [prefillBarcode, setPrefillBarcode] = useState<string | undefined>(undefined);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const scannerCallbackRef = useRef<((code: string) => void) | null>(null);
   const [ocrOpen, setOcrOpen] = useState(false);
+  const [purchaseEntryOpen, setPurchaseEntryOpen] = useState(false);
+  const [editingPurchaseBill, setEditingPurchaseBill] = useState<PurchaseBill | null>(null);
+  const [ocrPrefillDraft, setOcrPrefillDraft] = useState<Partial<PurchaseBillDraftInput> | null>(
+    null,
+  );
+  const [payVendorOpen, setPayVendorOpen] = useState(false);
+  const [payVendorInitialId, setPayVendorInitialId] = useState<string | undefined>(undefined);
   const [csvOpen, setCsvOpen] = useState(false);
   const [csvText, setCsvText] = useState(SAMPLE_CSV);
   const [csvSummary, setCsvSummary] = useState<string | null>(null);
 
+  const pendingItemsCount = useMemo(
+    () => collectPendingSetupItems(purchaseBills, products).length,
+    [purchaseBills, products],
+  );
+
+  // When Scan Billing clicks "Not found — add product?", auto-open Quick Add with that real barcode
+  useEffect(() => {
+    if (initialPrefillBarcode && initialPrefillBarcode.trim()) {
+      setEditingProduct(null);
+      setPrefillBarcode(initialPrefillBarcode.trim());
+      setProductFormAdvanced(false);
+      setProductFormPreset('direct');
+      setSeedIngredientId(undefined);
+      setProductFormOpen(true);
+      onClearPrefillBarcode?.();
+    }
+  }, [initialPrefillBarcode, onClearPrefillBarcode]);
+
   // Stock adjustment modal
+  const trackedStockProducts = useMemo(
+    () => products.filter((p) => p.trackStock),
+    [products],
+  );
   const [adjustModalOpen, setAdjustModalOpen] = useState(false);
-  const [adjustProductId, setAdjustProductId] = useState(products[0]?.id || '');
+  const [adjustProductId, setAdjustProductId] = useState('');
   const [adjustType, setAdjustType] = useState<StockMovementType>('Stock Adjustment');
   const [adjustDirection, setAdjustDirection] = useState<'increase' | 'decrease'>('increase');
   const [adjustQty, setAdjustQty] = useState('1');
   const [adjustNotes, setAdjustNotes] = useState('');
 
+  const recipeAvailabilityMap = useMemo(() => {
+    const map = new Map<string, { canMake: number; costPaise: number; hasLow: boolean }>();
+    for (const p of products) {
+      if (p.sellMode === 'recipe' && p.recipe) {
+        const m = calculateRecipeMetrics(p.recipe, products);
+        map.set(p.id, {
+          canMake: m.canMakePortions,
+          costPaise: m.totalCostPaise,
+          hasLow: m.hasLowStockIngredient,
+        });
+      }
+    }
+    return map;
+  }, [products]);
+
   const metrics = useMemo(() => {
-    const active = products.filter((p) => p.status === 'active').length;
+    const stockItemsCount = products.filter((p) => p.trackStock).length;
+    const saleItemsCount = products.filter((p) => p.sellable).length;
     const lowStock = products.filter(
-      (p) => p.status === 'active' && getStockStatus(p.stock, p.minStock) === 'Low Stock',
+      (p) =>
+        p.status === 'active' &&
+        p.trackStock &&
+        getStockStatus(p.stock, p.minStock) === 'Low Stock',
     ).length;
-    const outOfStock = products.filter(
-      (p) => p.status === 'active' && getStockStatus(p.stock, p.minStock) === 'Out of Stock',
-    ).length;
-    return { total: products.length, active, lowStock, outOfStock };
+    const outOrNeg = products.filter((p) => {
+      if (p.status !== 'active' || !p.trackStock) return false;
+      const st = getStockStatus(p.stock, p.minStock);
+      return st === 'Out of Stock' || st === 'Negative Stock';
+    }).length;
+    return {
+      total: products.length,
+      stockItemsCount,
+      saleItemsCount,
+      lowStock,
+      outOrNeg,
+    };
   }, [products]);
 
   const filteredProducts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return products.filter((p) => {
+      if (subTab === 'overview') {
+        if (itemListTab === 'stock' && !p.trackStock) return false;
+        if (itemListTab === 'sale' && !p.sellable) return false;
+      } else if (subTab === 'simple_stock') {
+        if (!p.trackStock) return false;
+      }
       if (categoryFilter !== 'all' && p.categoryId !== categoryFilter) return false;
-      const st = getStockStatus(p.stock, p.minStock);
-      if (stockFilter === 'low' && st !== 'Low Stock') return false;
-      if (stockFilter === 'out' && st !== 'Out of Stock') return false;
-      if (stockFilter === 'in' && st !== 'In Stock') return false;
+      if (stockFilter !== 'all') {
+        if (!p.trackStock) return false;
+        const st = getStockStatus(p.stock, p.minStock);
+        if (stockFilter === 'low' && st !== 'Low Stock') return false;
+        if (stockFilter === 'out' && st !== 'Out of Stock') return false;
+        if (stockFilter === 'negative' && st !== 'Negative Stock') return false;
+        if (stockFilter === 'in' && st !== 'In Stock') return false;
+      }
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
         p.shortName.toLowerCase().includes(q) ||
+        p.tamilName.toLowerCase().includes(q) ||
         p.shortcutCode.toLowerCase().includes(q) ||
         p.plu.toLowerCase().includes(q) ||
         p.barcode.toLowerCase().includes(q)
       );
     });
-  }, [products, searchQuery, categoryFilter, stockFilter]);
+  }, [products, subTab, itemListTab, searchQuery, categoryFilter, stockFilter]);
 
   const filteredMovements = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -145,20 +314,38 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
     });
   }, [movements, movementTypeFilter, searchQuery]);
 
-  const openQuickAdd = (barcode?: string, advanced = false) => {
+  const selectedItems = useMemo(
+    () => products.filter((p) => selectedItemIds.includes(p.id)),
+    [products, selectedItemIds],
+  );
+
+  const toggleSelectId = (id: string) => {
+    setSelectedItemIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  };
+
+  const openQuickAdd = (
+    barcode?: string,
+    advanced = false,
+    preset: ItemFormPresetMode = 'direct',
+    ingredientId?: string,
+  ) => {
     setEditingProduct(null);
     setPrefillBarcode(barcode);
     setProductFormAdvanced(advanced);
+    setProductFormPreset(preset);
+    setSeedIngredientId(ingredientId);
     setProductFormOpen(true);
   };
 
   const handleRunCsvImport = () => {
-    const result = parseProductCsv(csvText, products);
+    const result = parseProductCsv(csvText, products, businessId);
     if (result.imported.length > 0) {
       onImportProducts(result.imported);
     }
     setCsvSummary(
-      `Imported ${result.imported.length} product(s).${
+      `Imported ${result.imported.length} item(s).${
         result.skipped.length > 0
           ? ` Skipped ${result.skipped.length}: ${result.skipped.map((s) => `Row ${s.row} (${s.reason})`).join('; ')}`
           : ''
@@ -169,32 +356,37 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
   const handleSubmitStockAdjustment = (e: React.FormEvent) => {
     e.preventDefault();
     const qtyNum = parseFloat(adjustQty);
-    if (!adjustProductId || !Number.isFinite(qtyNum) || qtyNum <= 0) return;
+    const targetId = adjustProductId || trackedStockProducts[0]?.id;
+    if (!targetId || !Number.isFinite(qtyNum) || qtyNum <= 0) return;
 
     const isNegativeType =
       adjustType === 'Damage / Loss' ||
+      adjustType === 'Wastage / Spoilage' ||
       adjustType === 'Purchase Return' ||
       (adjustType === 'Stock Adjustment' && adjustDirection === 'decrease') ||
       (adjustType === 'Stock Transfer' && adjustDirection === 'decrease');
 
     const delta = isNegativeType ? -qtyNum : qtyNum;
     const prefix =
-      adjustType === 'Damage / Loss'
-        ? 'DMG'
-        : adjustType === 'Sales Return'
-          ? 'SRN'
-          : adjustType === 'Purchase Return'
-            ? 'PRN'
-            : adjustType === 'Stock Transfer'
-              ? 'TRF'
-              : 'ADJ';
+      adjustType === 'Wastage / Spoilage'
+        ? 'WST'
+        : adjustType === 'Damage / Loss'
+          ? 'DMG'
+          : adjustType === 'Sales Return'
+            ? 'SRN'
+            : adjustType === 'Purchase Return'
+              ? 'PRN'
+              : adjustType === 'Stock Transfer'
+                ? 'TRF'
+                : 'ADJ';
 
     onRecordStockMovement({
-      productId: adjustProductId,
+      productId: targetId,
       type: adjustType,
       deltaQty: delta,
       reference: `${prefix}-${Date.now().toString().slice(-5)}`,
       notes: adjustNotes.trim() || `${adjustType} recorded manually`,
+      reason: adjustType,
     });
     setAdjustModalOpen(false);
     setAdjustNotes('');
@@ -228,69 +420,134 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
       )}
 
       {/* Top KPI Summary Row */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="bg-white border border-slate-200 rounded-xl p-3.5">
-          <div className="text-xs text-slate-500 font-medium">Total Products</div>
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+        <div className="bg-white border border-slate-200 rounded-xl p-3">
+          <div className="text-[11px] sm:text-xs text-slate-500 font-medium">
+            Total Items / மொத்தம்
+          </div>
           <div
             data-testid="kpi-total-products"
-            className="font-mono tabular-nums text-2xl font-extrabold text-slate-900 mt-1"
+            className="font-mono tabular-nums text-xl sm:text-2xl font-extrabold text-slate-900 mt-0.5"
           >
             {metrics.total}
           </div>
         </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-3.5">
-          <div className="text-xs text-slate-500 font-medium">Active Products</div>
-          <div className="font-mono tabular-nums text-2xl font-extrabold text-emerald-700 mt-1">
-            {metrics.active}
+        <div className="bg-white border border-slate-200 rounded-xl p-3">
+          <div className="text-[11px] sm:text-xs text-slate-500 font-medium">
+            Sale Items / விற்பனை
+          </div>
+          <div className="font-mono tabular-nums text-xl sm:text-2xl font-extrabold text-emerald-700 mt-0.5">
+            {metrics.saleItemsCount}
           </div>
         </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-3.5">
-          <div className="text-xs text-slate-500 font-medium">Low Stock Products</div>
-          <div className="font-mono tabular-nums text-2xl font-extrabold text-amber-700 mt-1">
+        <div className="bg-white border border-slate-200 rounded-xl p-3">
+          <div className="text-[11px] sm:text-xs text-slate-500 font-medium">
+            Low Stock / குறைவு
+          </div>
+          <div className="font-mono tabular-nums text-xl sm:text-2xl font-extrabold text-amber-700 mt-0.5">
             {metrics.lowStock}
           </div>
         </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-3.5">
-          <div className="text-xs text-slate-500 font-medium">Out of Stock Products</div>
-          <div className="font-mono tabular-nums text-2xl font-extrabold text-red-700 mt-1">
-            {metrics.outOfStock}
+        <div className="bg-white border border-slate-200 rounded-xl p-3">
+          <div className="text-[11px] sm:text-xs text-slate-500 font-medium">
+            Out / Negative / இல்லை
+          </div>
+          <div className="font-mono tabular-nums text-xl sm:text-2xl font-extrabold text-red-700 mt-0.5">
+            {metrics.outOrNeg}
           </div>
         </div>
       </div>
 
       {/* Primary Action Toolbar */}
-      <div className="bg-white border border-slate-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3">
+      <div className="bg-white border border-slate-200 rounded-xl p-3 sm:p-3.5 space-y-3">
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             data-testid="btn-quick-add-product"
             disabled={!permissions.canAdd}
-            onClick={() => openQuickAdd(undefined, false)}
-            className="h-9 px-3.5 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-45 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            onClick={() => openQuickAdd(undefined, false, 'direct')}
+            className="h-9 px-3 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-45 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
           >
             <Plus className="w-4 h-4" aria-hidden="true" />
-            <span>Quick Add Product</span>
+            <span>Quick Add / சேர்</span>
           </button>
+
+          {featureFlags.enableRawMaterials && (
+            <button
+              type="button"
+              data-testid="btn-add-raw-material"
+              disabled={!permissions.canAdd}
+              onClick={() => openQuickAdd(undefined, false, 'raw_material')}
+              className="h-9 px-3 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-45 text-amber-900 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Layers className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>+ Raw Material / மூலப்பொருள்</span>
+            </button>
+          )}
+
+          {featureFlags.enableRecipes && (
+            <button
+              type="button"
+              data-testid="btn-add-recipe-menu-item"
+              disabled={!permissions.canAdd}
+              onClick={() => openQuickAdd(undefined, false, 'recipe')}
+              className="h-9 px-3 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-45 text-emerald-900 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            >
+              <ChefHat className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>+ Recipe Dish / உணவு</span>
+            </button>
+          )}
 
           <button
             type="button"
             data-testid="btn-advanced-add-product"
             disabled={!permissions.canAdd}
-            onClick={() => openQuickAdd(undefined, true)}
+            onClick={() => openQuickAdd(undefined, true, 'direct')}
             className="h-9 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-45 text-slate-800 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Advanced Add</span>
+            <span>Advanced</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="btn-new-purchase-bill"
+            disabled={!permissions.canAdd}
+            onClick={() => {
+              setEditingPurchaseBill(null);
+              setOcrPrefillDraft(null);
+              setPurchaseEntryOpen(true);
+            }}
+            className="h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-45 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+          >
+            <FileText className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>+ Purchase Bill / கொள்முதல்</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="btn-pay-vendor"
+            onClick={() => {
+              setPayVendorInitialId(undefined);
+              setPayVendorOpen(true);
+            }}
+            className="h-9 px-3 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+          >
+            <CreditCard className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Pay Vendor / பணம் செலுத்து</span>
           </button>
 
           <button
             type="button"
             data-testid="btn-open-barcode-scanner"
-            onClick={() => setScannerOpen(true)}
+            onClick={() => {
+              scannerCallbackRef.current = null;
+              setScannerOpen(true);
+            }}
             className="h-9 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
           >
             <ScanBarcode className="w-3.5 h-3.5 text-blue-700" aria-hidden="true" />
-            <span>Scan Barcode</span>
+            <span>Scan</span>
           </button>
 
           <button
@@ -300,7 +557,10 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
             className="h-9 px-3 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
           >
             <Camera className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Purchase Invoice OCR</span>
+            <span>
+              Invoice OCR
+              {offlineOcrQueue.length > 0 ? ` (${offlineOcrQueue.length})` : ''}
+            </span>
           </button>
 
           <button
@@ -314,204 +574,466 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
             className="h-9 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-45 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
           >
             <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Excel / CSV Import</span>
+            <span>CSV</span>
           </button>
         </div>
 
-        {/* Sub-view Switcher: Products Overview | Simple Stock View | Detailed Movement History */}
-        <div className="grid grid-cols-3 sm:inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200 w-full sm:w-auto">
+        {/* Sub-view Switcher: Items | Purchase Bills | Pending Items | Simple Stock | Physical Count | Reports | Stock History */}
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200">
           <button
             type="button"
             data-testid="inv-tab-overview"
             onClick={() => setSubTab('overview')}
-            className={`px-2 sm:px-2.5 py-1.5 sm:py-1 rounded-md text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
+            className={`px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
               subTab === 'overview'
                 ? 'bg-white text-blue-700 shadow-xs'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             <Package className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>Products</span>
+            <span>Items / பொருட்கள்</span>
+          </button>
+          <button
+            type="button"
+            data-testid="inv-tab-purchase-bills"
+            onClick={() => setSubTab('purchase_bills')}
+            className={`px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+              subTab === 'purchase_bills'
+                ? 'bg-white text-blue-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <FileText className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>Purchase Bills / கொள்முதல்</span>
+            <span className="font-mono text-[10px] text-slate-500">({purchaseBills.length})</span>
+          </button>
+          <button
+            type="button"
+            data-testid="inv-tab-pending-items"
+            onClick={() => setSubTab('pending_items')}
+            className={`px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+              subTab === 'pending_items'
+                ? 'bg-white text-blue-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <ClipboardList className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>Pending Items / நிலுவை</span>
+            {pendingItemsCount > 0 && (
+              <span
+                data-testid="inv-pending-items-badge"
+                className="min-w-[18px] h-[18px] px-1 rounded bg-amber-500 text-white font-mono text-[10px] font-bold inline-flex items-center justify-center"
+              >
+                {pendingItemsCount}
+              </span>
+            )}
           </button>
           <button
             type="button"
             data-testid="inv-tab-simple-stock"
             onClick={() => setSubTab('simple_stock')}
-            className={`px-2 sm:px-2.5 py-1.5 sm:py-1 rounded-md text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
+            className={`px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
               subTab === 'simple_stock'
                 ? 'bg-white text-blue-700 shadow-xs'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="sm:hidden">Stock</span>
-            <span className="hidden sm:inline">Simple Stock</span>
+            <span>Simple Stock</span>
+          </button>
+          <button
+            type="button"
+            data-testid="inv-tab-physical-count"
+            onClick={() => setSubTab('physical_count')}
+            className={`px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+              subTab === 'physical_count'
+                ? 'bg-white text-blue-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <ClipboardCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>Physical Count / கணக்கீடு</span>
+          </button>
+          <button
+            type="button"
+            data-testid="inv-tab-reports"
+            onClick={() => setSubTab('reports')}
+            className={`px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+              subTab === 'reports'
+                ? 'bg-white text-blue-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <BarChart3 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>Reports / அறிக்கைகள்</span>
           </button>
           <button
             type="button"
             data-testid="inv-tab-movement-history"
             onClick={() => setSubTab('history')}
-            className={`px-2 sm:px-2.5 py-1.5 sm:py-1 rounded-md text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
+            className={`px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
               subTab === 'history'
                 ? 'bg-white text-blue-700 shadow-xs'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             <History className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="sm:hidden">History ({movements.length})</span>
-            <span className="hidden sm:inline">Stock History ({movements.length})</span>
+            <span>History ({movements.length})</span>
           </button>
         </div>
       </div>
 
-      {/* Search & Filter Row */}
-      <div className="bg-white border border-slate-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2.5">
-        <div className="relative flex-1 min-w-[220px]">
-          <Search
-            className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"
-            aria-hidden="true"
-          />
-          <input
-            type="text"
-            data-testid="inventory-search-input"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={
-              subTab === 'history'
-                ? 'Search movement reference, product, or notes...'
-                : 'Search product name, shortcut code (DL), PLU (101), or barcode...'
-            }
-            className="w-full h-9 pl-9 pr-3 rounded-lg border border-slate-300 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
-          />
-        </div>
-
-        {subTab !== 'history' ? (
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              aria-label="Filter by category"
-              value={categoryFilter}
-              onChange={(e) => setCategoryFilter(e.target.value)}
-              className="h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-700"
-            >
-              {CATEGORIES.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.id === 'all' ? 'All Categories' : c.name}
-                </option>
-              ))}
-            </select>
-
-            <select
-              aria-label="Filter by stock status"
-              value={stockFilter}
-              onChange={(e) => setStockFilter(e.target.value as 'all' | 'low' | 'out' | 'in')}
-              className="h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-700"
-            >
-              <option value="all">All Stock Status</option>
-              <option value="in">In Stock</option>
-              <option value="low">Low Stock</option>
-              <option value="out">Out of Stock</option>
-            </select>
-
-            <button
-              type="button"
-              data-testid="btn-record-stock-movement"
-              onClick={() => {
-                setAdjustProductId(products[0]?.id || '');
-                setAdjustModalOpen(true);
-              }}
-              className="h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-            >
-              <ArrowDownUp className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Adjust / Transfer Stock</span>
-            </button>
-          </div>
-        ) : (
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              aria-label="Filter movement type"
-              value={movementTypeFilter}
-              onChange={(e) => setMovementTypeFilter(e.target.value)}
-              className="h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-700"
-            >
-              <option value="all">All Movement Types</option>
-              <option value="Opening Stock">Opening Stock</option>
-              <option value="Confirmed Purchase">Confirmed Purchase</option>
-              <option value="Confirmed Sales Invoice">Confirmed Sales Invoice</option>
-              <option value="Sales Return">Sales Return</option>
-              <option value="Purchase Return">Purchase Return</option>
-              <option value="Damage / Loss">Damage / Loss</option>
-              <option value="Stock Adjustment">Stock Adjustment</option>
-              <option value="Stock Transfer">Stock Transfer</option>
-              <option value="Cancellation">Cancellation Reversal</option>
-            </select>
-
-            <button
-              type="button"
-              onClick={() => setSimulateOffline((o) => !o)}
-              className="h-9 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer"
-            >
-              {simulateOffline ? 'Exit Offline Preview' : 'Preview Offline Notice'}
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* TAB 1: PRODUCTS OVERVIEW */}
+      {/* Item Scope Tabs + Bulk Actions (only on Overview tab) */}
       {subTab === 'overview' && (
-        <div className="space-y-4">
-          {/* Recent Products Strip */}
-          <div className="bg-white border border-slate-200 rounded-xl p-3.5">
-            <div className="flex items-center justify-between mb-2.5">
-              <h2 className="text-xs font-bold text-slate-800">Recent Products</h2>
-              <span className="text-[11px] text-slate-500">
-                Saved products are immediately searchable in Billing
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-white border border-slate-200 rounded-xl p-2.5 sm:px-3.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="item-scope-all"
+              onClick={() => {
+                setItemListTab('all');
+                setSelectedItemIds([]);
+              }}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                itemListTab === 'all'
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              All / அனைத்தும் ({products.length})
+            </button>
+            <button
+              type="button"
+              data-testid="item-scope-stock"
+              onClick={() => {
+                setItemListTab('stock');
+                setSelectedItemIds([]);
+              }}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                itemListTab === 'stock'
+                  ? 'bg-amber-600 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              Stock Items / இருப்பு ({metrics.stockItemsCount})
+            </button>
+            <button
+              type="button"
+              data-testid="item-scope-sale"
+              onClick={() => {
+                setItemListTab('sale');
+                setSelectedItemIds([]);
+              }}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                itemListTab === 'sale'
+                  ? 'bg-emerald-700 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              Sale Items / விற்பனை ({metrics.saleItemsCount})
+            </button>
+          </div>
+
+          {selectedItemIds.length > 0 && (
+            <div
+              data-testid="bulk-stock-actions-bar"
+              className="flex flex-wrap items-center gap-2 rounded-lg bg-blue-50 border border-blue-200 px-2.5 py-1.5"
+            >
+              <span className="text-xs font-bold text-blue-900">
+                {selectedItemIds.length} selected
               </span>
+              <button
+                type="button"
+                data-testid="btn-bulk-make-sellable"
+                onClick={() => setMakeSellableOpen(true)}
+                className="inline-flex items-center gap-1 rounded-md bg-blue-700 hover:bg-blue-800 px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer"
+              >
+                <Tag className="w-3 h-3" />
+                <span>Make sellable / விற்பனைக்கு சேர்</span>
+              </button>
+              <button
+                type="button"
+                data-testid="btn-bulk-hide-from-billing"
+                onClick={() => {
+                  onBulkUpdateSellable({
+                    itemIds: selectedItemIds,
+                    sellable: false,
+                  });
+                  setSelectedItemIds([]);
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white hover:bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-800 cursor-pointer"
+              >
+                <EyeOff className="w-3 h-3" />
+                <span>Hide from billing / மறை</span>
+              </button>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-              {products.slice(0, 4).map((p) => (
+          )}
+        </div>
+      )}
+
+      {/* Search & Filter Row (for overview, simple_stock, history) */}
+      {(subTab === 'overview' || subTab === 'simple_stock' || subTab === 'history') && (
+        <div className="bg-white border border-slate-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search
+              className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"
+              aria-hidden="true"
+            />
+            <input
+              type="text"
+              data-testid="inventory-search-input"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={
+                subTab === 'history'
+                  ? 'Search movement reference, product, or notes...'
+                  : 'Search name, Tamil name, shortcut (CB/DL), PLU, or barcode...'
+              }
+              className="w-full h-9 pl-9 pr-3 rounded-lg border border-slate-300 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+            />
+          </div>
+
+          {subTab !== 'history' ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Filter by category"
+                value={categoryFilter}
+                onChange={(e) => setCategoryFilter(e.target.value)}
+                className="h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-700"
+              >
+                {CATEGORIES.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.id === 'all' ? 'All Categories' : c.name}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Filter by stock status"
+                value={stockFilter}
+                onChange={(e) =>
+                  setStockFilter(e.target.value as 'all' | 'low' | 'out' | 'negative' | 'in')
+                }
+                className="h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-700"
+              >
+                <option value="all">All Stock Status</option>
+                <option value="in">In Stock</option>
+                <option value="low">Low Stock</option>
+                <option value="out">Out of Stock</option>
+                <option value="negative">Negative Stock</option>
+              </select>
+
+              <button
+                type="button"
+                data-testid="btn-record-stock-movement"
+                disabled={trackedStockProducts.length === 0}
+                onClick={() => {
+                  setAdjustProductId(trackedStockProducts[0]?.id || '');
+                  setAdjustModalOpen(true);
+                }}
+                className="h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-45 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <ArrowDownUp className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Adjust / Wastage</span>
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Filter movement type"
+                value={movementTypeFilter}
+                onChange={(e) => setMovementTypeFilter(e.target.value)}
+                className="h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-700"
+              >
+                <option value="all">All Movement Types</option>
+                <option value="Opening Stock">Opening Stock</option>
+                <option value="Confirmed Purchase">Confirmed Purchase</option>
+                <option value="Confirmed Sales Invoice">Confirmed Sales Invoice</option>
+                <option value="Recipe Consumption">Recipe Consumption</option>
+                <option value="Wastage / Spoilage">Wastage / Spoilage</option>
+                <option value="Physical Stock Count">Physical Stock Count</option>
+                <option value="Sales Return">Sales Return</option>
+                <option value="Purchase Return">Purchase Return</option>
+                <option value="Damage / Loss">Damage / Loss</option>
+                <option value="Stock Adjustment">Stock Adjustment</option>
+                <option value="Stock Transfer">Stock Transfer</option>
+                <option value="Cancellation">Cancellation Reversal</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={() => setSimulateOffline((o) => !o)}
+                className="h-9 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer"
+              >
+                {simulateOffline ? 'Exit Offline Preview' : 'Preview Offline Notice'}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 1: ITEMS OVERVIEW (Mobile Cards + Desktop Table) */}
+      {subTab === 'overview' && (
+        <div className="space-y-3">
+          {/* Mobile-first Item Cards (< md) */}
+          <div className="space-y-2.5 md:hidden">
+            {filteredProducts.map((p) => {
+              const st = p.trackStock ? getStockStatus(p.stock, p.minStock) : null;
+              const recipeInfo = recipeAvailabilityMap.get(p.id);
+              const isSelected = selectedItemIds.includes(p.id);
+
+              return (
                 <div
                   key={p.id}
-                  className="p-2.5 rounded-lg border border-slate-200 bg-slate-50/60 flex items-center gap-2.5 min-w-0"
+                  className={`rounded-xl border p-3 bg-white space-y-2 ${
+                    isSelected ? 'border-blue-500 ring-1 ring-blue-500/30' : 'border-slate-200'
+                  }`}
                 >
-                  <ProductAvatar
-                    image={p.image}
-                    shortcutCode={p.shortcutCode}
-                    name={p.name}
-                    size="sm"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-semibold text-slate-900 truncate">{p.name}</div>
-                    <div className="text-[11px] font-mono text-slate-500 truncate">
-                      {p.shortcutCode} · {formatCurrency(p.price)} · {p.stock} {p.unit}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2 min-w-0">
+                      {p.trackStock && (
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectId(p.id)}
+                          aria-label={`Select ${p.name}`}
+                          className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-600"
+                        />
+                      )}
+                      <ProductAvatar
+                        image={p.image}
+                        shortcutCode={p.shortcutCode}
+                        name={p.name}
+                        size="sm"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-900 truncate">{p.name}</div>
+                        <div className="text-[11px] text-slate-500 truncate">
+                          #{p.plu} · {p.shortcutCode} · {p.tamilName}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      {p.sellable ? (
+                        <div className="font-mono text-xs font-extrabold text-slate-900">
+                          {formatCurrency(p.price)}
+                        </div>
+                      ) : (
+                        <span className="inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                          Stock Only
+                        </span>
+                      )}
+                      {p.trackStock && (
+                        <div
+                          className={`font-mono text-[11px] font-semibold ${
+                            st === 'Negative Stock' || st === 'Out of Stock'
+                              ? 'text-red-700'
+                              : st === 'Low Stock'
+                                ? 'text-amber-700'
+                                : 'text-slate-600'
+                          }`}
+                        >
+                          {p.stock} {p.unitConfig?.stockUnit || p.unit}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-slate-100">
+                    <div className="flex flex-wrap items-center gap-1">
+                      {p.sellMode === 'recipe' && recipeInfo && (
+                        <span className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">
+                          Can make {recipeInfo.canMake}
+                        </span>
+                      )}
+                      {p.sellMode === 'service' && (
+                        <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                          Service
+                        </span>
+                      )}
+                      {st && st !== 'In Stock' && (
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                            st === 'Low Stock'
+                              ? 'bg-amber-100 text-amber-900'
+                              : 'bg-red-100 text-red-800'
+                          }`}
+                        >
+                          {st}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {p.trackStock && !p.sellable && featureFlags.enableRecipes && (
+                        <button
+                          type="button"
+                          onClick={() => openQuickAdd(undefined, false, 'recipe', p.id)}
+                          className="h-7 px-2 rounded border border-emerald-300 bg-emerald-50 text-emerald-900 text-[10px] font-bold cursor-pointer"
+                        >
+                          + Menu Item
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={!permissions.canEdit}
+                        onClick={() => {
+                          setEditingProduct(p);
+                          setProductFormOpen(true);
+                        }}
+                        className="h-7 px-2 rounded border border-slate-200 bg-white text-slate-700 text-[11px] font-semibold cursor-pointer"
+                      >
+                        Edit
+                      </button>
                     </div>
                   </div>
                 </div>
-              ))}
-            </div>
+              );
+            })}
           </div>
 
-          {/* Product Catalog Table */}
-          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          {/* Desktop Catalog Table (>= md) */}
+          <div className="hidden md:block bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-600 text-left">
-                    <th className="py-2.5 px-3">Product</th>
+                    <th className="py-2.5 pl-3 pr-1 w-8">
+                      <span className="sr-only">Select</span>
+                    </th>
+                    <th className="py-2.5 px-2">Item / பொருள்</th>
+                    <th className="py-2.5 px-2">Type / Mode</th>
                     <th className="py-2.5 px-2">Shortcut / Barcode</th>
-                    <th className="py-2.5 px-2">Rack / Unit</th>
-                    <th className="py-2.5 px-2 text-right">Purchase ₹</th>
+                    <th className="py-2.5 px-2 text-right">Cost ₹</th>
                     <th className="py-2.5 px-2 text-right">Selling ₹</th>
-                    <th className="py-2.5 px-2 text-right">Stock</th>
-                    <th className="py-2.5 px-2">Status</th>
+                    <th className="py-2.5 px-2 text-right">Stock / Availability</th>
                     <th className="py-2.5 px-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {filteredProducts.map((p) => {
-                    const st = getStockStatus(p.stock, p.minStock);
+                    const st = p.trackStock ? getStockStatus(p.stock, p.minStock) : null;
+                    const recipeInfo = recipeAvailabilityMap.get(p.id);
+                    const isSelected = selectedItemIds.includes(p.id);
+
                     return (
-                      <tr key={p.id} className="hover:bg-slate-50/70">
-                        <td className="py-2.5 px-3">
+                      <tr
+                        key={p.id}
+                        className={isSelected ? 'bg-blue-50/50' : 'hover:bg-slate-50/70'}
+                      >
+                        <td className="py-2.5 pl-3 pr-1">
+                          {p.trackStock && (
+                            <input
+                              type="checkbox"
+                              data-testid={`select-item-${p.id}`}
+                              checked={isSelected}
+                              onChange={() => toggleSelectId(p.id)}
+                              aria-label={`Select ${p.name}`}
+                              className="h-4 w-4 rounded border-slate-300 text-blue-600 cursor-pointer"
+                            />
+                          )}
+                        </td>
+                        <td className="py-2.5 px-2">
                           <div className="flex items-center gap-2.5 min-w-[200px]">
                             <ProductAvatar
                               image={p.image}
@@ -520,51 +1042,98 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
                               size="sm"
                             />
                             <div className="min-w-0">
-                              <div className="font-semibold text-slate-900 truncate max-w-[260px]">
+                              <div className="font-semibold text-slate-900 truncate max-w-[240px]">
                                 {p.name}
                               </div>
                               <div className="text-[11px] text-slate-500">
-                                {p.brand} · GST {p.taxRate}%
+                                {p.tamilName} · GST {p.taxRate}%
                               </div>
                             </div>
                           </div>
+                        </td>
+                        <td className="py-2.5 px-2 whitespace-nowrap">
+                          {p.sellMode === 'recipe' ? (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
+                              <ChefHat className="w-3 h-3" />
+                              <span>Recipe {p.variantLabel ? `(${p.variantLabel})` : ''}</span>
+                            </span>
+                          ) : p.sellMode === 'service' ? (
+                            <span className="inline-block rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-bold text-indigo-800">
+                              Service
+                            </span>
+                          ) : p.sellable ? (
+                            <span className="inline-block rounded-md bg-blue-50 px-2 py-0.5 text-[11px] font-bold text-blue-800">
+                              Direct Sale
+                            </span>
+                          ) : (
+                            <span className="inline-block rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900">
+                              Raw Material
+                            </span>
+                          )}
                         </td>
                         <td className="py-2.5 px-2 font-mono text-slate-700 whitespace-nowrap">
                           <div className="font-bold text-slate-900">
                             #{p.plu} · {p.shortcutCode}
                           </div>
-                          <div className="text-[11px] text-slate-500">{p.barcode}</div>
-                        </td>
-                        <td className="py-2.5 px-2 text-slate-600 whitespace-nowrap">
-                          <div>{p.rackNumber}</div>
-                          <div className="text-[11px] text-slate-400">{p.unit}</div>
+                          <div className="text-[11px] text-slate-500">{p.barcode || '—'}</div>
                         </td>
                         <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-600">
                           {formatCurrency(p.purchasePrice)}
                         </td>
                         <td className="py-2.5 px-2 text-right font-mono tabular-nums font-bold text-slate-900">
-                          {formatCurrency(p.price)}
+                          {p.sellable ? formatCurrency(p.price) : '—'}
                         </td>
-                        <td className="py-2.5 px-2 text-right font-mono tabular-nums font-semibold">
-                          {p.stock} {p.unit}
-                        </td>
-                        <td className="py-2.5 px-2 whitespace-nowrap">
-                          <span
-                            className={`text-[11px] font-semibold ${
-                              p.status === 'inactive'
-                                ? 'text-slate-400'
-                                : st === 'Out of Stock'
-                                  ? 'text-red-700'
-                                  : st === 'Low Stock'
-                                    ? 'text-amber-700'
-                                    : 'text-emerald-700'
-                            }`}
-                          >
-                            {p.status === 'inactive' ? 'Inactive' : st}
-                          </span>
+                        <td className="py-2.5 px-2 text-right whitespace-nowrap">
+                          {p.sellMode === 'recipe' && recipeInfo ? (
+                            <div>
+                              <span
+                                data-testid={`can-make-${p.id}`}
+                                className={`font-mono font-bold ${
+                                  recipeInfo.canMake <= 3 ? 'text-amber-700' : 'text-emerald-700'
+                                }`}
+                              >
+                                Can make {recipeInfo.canMake}
+                              </span>
+                              {recipeInfo.hasLow && (
+                                <div className="text-[10px] font-semibold text-amber-700">
+                                  Low raw material
+                                </div>
+                              )}
+                            </div>
+                          ) : p.sellMode === 'service' ? (
+                            <span className="text-slate-400">No stock</span>
+                          ) : (
+                            <div>
+                              <div className="font-mono tabular-nums font-bold text-slate-900">
+                                {p.stock} {p.unitConfig?.stockUnit || p.unit}
+                              </div>
+                              <div
+                                className={`text-[10.5px] font-semibold ${
+                                  st === 'Negative Stock' || st === 'Out of Stock'
+                                    ? 'text-red-700'
+                                    : st === 'Low Stock'
+                                      ? 'text-amber-700'
+                                      : 'text-emerald-700'
+                                }`}
+                              >
+                                {st}
+                              </div>
+                            </div>
+                          )}
                         </td>
                         <td className="py-2.5 px-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            {p.trackStock && !p.sellable && featureFlags.enableRecipes && (
+                              <button
+                                type="button"
+                                data-testid={`btn-create-menu-from-${p.id}`}
+                                onClick={() => openQuickAdd(undefined, false, 'recipe', p.id)}
+                                className="h-7 px-2 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <ChefHat className="w-3 h-3" />
+                                <span>Create menu item</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={!permissions.canEdit}
@@ -605,9 +1174,11 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
         >
           <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
             <div>
-              <h2 className="text-xs font-bold text-slate-900">Simple Stock View</h2>
+              <h2 className="text-xs font-bold text-slate-900">
+                Simple Stock View / எளிய இருப்பு
+              </h2>
               <p className="text-[11px] text-slate-500">
-                Fast quantity status view — all stock edits create tracked movement records.
+                All tracked stock items (direct + raw materials). Every change logs a movement.
               </p>
             </div>
             <span className="font-mono text-xs text-slate-500">
@@ -618,11 +1189,11 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
             <table className="w-full text-xs">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-600 text-left">
-                  <th className="py-2.5 px-3">Product Name</th>
+                  <th className="py-2.5 px-3">Item Name</th>
                   <th className="py-2.5 px-2 text-right">Current Stock</th>
                   <th className="py-2.5 px-2">Unit</th>
-                  <th className="py-2.5 px-2 text-right">Minimum Stock</th>
-                  <th className="py-2.5 px-2">Stock Status</th>
+                  <th className="py-2.5 px-2 text-right">Min Stock</th>
+                  <th className="py-2.5 px-2">Status</th>
                   <th className="py-2.5 px-3 text-right">Action</th>
                 </tr>
               </thead>
@@ -633,7 +1204,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
                     <tr
                       key={p.id}
                       className={
-                        st === 'Out of Stock'
+                        st === 'Negative Stock' || st === 'Out of Stock'
                           ? 'bg-red-50/40'
                           : st === 'Low Stock'
                             ? 'bg-amber-50/40'
@@ -654,14 +1225,16 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
                       <td className="py-2.5 px-2 text-right font-mono tabular-nums font-bold text-slate-900">
                         {p.stock}
                       </td>
-                      <td className="py-2.5 px-2 text-slate-600">{p.unit}</td>
+                      <td className="py-2.5 px-2 text-slate-600">
+                        {p.unitConfig?.stockUnit || p.unit}
+                      </td>
                       <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-600">
                         {p.minStock}
                       </td>
                       <td className="py-2.5 px-2">
                         <span
                           className={`inline-flex items-center gap-1 font-semibold ${
-                            st === 'Out of Stock'
+                            st === 'Negative Stock' || st === 'Out of Stock'
                               ? 'text-red-700'
                               : st === 'Low Stock'
                                 ? 'text-amber-700'
@@ -683,7 +1256,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
                           }}
                           className="h-7 px-2.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-[11px] font-semibold cursor-pointer"
                         >
-                          Adjust Stock
+                          Adjust / Wastage
                         </button>
                       </td>
                     </tr>
@@ -695,7 +1268,61 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
         </div>
       )}
 
-      {/* TAB 3: DETAILED STOCK MOVEMENT HISTORY */}
+      {/* TAB 1B: PURCHASE BILLS LIST */}
+      {subTab === 'purchase_bills' && (
+        <PurchaseBillsListView
+          bills={purchaseBills}
+          vendors={vendors}
+          onNewPurchaseBill={() => {
+            setEditingPurchaseBill(null);
+            setOcrPrefillDraft(null);
+            setPurchaseEntryOpen(true);
+          }}
+          onEditBill={(bill) => {
+            setEditingPurchaseBill(bill);
+            setOcrPrefillDraft(null);
+            setPurchaseEntryOpen(true);
+          }}
+          onCancelBill={onCancelPurchaseBill}
+          onPayVendor={(vendorId) => {
+            setPayVendorInitialId(vendorId);
+            setPayVendorOpen(true);
+          }}
+        />
+      )}
+
+      {/* TAB 1C: PENDING ITEMS SETUP */}
+      {subTab === 'pending_items' && (
+        <PendingItemsView
+          bills={purchaseBills}
+          products={products}
+          vendors={vendors}
+          pricingMode={featureFlags.purchasePricingMode}
+          onResolvePendingItem={onResolvePendingItem}
+        />
+      )}
+
+      {/* TAB 3: PHYSICAL STOCK COUNT */}
+      {subTab === 'physical_count' && (
+        <PhysicalStockCountView
+          items={products}
+          history={physicalCounts}
+          onPostCount={onPostPhysicalStockCount}
+        />
+      )}
+
+      {/* TAB 4: REPORTS */}
+      {subTab === 'reports' && (
+        <InventoryReportsView
+          businessId={businessId}
+          items={products}
+          movements={movements}
+          invoices={invoices}
+          enableRecipes={featureFlags.enableRecipes}
+        />
+      )}
+
+      {/* TAB 5: DETAILED STOCK MOVEMENT HISTORY */}
       {subTab === 'history' && (
         <div
           data-testid="stock-movement-history-view"
@@ -704,17 +1331,17 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
           <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-xs font-bold text-slate-900">
-                Detailed Stock Movement History (Immutable Audit Trail)
+                Detailed Stock Movement History / இருப்பு இயக்க வரலாறு
               </h2>
               <p className="text-[11px] text-slate-500">
-                Silent stock overwrites are blocked. Cancellations preserve original history and
-                append a reversal movement.
+                Includes Direct Sales, Recipe Consumption, Wastage/Spoilage, Physical Counts, and
+                Cancellation Reversals.
               </p>
             </div>
             <button
               type="button"
               onClick={() => {
-                setAdjustProductId(products[0]?.id || '');
+                setAdjustProductId(trackedStockProducts[0]?.id || '');
                 setAdjustModalOpen(true);
               }}
               className="h-8 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
@@ -727,13 +1354,12 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-600 text-left">
                   <th className="py-2.5 px-3">Ref / Type</th>
-                  <th className="py-2.5 px-2">Product ID &amp; Name</th>
+                  <th className="py-2.5 px-2">Item</th>
                   <th className="py-2.5 px-2 text-right">Prev</th>
                   <th className="py-2.5 px-2 text-right">Change</th>
                   <th className="py-2.5 px-2 text-right">New Qty</th>
                   <th className="py-2.5 px-2">User &amp; Time</th>
                   <th className="py-2.5 px-2">Reason / Notes</th>
-                  <th className="py-2.5 px-2">Sync</th>
                   <th className="py-2.5 px-3 text-right">Reversal</th>
                 </tr>
               </thead>
@@ -746,7 +1372,6 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
                     </td>
                     <td className="py-2.5 px-2 whitespace-nowrap">
                       <div className="font-semibold text-slate-900">{m.productName}</div>
-                      <div className="font-mono text-[10.5px] text-slate-500">{m.productId}</div>
                     </td>
                     <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-500">
                       {m.previousQty}
@@ -765,16 +1390,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
                       <div className="text-slate-800">{m.employee}</div>
                       <div className="font-mono text-[10.5px] text-slate-500">{m.timestamp}</div>
                     </td>
-                    <td className="py-2.5 px-2 text-slate-600 max-w-[220px]">{m.notes}</td>
-                    <td className="py-2.5 px-2 whitespace-nowrap">
-                      <span
-                        className={`text-[11px] font-semibold ${
-                          m.syncStatus === 'Synced' ? 'text-emerald-700' : 'text-amber-700'
-                        }`}
-                      >
-                        {m.syncStatus}
-                      </span>
-                    </td>
+                    <td className="py-2.5 px-2 text-slate-600 max-w-[240px]">{m.notes}</td>
                     <td className="py-2.5 px-3 text-right whitespace-nowrap">
                       {m.type !== 'Cancellation' && !m.isReversed ? (
                         <button
@@ -809,7 +1425,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
         </div>
       )}
 
-      {/* Stock Adjustment / Transfer / Return / Damage Modal */}
+      {/* Stock Adjustment / Wastage / Spoilage / Return / Transfer Modal */}
       {adjustModalOpen && (
         <div
           role="dialog"
@@ -823,7 +1439,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
           >
             <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
               <h2 id="stock-adjust-title" className="text-sm font-bold text-slate-900">
-                Record Tracked Stock Movement
+                Stock Adjustment / Wastage / இருப்பு சரிசெய்தல்
               </h2>
               <button
                 type="button"
@@ -836,31 +1452,39 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
             </div>
             <div className="p-4 space-y-3 text-xs">
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">Product</label>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Tracked Stock Item / பொருள்
+                </label>
                 <select
                   value={adjustProductId}
                   onChange={(e) => setAdjustProductId(e.target.value)}
                   className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white"
                 >
-                  {products.map((p) => (
+                  {trackedStockProducts.map((p) => (
                     <option key={p.id} value={p.id}>
-                      #{p.plu} {p.name} (Current: {p.stock} {p.unit})
+                      #{p.plu} {p.name} (Current: {p.stock} {p.unitConfig?.stockUnit || p.unit})
                     </option>
                   ))}
                 </select>
               </div>
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">Movement Type</label>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Reason / Movement Type / காரணம்
+                </label>
                 <select
+                  data-testid="adjust-movement-type"
                   value={adjustType}
                   onChange={(e) => setAdjustType(e.target.value as StockMovementType)}
                   className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white"
                 >
                   <option value="Stock Adjustment">Stock Adjustment (Increase / Decrease)</option>
+                  <option value="Wastage / Spoilage">
+                    Wastage / Spoilage / கழிவு / கெட்டுப்போனது (Decrease)
+                  </option>
+                  <option value="Damage / Loss">Damage / Loss (Decrease)</option>
                   <option value="Sales Return">Sales Return (Increase)</option>
                   <option value="Purchase Return">Purchase Return (Decrease)</option>
-                  <option value="Damage / Loss">Damage / Loss (Decrease)</option>
-                  <option value="Stock Transfer">Stock Transfer (Source Decrease / Dest Increase)</option>
+                  <option value="Stock Transfer">Stock Transfer (Decrease / Increase)</option>
                 </select>
               </div>
               {(adjustType === 'Stock Adjustment' || adjustType === 'Stock Transfer') && (
@@ -890,11 +1514,13 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
                 </div>
               )}
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">Quantity</label>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Quantity (decimals allowed) / அளவு
+                </label>
                 <input
                   type="number"
-                  min="1"
-                  step="1"
+                  min="0.01"
+                  step="0.01"
                   required
                   value={adjustQty}
                   onChange={(e) => setAdjustQty(e.target.value)}
@@ -902,13 +1528,13 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
                 />
               </div>
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">Reason / Notes *</label>
+                <label className="block font-semibold text-slate-700 mb-1">Notes *</label>
                 <input
                   type="text"
                   required
                   value={adjustNotes}
                   onChange={(e) => setAdjustNotes(e.target.value)}
-                  placeholder="e.g. Physical shelf recount or transfer to Branch 2"
+                  placeholder="e.g. Curdled milk spoilage or shelf recount"
                   className="w-full h-9 px-2.5 rounded-lg border border-slate-300"
                 />
               </div>
@@ -943,7 +1569,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
           <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-lg shadow-xl overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
               <h2 id="csv-import-title" className="text-sm font-bold text-slate-900">
-                Excel / CSV Bulk Product Import
+                Excel / CSV Bulk Item Import
               </h2>
               <button
                 type="button"
@@ -956,7 +1582,11 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
             </div>
             <div className="p-4 space-y-3 text-xs">
               <p className="text-slate-600">
-                Paste CSV rows (columns: <span className="font-mono">Name, SellingPrice, PurchasePrice, Stock, Unit, Barcode, Category</span>). Duplicate barcodes are automatically skipped.
+                Columns:{' '}
+                <span className="font-mono">
+                  Name, SellingPrice, PurchasePrice, Stock, Unit, Barcode, Category
+                </span>
+                . Blank barcodes stay empty (never auto-fabricated).
               </p>
               <textarea
                 rows={5}
@@ -983,51 +1613,157 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
                 onClick={handleRunCsvImport}
                 className="h-9 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold cursor-pointer"
               >
-                Import Products
+                Import Items
               </button>
             </div>
           </div>
         </div>
       )}
 
+      {/* Make Sellable Modal */}
+      {makeSellableOpen && selectedItems.length > 0 && (
+        <MakeSellableModal
+          selectedItems={selectedItems}
+          onClose={() => setMakeSellableOpen(false)}
+          onConfirm={(payload) => {
+            onBulkUpdateSellable({
+              itemIds: payload.itemIds,
+              sellable: true,
+              fixedPrice: payload.fixedPrice,
+              marginType: payload.marginType,
+              marginValue: payload.marginValue,
+              categoryId: payload.categoryId,
+            });
+            setSelectedItemIds([]);
+            setMakeSellableOpen(false);
+          }}
+        />
+      )}
+
       {/* Sub-Modals */}
       <ProductFormModal
         isOpen={productFormOpen}
+        businessId={businessId}
+        featureFlags={featureFlags}
         existingProducts={products}
         vendors={vendors}
         editingProduct={editingProduct}
         initialBarcode={prefillBarcode}
+        initialPresetMode={productFormPreset}
+        initialIngredientId={seedIngredientId}
         defaultAdvancedOpen={productFormAdvanced}
         onSaveProduct={onSaveProduct}
         onClose={() => {
           setProductFormOpen(false);
           setEditingProduct(null);
           setPrefillBarcode(undefined);
+          setSeedIngredientId(undefined);
         }}
       />
 
       <BarcodeScannerModal
         isOpen={scannerOpen}
         products={products}
+        onDetectedCode={
+          scannerCallbackRef.current
+            ? (code) => {
+                const cb = scannerCallbackRef.current;
+                scannerCallbackRef.current = null;
+                setScannerOpen(false);
+                cb?.(code);
+              }
+            : undefined
+        }
         onOpenAddWithBarcode={(code) => {
           setScannerOpen(false);
-          openQuickAdd(code, true);
+          openQuickAdd(code, true, 'direct');
         }}
         onSelectExistingProduct={(prod) => {
           setSearchQuery(prod.barcode);
           setSubTab('overview');
         }}
-        onClose={() => setScannerOpen(false)}
+        onClose={() => {
+          scannerCallbackRef.current = null;
+          setScannerOpen(false);
+        }}
       />
 
       <PurchaseInvoiceOcrModal
         isOpen={ocrOpen}
+        businessId={businessId}
+        defaultProvider={featureFlags.ocrProvider}
+        pricingMode={featureFlags.purchasePricingMode}
         products={products}
         vendors={vendors}
-        existingPurchaseInvoiceNumbers={existingPurchaseInvoiceNumbers}
-        onQuickCreateVendor={onQuickCreateVendor}
-        onConfirmPurchase={onConfirmOcrPurchase}
+        existingBills={purchaseBills}
+        offlineQueue={offlineOcrQueue}
+        onQuickAddVendor={onQuickAddVendor}
+        onSaveToOfflineQueue={onSaveToOfflineOcrQueue}
+        onRemoveFromOfflineQueue={onRemoveFromOfflineOcrQueue}
+        onHandoffToPurchaseBill={(input) => {
+          setEditingPurchaseBill(null);
+          setOcrPrefillDraft(input);
+          setOcrOpen(false);
+          setPurchaseEntryOpen(true);
+        }}
+        onSaveOcrAsDraft={(input) => {
+          onSavePurchaseDraft(input);
+          setSubTab('purchase_bills');
+        }}
         onClose={() => setOcrOpen(false)}
+      />
+
+      <PurchaseBillEntryModal
+        isOpen={purchaseEntryOpen}
+        businessId={businessId}
+        pricingMode={featureFlags.purchasePricingMode}
+        products={products}
+        vendors={vendors}
+        vendorLedger={vendorLedger}
+        existingBills={purchaseBills}
+        editingBill={editingPurchaseBill}
+        prefillDraft={ocrPrefillDraft}
+        onClose={() => {
+          setPurchaseEntryOpen(false);
+          setEditingPurchaseBill(null);
+          setOcrPrefillDraft(null);
+        }}
+        onQuickAddVendor={onQuickAddVendor}
+        onOpenBarcodeScanner={(onScanned) => {
+          scannerCallbackRef.current = onScanned;
+          setScannerOpen(true);
+        }}
+        onSaveDraft={(input) => {
+          onSavePurchaseDraft(input);
+          setPurchaseEntryOpen(false);
+          setEditingPurchaseBill(null);
+          setOcrPrefillDraft(null);
+          setSubTab('purchase_bills');
+        }}
+        onSaveAndConfirm={(input, editReason) => {
+          onConfirmPurchaseBill(input, editReason);
+          setPurchaseEntryOpen(false);
+          setEditingPurchaseBill(null);
+          setOcrPrefillDraft(null);
+          setSubTab('purchase_bills');
+        }}
+      />
+
+      <PayVendorModal
+        isOpen={payVendorOpen}
+        vendors={vendors}
+        vendorLedger={vendorLedger}
+        bills={purchaseBills}
+        initialVendorId={payVendorInitialId}
+        onSubmitSettlement={(payload) => {
+          onSettleVendorBills(payload);
+          setPayVendorOpen(false);
+          setPayVendorInitialId(undefined);
+        }}
+        onClose={() => {
+          setPayVendorOpen(false);
+          setPayVendorInitialId(undefined);
+        }}
       />
     </div>
   );

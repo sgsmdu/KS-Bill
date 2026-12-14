@@ -8,11 +8,35 @@ export type PrintMarginPreset = 'compact' | 'standard' | 'wide';
 export type PrintFontSize = 'small' | 'medium' | 'large';
 
 export type AdminSettingsTab =
+  | 'presets'
   | 'templates'
   | 'printer'
   | 'whatsapp'
   | 'pdf'
   | 'device';
+
+export type BusinessPresetType = 'computer_shop' | 'retail' | 'restaurant';
+
+export type StockDeductionTrigger = 'bill_save' | 'kot_confirm';
+
+export type OcrProviderType = 'gemini' | 'tesseract';
+
+export type PricingCalcMode = 'margin' | 'markup';
+
+export interface BusinessFeatureFlags {
+  presetType: BusinessPresetType;
+  enableRawMaterials: boolean;
+  enableRecipes: boolean;
+  enablePortionVariants: boolean;
+  enableServices: boolean;
+  allowNegativeStock: boolean;
+  stockDeductionTrigger: StockDeductionTrigger;
+  defaultRecipeMarginType: 'percent' | 'flat';
+  defaultRecipeMarginValue: number;
+  ocrProvider: OcrProviderType;
+  purchasePricingMode: PricingCalcMode;
+  voiceGeminiFallbackEnabled: boolean;
+}
 
 export interface A4TemplateConfig {
   showLogo: boolean;
@@ -105,6 +129,8 @@ export interface BusinessInvoiceConfig {
   businessId: string;
   businessName: string;
   businessTagline: string;
+  isDemoBusiness?: boolean;
+  featureFlags: BusinessFeatureFlags;
   defaultFormat: InvoiceFormat;
   defaultLanguage: InvoiceLanguage;
   customerShareFormat: SharePdfStyle;

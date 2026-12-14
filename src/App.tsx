@@ -8,6 +8,7 @@ import {
   ShoppingBag,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { BillingHeader, MobileModeSwitcher } from './components/BillingHeader';
 import { BillsDrawer } from './components/BillsDrawer';
@@ -27,24 +28,18 @@ import { HybridSyncWorkspace } from './components/hybrid/HybridSyncWorkspace';
 import { InventoryModule } from './components/inventory/InventoryModule';
 import { VoiceBillingModal } from './components/voice/VoiceBillingModal';
 import { AdminSettingsStore } from './types/adminSettings';
-import { loadAdminSettings, saveAdminSettings } from './utils/adminSettings';
 import {
   CASH_BILL_CUSTOMER,
   CATEGORIES,
   INITIAL_CUSTOMERS,
-  PRODUCTS,
 } from './data/catalog';
 import {
   createInitialAuditLogs,
   createInitialCustomerEstimates,
   createInitialCustomerLedger,
   createInitialCustomerRecords,
-  createInitialManagedProducts,
-  createInitialPurchaseBills,
-  createInitialStockMovements,
-  createInitialVendorLedger,
-  createInitialVendorRecords,
 } from './data/sampleModules';
+import { ksBillingRepository } from './repositories/localBillingRepository';
 import {
   BillDiscount,
   BillingMode,
@@ -74,7 +69,11 @@ import {
 } from './types/hybrid';
 import {
   ManagedProduct,
-  OcrInvoiceDraft,
+  MarginType,
+  OfflineOcrQueueItem,
+  PhysicalStockCountRecord,
+  PurchaseBill,
+  PurchasePaymentMode,
   StockMovement,
   StockMovementType,
 } from './types/inventory';
@@ -107,11 +106,29 @@ import {
 } from './utils/hybridLogic';
 import {
   applyStockMovement,
-  calculateOcrTotals,
   roundMoney,
-  suggestNextPlu,
-  suggestShortcutCode,
 } from './utils/inventoryLogic';
+import {
+  InsufficientStockError,
+  buildPhysicalStockCount,
+  cancelOrReturnInvoiceAtomic,
+  confirmInvoiceWithStockAtomic,
+  getSellableBillingItems,
+  normalizeItemUnitConfig,
+} from './utils/itemRecipeLogic';
+import { generateUuid, rupeesToPaise } from './utils/money';
+import {
+  PurchaseBillDraftInput,
+  VendorBillAllocation,
+  cancelPurchaseBillAtomic,
+  collectPendingSetupItems,
+  confirmPurchaseBillAtomic,
+  editConfirmedPurchaseBillAtomic,
+  isProductBlockedFromBilling,
+  resolvePendingItemSetupAtomic,
+  savePurchaseBillDraftAtomic,
+  settleVendorBillsAtomic,
+} from './utils/purchaseBillLogic';
 
 function formatNowTimestamp(): string {
   return new Date().toLocaleString([], {
@@ -131,65 +148,46 @@ function formatTodayDate(): string {
   });
 }
 
-function createInitialRecentBills(): CompletedBill[] {
-  const bill1Items = addProductToCart(addProductToCart([], PRODUCTS[1], 1), PRODUCTS[11], 2);
-  const bill1Summary = calculateBillSummary(bill1Items, { type: 'percent', value: 0 }, true, true);
-
-  const bill2Items = addProductToCart([], PRODUCTS[3], 1);
-  const bill2Summary = calculateBillSummary(bill2Items, { type: 'percent', value: 0 }, true, true);
-
-  return [
-    {
-      invoiceNumber: 'KS-2026-0002',
-      createdAt: 'Today, 10:15 AM',
-      customer: INITIAL_CUSTOMERS[1],
-      items: bill2Items,
-      summary: bill2Summary,
-      billDiscount: { type: 'percent', value: 0 },
-      taxEnabled: true,
-      paymentMethod: 'UPI',
-      amountTendered: bill2Summary.grandTotal,
-      changeDue: 0,
-      note: '',
-      modeUsed: 'touch',
-    },
-    {
-      invoiceNumber: 'KS-2026-0001',
-      createdAt: 'Today, 09:42 AM',
-      customer: INITIAL_CUSTOMERS[0],
-      items: bill1Items,
-      summary: bill1Summary,
-      billDiscount: { type: 'percent', value: 0 },
-      taxEnabled: true,
-      paymentMethod: 'Cash',
-      amountTendered: bill1Summary.grandTotal,
-      changeDue: 0,
-      note: '',
-      modeUsed: 'touch',
-    },
-  ];
-}
-
 export default function App() {
   // Default billing mode based on viewport width: Mobile & Tablet -> Touch, Desktop -> Normal
   const [mode, setMode] = useState<BillingMode>(() =>
     typeof window !== 'undefined' ? getDefaultBillingMode(window.innerWidth) : 'normal',
   );
 
-  // Module 1: Products & Inventory State (sample prototype data synced live with Billing)
-  const [managedProducts, setManagedProducts] = useState<ManagedProduct[]>(
-    createInitialManagedProducts,
-  );
-  const [stockMovements, setStockMovements] = useState<StockMovement[]>(
-    createInitialStockMovements,
+  // Admin Panel & Business Presets (loaded strictly via repository interface)
+  const [adminSettings, setAdminSettings] = useState<AdminSettingsStore>(() =>
+    ksBillingRepository.getAdminSettings(),
   );
 
-  // Module 2: Customer & Vendor Directory State (strictly separate records and ledgers)
+  const activeBusinessConfig = useMemo(
+    () =>
+      adminSettings.businesses[adminSettings.activeBusinessId] ??
+      Object.values(adminSettings.businesses)[0],
+    [adminSettings],
+  );
+  const activeBusinessId = activeBusinessConfig.businessId;
+  const businessList = useMemo(
+    () => Object.values(adminSettings.businesses),
+    [adminSettings.businesses],
+  );
+
+  // Module 1: Products, Stock Movements & Physical Stock Counts (strictly scoped by businessId via repository)
+  const [managedProducts, setManagedProducts] = useState<ManagedProduct[]>(() =>
+    ksBillingRepository.listItems(activeBusinessConfig.businessId),
+  );
+  const [stockMovements, setStockMovements] = useState<StockMovement[]>(() =>
+    ksBillingRepository.listMovements(activeBusinessConfig.businessId),
+  );
+  const [physicalCounts, setPhysicalCounts] = useState<PhysicalStockCountRecord[]>(() =>
+    ksBillingRepository.listPhysicalCounts(activeBusinessConfig.businessId),
+  );
+
+  // Module 2: Customer & Vendor Directory State (Vendors, Vendor Ledger, Purchase Bills & Offline OCR Queue strictly scoped by businessId via repository)
   const [customerRecords, setCustomerRecords] = useState<CustomerRecord[]>(
     createInitialCustomerRecords,
   );
-  const [vendorRecords, setVendorRecords] = useState<VendorRecord[]>(
-    createInitialVendorRecords,
+  const [vendorRecords, setVendorRecords] = useState<VendorRecord[]>(() =>
+    ksBillingRepository.listVendors(activeBusinessConfig.businessId),
   );
   const [customerLedger, setCustomerLedger] = useState<CustomerLedgerEntry[]>(
     createInitialCustomerLedger,
@@ -197,13 +195,17 @@ export default function App() {
   const [customerEstimates] = useState<CustomerEstimate[]>(
     createInitialCustomerEstimates,
   );
-  const [vendorLedger, setVendorLedger] = useState<VendorLedgerEntry[]>(
-    createInitialVendorLedger,
+  const [vendorLedger, setVendorLedger] = useState<VendorLedgerEntry[]>(() =>
+    ksBillingRepository.listVendorLedger(activeBusinessConfig.businessId),
   );
-  const [purchaseBills, setPurchaseBills] = useState<PurchaseBillRecord[]>(
-    createInitialPurchaseBills,
+  const [purchaseBills, setPurchaseBills] = useState<PurchaseBill[]>(() =>
+    ksBillingRepository.listPurchaseBills(activeBusinessConfig.businessId),
+  );
+  const [offlineOcrQueue, setOfflineOcrQueue] = useState<OfflineOcrQueueItem[]>(() =>
+    ksBillingRepository.listOfflineOcrQueue(activeBusinessConfig.businessId),
   );
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(createInitialAuditLogs);
+  const [pendingBarcodeForAdd, setPendingBarcodeForAdd] = useState<string | null>(null);
 
   // RBAC role selector (preview Owner / Admin, Store Manager, Billing Staff permissions live)
   const [userRole, setUserRole] = useState<UserRole>('admin');
@@ -215,9 +217,9 @@ export default function App() {
         ? 'Anitha R.'
         : 'Counter Staff';
 
-  // Active billing products & customer search list derived live from managed modules
+  // Active billing products ONLY show sellable active items (raw materials excluded; recipes carry canMakePortions)
   const activeBillingProducts: Product[] = useMemo(
-    () => managedProducts.filter((p) => p.status === 'active'),
+    () => getSellableBillingItems(managedProducts),
     [managedProducts],
   );
 
@@ -243,11 +245,20 @@ export default function App() {
   const [taxEnabled, setTaxEnabled] = useState<boolean>(true);
   const [roundOffEnabled, setRoundOffEnabled] = useState<boolean>(true);
   const [billNote, setBillNote] = useState<string>('');
-  const [invoiceSeq, setInvoiceSeq] = useState<number>(3);
 
-  // Held & Recent bills
-  const [heldBills, setHeldBills] = useState<HeldBill[]>([]);
-  const [recentBills, setRecentBills] = useState<CompletedBill[]>(createInitialRecentBills);
+  // Held & Recent bills (strictly scoped per businessId via repository)
+  const [heldBills, setHeldBills] = useState<HeldBill[]>(() =>
+    ksBillingRepository.listHeldBills(activeBusinessConfig.businessId),
+  );
+  const [recentBills, setRecentBills] = useState<CompletedBill[]>(() =>
+    ksBillingRepository.listInvoices(activeBusinessConfig.businessId),
+  );
+  const [invoiceSeq, setInvoiceSeq] = useState<number>(() =>
+    Math.max(3, ksBillingRepository.listInvoices(activeBusinessConfig.businessId).length + 1),
+  );
+
+  // Negative stock warning banner (shown visibly when restaurant/negative-stock-enabled sale pushes stock < 0)
+  const [negativeStockBanner, setNegativeStockBanner] = useState<string[]>([]);
 
   // Undo removed item state
   const [lastRemovedItem, setLastRemovedItem] = useState<CartItem | null>(null);
@@ -269,22 +280,68 @@ export default function App() {
   const [activeView, setActiveView] = useState<WorkspaceView>('billing');
   const [profileJump, setProfileJump] = useState<{ role: PartyRole; id: string } | null>(null);
 
-  // Admin Panel: Invoice & Device Settings (persisted locally; never resets active billing cart)
-  const [adminSettings, setAdminSettings] = useState<AdminSettingsStore>(() =>
-    loadAdminSettings(),
-  );
-
-  const activeBusinessConfig = useMemo(
-    () =>
-      adminSettings.businesses[adminSettings.activeBusinessId] ??
-      Object.values(adminSettings.businesses)[0],
-    [adminSettings],
-  );
-
-  const handleSaveAdminSettings = useCallback((nextStore: AdminSettingsStore) => {
-    setAdminSettings(nextStore);
-    saveAdminSettings(nextStore);
+  const loadBusinessScopedData = useCallback((targetBusinessId: string) => {
+    const items = ksBillingRepository.listItems(targetBusinessId);
+    const movements = ksBillingRepository.listMovements(targetBusinessId);
+    const invoices = ksBillingRepository.listInvoices(targetBusinessId);
+    const held = ksBillingRepository.listHeldBills(targetBusinessId);
+    const counts = ksBillingRepository.listPhysicalCounts(targetBusinessId);
+    const bills = ksBillingRepository.listPurchaseBills(targetBusinessId);
+    const vendors = ksBillingRepository.listVendors(targetBusinessId);
+    const vLedger = ksBillingRepository.listVendorLedger(targetBusinessId);
+    const ocrQueue = ksBillingRepository.listOfflineOcrQueue(targetBusinessId);
+    setManagedProducts(items);
+    setStockMovements(movements);
+    setRecentBills(invoices);
+    setHeldBills(held);
+    setPhysicalCounts(counts);
+    setPurchaseBills(bills);
+    setVendorRecords(vendors);
+    setVendorLedger(vLedger);
+    setOfflineOcrQueue(ocrQueue);
+    setInvoiceSeq(Math.max(1, invoices.length + 1));
+    setNegativeStockBanner([]);
   }, []);
+
+  const handleSaveAdminSettings = useCallback(
+    (nextStore: AdminSettingsStore) => {
+      const switched = nextStore.activeBusinessId !== adminSettings.activeBusinessId;
+      ksBillingRepository.saveAdminSettings(nextStore);
+      setAdminSettings(nextStore);
+      if (switched) {
+        loadBusinessScopedData(nextStore.activeBusinessId);
+        setCart([]);
+        setBillDiscount({ type: 'percent', value: 0 });
+        setBillNote('');
+        setSelectedCustomer(CASH_BILL_CUSTOMER);
+        setLastRemovedItem(null);
+      }
+    },
+    [adminSettings.activeBusinessId, loadBusinessScopedData],
+  );
+
+  const handleSwitchBusiness = useCallback(
+    (nextBusinessId: string) => {
+      if (nextBusinessId === adminSettings.activeBusinessId) return;
+      const targetBiz = adminSettings.businesses[nextBusinessId];
+      if (!targetBiz) return;
+      const nextStore: AdminSettingsStore = {
+        ...adminSettings,
+        activeBusinessId: nextBusinessId,
+      };
+      ksBillingRepository.saveAdminSettings(nextStore);
+      setAdminSettings(nextStore);
+      loadBusinessScopedData(nextBusinessId);
+      setCart([]);
+      setBillDiscount({ type: 'percent', value: 0 });
+      setBillNote('');
+      setSelectedCustomer(CASH_BILL_CUSTOMER);
+      setLastRemovedItem(null);
+      setMobileCartOpen(false);
+      setToastMessage(`Switched business to ${targetBiz.businessName}`);
+    },
+    [adminSettings, loadBusinessScopedData],
+  );
 
   const normalSearchRef = useRef<HTMLInputElement | null>(null);
 
@@ -335,13 +392,31 @@ export default function App() {
     return () => window.clearTimeout(id);
   }, [lastRemovedItem]);
 
-  const handleAddProduct = useCallback((product: Product, qty = 1, rateOverride?: number) => {
-    setCart((prev) => addProductToCart(prev, product, qty, rateOverride));
-  }, []);
+  const handleAddProduct = useCallback(
+    (product: Product, qty = 1, rateOverride?: number) => {
+      const managed = managedProducts.find((p) => p.id === product.id);
+      const check = isProductBlockedFromBilling(managed ?? product);
+      if (check.blocked) {
+        showToast(check.reason || 'Sale price pending setup in Inventory → Pending Items.');
+        return;
+      }
+      setCart((prev) => addProductToCart(prev, product, qty, rateOverride));
+    },
+    [managedProducts, showToast],
+  );
 
   // Touch Billing exact select/add rule (first tap adds qty 1; re-tap selects without incrementing)
   const handleTouchSelectOrAdd = useCallback(
     (product: Product) => {
+      const managed = managedProducts.find((p) => p.id === product.id);
+      const check = isProductBlockedFromBilling(managed ?? product);
+      if (check.blocked) {
+        showToast(check.reason || 'Sale price pending setup in Inventory → Pending Items.');
+        return {
+          selectedProductId: product.id,
+          currentQty: 0,
+        };
+      }
       const result = handleTouchProductSelect(cart, product);
       if (result.addedNew) {
         setCart(result.nextCart);
@@ -351,7 +426,7 @@ export default function App() {
         currentQty: result.currentQty,
       };
     },
-    [cart],
+    [cart, managedProducts, showToast],
   );
 
   const handleUpdateQty = useCallback((productId: string, qty: number, rate?: number) => {
@@ -426,7 +501,8 @@ export default function App() {
       : CASH_BILL_CUSTOMER;
 
     const held: HeldBill = {
-      id: `hold-${Date.now()}`,
+      id: generateUuid(),
+      businessId: activeBusinessId,
       label: effectiveCustomer.name,
       createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       customer: effectiveCustomer,
@@ -436,10 +512,15 @@ export default function App() {
       roundOffEnabled,
       note: billNote,
     };
-    setHeldBills((prev) => [held, ...prev]);
+    setHeldBills((prev) => {
+      const next = [held, ...prev];
+      ksBillingRepository.saveHeldBills(activeBusinessId, next);
+      return next;
+    });
     resetActiveBill();
     showToast(`Bill held for ${effectiveCustomer.name}`);
   }, [
+    activeBusinessId,
     billDiscount,
     billNote,
     cart,
@@ -459,11 +540,15 @@ export default function App() {
       setTaxEnabled(held.taxEnabled);
       setRoundOffEnabled(held.roundOffEnabled);
       setBillNote(held.note);
-      setHeldBills((prev) => prev.filter((b) => b.id !== held.id));
+      setHeldBills((prev) => {
+        const next = prev.filter((b) => b.id !== held.id);
+        ksBillingRepository.saveHeldBills(activeBusinessId, next);
+        return next;
+      });
       setBillsDrawerOpen(false);
       showToast(`Restored held bill for ${held.customer.name}`);
     },
-    [showToast],
+    [activeBusinessId, showToast],
   );
 
   // Global POS keyboard shortcuts (F2 Search, F4 Customer, F8 Hold, F9 Pay) — active only in billing view
@@ -557,14 +642,16 @@ export default function App() {
     [activePermissions.label, actorName, showToast],
   );
 
-  // Confirm Sales Invoice -> Online/LAN updates Main PC stock immediately; Offline queues collision-proof bill safely
+  // Confirm Sales Invoice -> Atomic stock/recipe deduction via repository; Offline queues collision-proof bill safely
   const handleCompletePayment = useCallback(
     (paymentMethod: PaymentMethod, amountTendered: number) => {
       const effectiveCustomer = selectedCustomer.name.trim()
         ? selectedCustomer
         : CASH_BILL_CUSTOMER;
 
-      const completed: CompletedBill = {
+      const draftBill: CompletedBill = {
+        id: generateUuid(),
+        businessId: activeBusinessId,
         invoiceNumber,
         createdAt: formatNowTimestamp(),
         customer: effectiveCustomer,
@@ -577,7 +664,10 @@ export default function App() {
         changeDue: Math.max(0, amountTendered - summary.grandTotal),
         note: billNote,
         modeUsed: mode,
+        status: 'Confirmed',
       };
+
+      let finalCompletedBill: CompletedBill = draftBill;
 
       if (hybridState.condition === 'OFFLINE_INDEPENDENT' && currentHybridDevice) {
         // Condition C: Main PC unavailable — store locally in device queue without faking server sync
@@ -607,29 +697,52 @@ export default function App() {
           invoiceNumber,
         );
         setHybridState(queued.nextState);
+        const nextInvoices = [draftBill, ...recentBills];
+        ksBillingRepository.saveInvoices(activeBusinessId, nextInvoices);
+        setRecentBills(nextInvoices);
         showToast(
           `Saved offline invoice ${invoiceNumber} locally — queued for Main PC sync`,
         );
       } else {
-        // Condition A (Main PC + Internet) or Condition B (LAN Only) — Main PC is live authority
-        let nextProducts = managedProducts;
-        let nextMovements = stockMovements;
-        for (const item of cart) {
-          const res = applyStockMovement(nextProducts, nextMovements, {
-            productId: item.productId,
-            type: 'Confirmed Sales Invoice',
-            deltaQty: -item.qty,
-            reference: invoiceNumber,
-            employee: actorName,
-            notes: `POS ${mode.toUpperCase()} sale to ${effectiveCustomer.name}`,
-            syncStatus: 'Synced',
+        // Condition A (Main PC + Internet) or Condition B (LAN Only) — Atomic DB Transaction via Repository
+        try {
+          const txResult = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+            const res = confirmInvoiceWithStockAtomic({
+              businessId: activeBusinessId,
+              bill: draftBill,
+              items: tx.getItems(),
+              movements: tx.getMovements(),
+              featureFlags: activeBusinessConfig.featureFlags,
+              actorName,
+              syncStatus: hybridState.condition === 'LAN_ONLY' ? 'Pending Sync' : 'Synced',
+            });
+            tx.saveItems(res.items);
+            tx.saveMovements(res.movements);
+            tx.saveInvoices([res.bill, ...tx.getInvoices()]);
+            return res;
           });
-          nextProducts = res.products;
-          nextMovements = res.movements;
+
+          finalCompletedBill = txResult.bill;
+          setManagedProducts(txResult.items);
+          setStockMovements(txResult.movements);
+          setRecentBills(ksBillingRepository.listInvoices(activeBusinessId));
+          setInvoiceSeq((s) => s + 1);
+
+          if (txResult.negativeStockWarnings.length > 0) {
+            setNegativeStockBanner(txResult.negativeStockWarnings);
+            showToast(
+              `Bill saved with negative stock warning: ${txResult.negativeStockWarnings[0]}`,
+            );
+          } else if (activeBusinessConfig.featureFlags.stockDeductionTrigger === 'kot_confirm') {
+            showToast(`Bill ${invoiceNumber} saved — stock deducts on KOT confirm`);
+          }
+        } catch (err) {
+          if (err instanceof InsufficientStockError) {
+            showToast(err.message);
+            return;
+          }
+          throw err;
         }
-        setManagedProducts(nextProducts);
-        setStockMovements(nextMovements);
-        setInvoiceSeq((s) => s + 1);
 
         if (hybridState.condition === 'LAN_ONLY') {
           setHybridState((prev) => ({
@@ -685,13 +798,14 @@ export default function App() {
         );
       }
 
-      setRecentBills((prev) => [completed, ...prev]);
       setCheckoutOpen(false);
       setMobileCartOpen(false);
-      setActiveReceipt(completed);
+      setActiveReceipt(finalCompletedBill);
       resetActiveBill();
     },
     [
+      activeBusinessConfig.featureFlags,
+      activeBusinessId,
       actorName,
       billDiscount,
       billNote,
@@ -701,13 +815,47 @@ export default function App() {
       invoiceNumber,
       managedProducts,
       mode,
+      recentBills,
       resetActiveBill,
       selectedCustomer,
       showToast,
-      stockMovements,
       summary,
       taxEnabled,
     ],
+  );
+
+  // Atomic Bill Cancel / Return -> reverses direct & recipe ingredient movements via repository
+  const handleCancelOrReturnBill = useCallback(
+    (bill: CompletedBill, cancelMode: 'Cancelled' | 'Returned', reason: string) => {
+      try {
+        const res = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+          const cancelled = cancelOrReturnInvoiceAtomic({
+            businessId: activeBusinessId,
+            invoiceId: bill.id || bill.invoiceNumber,
+            mode: cancelMode,
+            reason,
+            items: tx.getItems(),
+            movements: tx.getMovements(),
+            invoices: tx.getInvoices(),
+            actorName,
+          });
+          tx.saveItems(cancelled.items);
+          tx.saveMovements(cancelled.movements);
+          tx.saveInvoices(cancelled.invoices);
+          return cancelled;
+        });
+
+        setManagedProducts(res.items);
+        setStockMovements(res.movements);
+        setRecentBills(res.invoices);
+        showToast(
+          `${cancelMode} ${bill.invoiceNumber} — reversed ${res.reversalMovements.length} stock movement(s)`,
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Unable to cancel invoice');
+      }
+    },
+    [activeBusinessId, actorName, showToast],
   );
 
   // =========================================================================
@@ -749,6 +897,8 @@ export default function App() {
       return;
     }
 
+    ksBillingRepository.saveItems(activeBusinessId, result.nextProducts);
+    ksBillingRepository.saveMovements(activeBusinessId, result.nextMovements);
     setManagedProducts(result.nextProducts);
     setStockMovements(result.nextMovements);
 
@@ -765,7 +915,7 @@ export default function App() {
         }`,
       );
     }
-  }, [hybridState, managedProducts, recentBills, showToast, stockMovements]);
+  }, [activeBusinessId, hybridState, managedProducts, recentBills, showToast, stockMovements]);
 
   const handleToggleDeviceAuth = useCallback(
     (deviceId: string) => {
@@ -845,13 +995,15 @@ export default function App() {
         .filter((num) => !pendingOfflineInvSet.has(num.toUpperCase()));
       const nowLabel = formatNowTimestamp();
 
-      const findProd = (id: string, fallbackIdx = 0) =>
-        managedProducts.find((p) => p.id === id) ?? managedProducts[fallbackIdx];
+      const findProd = (pluOrId: string, fallbackIdx = 0) =>
+        managedProducts.find((p) => p.id === pluOrId || p.plu === pluOrId) ??
+        managedProducts[fallbackIdx] ??
+        managedProducts[0];
 
-      const pRam = findProd('p-136', 0);
-      const pMouse = findProd('p-112', 1);
-      const pCctv = findProd('p-102', 2);
-      const pHpLaptop = findProd('p-107', 0);
+      const pRam = findProd('136', 0);
+      const pMouse = findProd('112', 1);
+      const pCctv = findProd('102', 2);
+      const pHpLaptop = findProd('107', 0);
 
       if (scenarioId === 'internet_failure') {
         const next = setHybridCondition(
@@ -1280,83 +1432,154 @@ export default function App() {
   // =========================================================================
   const handleSaveProduct = useCallback(
     (product: ManagedProduct, isEdit: boolean) => {
-      if (isEdit) {
-        setManagedProducts((prev) =>
-          prev.map((p) => (p.id === product.id ? product : p)),
-        );
-        showToast(`Updated product: ${product.name}`);
-      } else {
-        setManagedProducts((prev) => [product, ...prev]);
-        if (product.stock > 0) {
+      const normalizedProduct: ManagedProduct = {
+        ...product,
+        id: product.id || generateUuid(),
+        businessId: activeBusinessId,
+        unitConfig: normalizeItemUnitConfig(product.unit, product.unitConfig),
+      };
+
+      const res = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+        const currentItems = tx.getItems();
+        const nextItems = isEdit
+          ? currentItems.map((p) => (p.id === normalizedProduct.id ? normalizedProduct : p))
+          : [normalizedProduct, ...currentItems];
+        tx.saveItems(nextItems);
+
+        let nextMovements = tx.getMovements();
+        if (!isEdit && normalizedProduct.trackStock && normalizedProduct.stock > 0) {
+          const stockUnit = normalizedProduct.unitConfig?.stockUnit || normalizedProduct.unit;
+          const unitCostPaise = rupeesToPaise(normalizedProduct.purchasePrice);
           const openingMove: StockMovement = {
-            id: `mov-open-${Date.now()}`,
-            reference: `OPEN-${product.plu}`,
-            productId: product.id,
-            productName: product.shortName || product.name,
+            id: generateUuid(),
+            businessId: activeBusinessId,
+            reference: `OPEN-${normalizedProduct.plu}`,
+            productId: normalizedProduct.id,
+            productName: normalizedProduct.shortName || normalizedProduct.name,
             type: 'Opening Stock',
             previousQty: 0,
-            changedQty: product.stock,
-            newQty: product.stock,
-            unit: product.unit,
+            changedQty: normalizedProduct.stock,
+            newQty: normalizedProduct.stock,
+            unit: stockUnit,
             employee: actorName,
             timestamp: formatNowTimestamp(),
-            notes: 'Opening stock recorded on product creation',
+            notes: 'Opening stock recorded on item creation',
+            unitCostPaise,
+            totalCostPaise: Math.round(unitCostPaise * normalizedProduct.stock),
             syncStatus: 'Synced',
           };
-          setStockMovements((prev) => [openingMove, ...prev]);
+          nextMovements = [openingMove, ...nextMovements];
+          tx.saveMovements(nextMovements);
         }
-        showToast(`Saved product "${product.name}" — ready in Billing`);
-      }
+
+        return { items: nextItems, movements: nextMovements };
+      });
+
+      setManagedProducts(res.items);
+      setStockMovements(res.movements);
+      showToast(
+        isEdit
+          ? `Updated item: ${normalizedProduct.name}`
+          : normalizedProduct.sellable
+            ? `Saved "${normalizedProduct.name}" — ready in Billing`
+            : `Saved raw material "${normalizedProduct.name}" (Stock Only)`,
+      );
     },
-    [actorName, showToast],
+    [activeBusinessId, actorName, showToast],
   );
 
   const handleImportProducts = useCallback(
     (imported: ManagedProduct[]) => {
       if (imported.length === 0) return;
-      setManagedProducts((prev) => [...imported, ...prev]);
+      const stamped = imported.map((p) => ({
+        ...p,
+        id: p.id || generateUuid(),
+        businessId: activeBusinessId,
+        unitConfig: normalizeItemUnitConfig(p.unit, p.unitConfig),
+      }));
       const now = formatNowTimestamp();
-      const openingMoves: StockMovement[] = imported
-        .filter((p) => p.stock > 0)
-        .map((p, idx) => ({
-          id: `mov-csv-${Date.now()}-${idx}`,
-          reference: `CSV-${p.plu}`,
-          productId: p.id,
-          productName: p.shortName || p.name,
-          type: 'Opening Stock',
-          previousQty: 0,
-          changedQty: p.stock,
-          newQty: p.stock,
-          unit: p.unit,
-          employee: actorName,
-          timestamp: now,
-          notes: 'Imported via Excel / CSV bulk upload',
-          syncStatus: 'Synced',
-        }));
-      if (openingMoves.length > 0) {
-        setStockMovements((prev) => [...openingMoves, ...prev]);
-      }
-      showToast(`Imported ${imported.length} product(s) — live in Billing`);
+
+      const res = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+        const nextItems = [...stamped, ...tx.getItems()];
+        tx.saveItems(nextItems);
+        const openingMoves: StockMovement[] = stamped
+          .filter((p) => p.trackStock && p.stock > 0)
+          .map((p) => {
+            const unitCostPaise = rupeesToPaise(p.purchasePrice);
+            return {
+              id: generateUuid(),
+              businessId: activeBusinessId,
+              reference: `CSV-${p.plu}`,
+              productId: p.id,
+              productName: p.shortName || p.name,
+              type: 'Opening Stock',
+              previousQty: 0,
+              changedQty: p.stock,
+              newQty: p.stock,
+              unit: p.unitConfig?.stockUnit || p.unit,
+              employee: actorName,
+              timestamp: now,
+              notes: 'Imported via Excel / CSV bulk upload',
+              unitCostPaise,
+              totalCostPaise: Math.round(unitCostPaise * p.stock),
+              syncStatus: 'Synced',
+            };
+          });
+        const nextMovements =
+          openingMoves.length > 0 ? [...openingMoves, ...tx.getMovements()] : tx.getMovements();
+        if (openingMoves.length > 0) tx.saveMovements(nextMovements);
+        return { items: nextItems, movements: nextMovements };
+      });
+
+      setManagedProducts(res.items);
+      setStockMovements(res.movements);
+      showToast(`Imported ${stamped.length} item(s) — live in Billing`);
     },
-    [actorName, showToast],
+    [activeBusinessId, actorName, showToast],
   );
 
   const handleToggleProductStatus = useCallback(
     (productId: string) => {
-      setManagedProducts((prev) =>
-        prev.map((p) =>
-          p.id === productId
-            ? {
-                ...p,
-                status: p.status === 'active' ? 'inactive' : 'active',
-                updatedAt: new Date().toISOString(),
-              }
-            : p,
-        ),
+      const next = managedProducts.map((p) =>
+        p.id === productId
+          ? {
+              ...p,
+              status: (p.status === 'active' ? 'inactive' : 'active') as 'active' | 'inactive',
+              updatedAt: new Date().toISOString(),
+            }
+          : p,
       );
-      showToast('Updated product active status');
+      ksBillingRepository.saveItems(activeBusinessId, next);
+      setManagedProducts(next);
+      showToast('Updated item active status');
     },
-    [showToast],
+    [activeBusinessId, managedProducts, showToast],
+  );
+
+  const handleBulkUpdateSellable = useCallback(
+    (payload: {
+      itemIds: string[];
+      sellable: boolean;
+      fixedPrice?: number;
+      marginType?: MarginType;
+      marginValue?: number;
+      categoryId?: string;
+    }) => {
+      const next = ksBillingRepository.bulkUpdateSellable(activeBusinessId, payload.itemIds, {
+        sellable: payload.sellable,
+        price: payload.fixedPrice,
+        marginType: payload.marginType,
+        marginValue: payload.marginValue,
+        categoryId: payload.categoryId,
+      });
+      setManagedProducts(next);
+      showToast(
+        payload.sellable
+          ? `Made ${payload.itemIds.length} item(s) sellable in Billing`
+          : `Hidden ${payload.itemIds.length} item(s) from Billing (stock retained)`,
+      );
+    },
+    [activeBusinessId, showToast],
   );
 
   const handleRecordStockMovement = useCallback(
@@ -1366,34 +1589,84 @@ export default function App() {
       deltaQty: number;
       reference: string;
       notes: string;
+      reason?: string;
       reversedMovementId?: string;
     }) => {
-      const res = applyStockMovement(managedProducts, stockMovements, {
-        ...params,
-        employee: actorName,
+      const res = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+        const applied = applyStockMovement(tx.getItems(), tx.getMovements(), {
+          ...params,
+          businessId: activeBusinessId,
+          employee: actorName,
+          allowNegativeStock: activeBusinessConfig.featureFlags.allowNegativeStock,
+        });
+        if (applied.movement) {
+          tx.saveItems(applied.products);
+          tx.saveMovements(applied.movements);
+        }
+        return applied;
       });
+
       if (res.movement) {
         setManagedProducts(res.products);
         setStockMovements(res.movements);
+        if (res.movement.newQty < 0) {
+          setNegativeStockBanner([
+            `${res.movement.productName} went negative (${res.movement.newQty} ${res.movement.unit})`,
+          ]);
+        }
         showToast(
           `${params.type}: ${res.movement.productName} (${res.movement.previousQty} -> ${res.movement.newQty})`,
         );
       }
     },
-    [actorName, managedProducts, showToast, stockMovements],
+    [
+      activeBusinessConfig.featureFlags.allowNegativeStock,
+      activeBusinessId,
+      actorName,
+      showToast,
+    ],
   );
 
-  const handleQuickCreateVendor = useCallback(
-    (name: string, phone: string, gstin?: string): VendorRecord => {
+  const handlePostPhysicalStockCount = useCallback(
+    (payload: { countedQuantities: Record<string, number>; notes: string }) => {
+      const res = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+        const built = buildPhysicalStockCount({
+          businessId: activeBusinessId,
+          countedBy: actorName,
+          notes: payload.notes,
+          countedQuantities: payload.countedQuantities,
+          items: tx.getItems(),
+          movements: tx.getMovements(),
+        });
+        tx.saveItems(built.items);
+        tx.saveMovements(built.movements);
+        tx.savePhysicalCounts([built.record, ...tx.getPhysicalCounts()]);
+        return built;
+      });
+
+      setManagedProducts(res.items);
+      setStockMovements(res.movements);
+      setPhysicalCounts(ksBillingRepository.listPhysicalCounts(activeBusinessId));
+      showToast(
+        `Physical count ${res.record.reference} saved (${res.adjustedCount} variance adjustment(s))`,
+      );
+    },
+    [activeBusinessId, actorName, showToast],
+  );
+
+  const handleQuickAddVendor = useCallback(
+    (input: { name: string; phone: string; gstin: string; address: string }): VendorRecord => {
       const now = formatNowTimestamp();
       const newVendor: VendorRecord = {
-        id: `vend-${Date.now()}`,
+        id: generateUuid(),
+        businessId: activeBusinessId,
         role: 'vendor',
-        name: name.trim(),
-        phone: phone.trim(),
-        gstin: gstin?.trim() || '',
+        name: input.name.trim(),
+        phone: input.phone.trim(),
+        gstin: input.gstin.trim().toUpperCase(),
+        address: input.address.trim(),
         openingBalance: 0,
-        vendorType: gstin?.trim() ? 'GST' : 'Non-GST',
+        vendorType: input.gstin.trim() ? 'GST' : 'Non-GST',
         creditPeriodDays: 15,
         status: 'active',
         createdAt: now,
@@ -1401,131 +1674,243 @@ export default function App() {
         updatedAt: now,
         updatedBy: actorName,
       };
-      setVendorRecords((prev) => [newVendor, ...prev]);
+      setVendorRecords((prev) => {
+        const next = [newVendor, ...prev];
+        ksBillingRepository.saveVendors(activeBusinessId, next);
+        return next;
+      });
       setAuditLogs((prev) => [
         {
-          id: `aud-vquick-${Date.now()}`,
+          id: generateUuid(),
           entityType: 'vendor',
           entityId: newVendor.id,
           action: 'Created',
           actor: actorName,
           actorRole: activePermissions.label,
           timestamp: now,
-          summary: `Quick-created vendor "${newVendor.name}" during Purchase Invoice OCR.`,
+          summary: `Quick-added vendor "${newVendor.name}" during Purchase Bill Entry.`,
         },
         ...prev,
       ]);
       showToast(`Added vendor "${newVendor.name}"`);
       return newVendor;
     },
-    [activePermissions.label, actorName, showToast],
+    [activeBusinessId, activePermissions.label, actorName, showToast],
   );
 
-  // Explicit user confirmation of Purchase Invoice OCR -> updates stock & Vendor Ledger ONLY
-  const handleConfirmOcrPurchase = useCallback(
-    (draft: OcrInvoiceDraft) => {
-      const totals = calculateOcrTotals(draft);
-      let workingProducts = [...managedProducts];
-      let workingMovements = [...stockMovements];
-      const nowIso = new Date().toISOString();
-
-      for (const item of draft.items) {
-        let targetProductId = item.matchedProductId;
-
-        if (item.matchAction === 'create_new' || !targetProductId) {
-          const plu = suggestNextPlu(workingProducts);
-          const shortcutCode = suggestShortcutCode(
-            item.extractedName,
-            workingProducts.map((p) => p.shortcutCode),
-          );
-          const createdProduct: ManagedProduct = {
-            id: `p-ocr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-            plu,
-            shortcutCode,
-            sku: `SKU-${plu}`,
-            barcode: `890${plu.padStart(4, '0')}`,
-            name: item.extractedName,
-            shortName:
-              item.extractedName.length > 18
-                ? `${item.extractedName.slice(0, 16)}…`
-                : item.extractedName,
-            tamilName: item.extractedName,
-            categoryId: 'other',
-            price: roundMoney(item.purchasePrice * 1.2),
-            purchasePrice: roundMoney(item.purchasePrice),
-            taxRate: item.gstRate,
-            gstMode: 'exclusive',
-            unit: item.unit || 'Nos',
-            stock: 0,
-            minStock: 5,
-            brand: 'General',
-            rackNumber: 'R-04',
-            marginType: 'percent',
-            marginValue: 20,
-            supplierId: draft.vendorId,
-            supplierName: draft.vendorName,
-            description: `Created from Purchase Invoice ${draft.invoiceNumber}`,
-            status: 'active',
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          };
-          workingProducts = [createdProduct, ...workingProducts];
-          targetProductId = createdProduct.id;
-        }
-
-        const res = applyStockMovement(workingProducts, workingMovements, {
-          productId: targetProductId,
-          type: 'Confirmed Purchase',
-          deltaQty: item.quantity,
-          reference: draft.invoiceNumber,
-          employee: actorName,
-          notes: `OCR confirmed purchase from ${draft.vendorName} @ ₹${item.purchasePrice.toFixed(2)}`,
+  // Save Draft Purchase Bill (no stock or vendor ledger change until Confirmed)
+  const handleSavePurchaseDraft = useCallback(
+    (input: PurchaseBillDraftInput) => {
+      try {
+        const res = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+          const saved = savePurchaseBillDraftAtomic({
+            input: { ...input, businessId: activeBusinessId },
+            bills: tx.getPurchaseBills(),
+            actorName,
+          });
+          tx.savePurchaseBills(saved.bills);
+          return saved;
         });
-        workingProducts = res.products;
-        workingMovements = res.movements;
+        setPurchaseBills(res.bills);
+        showToast(
+          `Saved Purchase Draft ${res.bill.billNumber || '(unnumbered)'} — stock unchanged until confirmed`,
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not save purchase draft.');
       }
-
-      setManagedProducts(workingProducts);
-      setStockMovements(workingMovements);
-
-      // Append Purchase Bill & Vendor Ledger entry ONLY (never touches Customer Ledger)
-      if (draft.vendorId) {
-        const totalQty = roundMoney(draft.items.reduce((acc, i) => acc + i.quantity, 0));
-        const billRecord: PurchaseBillRecord = {
-          id: `pb-${Date.now()}`,
-          vendorId: draft.vendorId,
-          vendorName: draft.vendorName,
-          invoiceNumber: draft.invoiceNumber,
-          invoiceDate: draft.invoiceDate,
-          itemCount: draft.items.length,
-          totalQty,
-          subtotal: totals.subtotal,
-          gstTotal: totals.enteredGstTotal,
-          grandTotal: totals.calculatedGrandTotal,
-          status: 'Confirmed',
-          source: draft.sourceMethod === 'camera' ? 'OCR Camera' : 'OCR Upload',
-        };
-        setPurchaseBills((prev) => [billRecord, ...prev]);
-
-        const ledgerEntry: VendorLedgerEntry = {
-          id: `vl-ocr-${Date.now()}`,
-          vendorId: draft.vendorId,
-          date: draft.invoiceDate,
-          type: 'Purchase Bill',
-          reference: draft.invoiceNumber,
-          debit: 0,
-          credit: totals.calculatedGrandTotal,
-          status: 'Confirmed',
-          notes: `OCR confirmed (${draft.items.length} items) from ${draft.vendorName}`,
-        };
-        setVendorLedger((prev) => [ledgerEntry, ...prev]);
-      }
-
-      showToast(
-        `Purchase ${draft.invoiceNumber} confirmed — stock & vendor ledger updated`,
-      );
     },
-    [actorName, managedProducts, showToast, stockMovements],
+    [activeBusinessId, actorName, showToast],
+  );
+
+  // Confirm (or Edit Confirmed) Purchase Bill atomically -> Stock + Vendor Ledger + Pending Items
+  const handleConfirmPurchaseBill = useCallback(
+    (input: PurchaseBillDraftInput, editReason?: string) => {
+      try {
+        const res = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+          const existing = input.id
+            ? tx.getPurchaseBills().find((b) => b.id === input.id)
+            : undefined;
+          const out =
+            existing && existing.status === 'Confirmed'
+              ? editConfirmedPurchaseBillAtomic({
+                  billId: existing.id,
+                  updatedInput: { ...input, businessId: activeBusinessId },
+                  items: tx.getItems(),
+                  movements: tx.getMovements(),
+                  bills: tx.getPurchaseBills(),
+                  vendorLedger: tx.getVendorLedger(),
+                  actorName,
+                  editReason,
+                  allowNegativeStock: activeBusinessConfig.featureFlags.allowNegativeStock,
+                })
+              : confirmPurchaseBillAtomic({
+                  input: { ...input, businessId: activeBusinessId },
+                  items: tx.getItems(),
+                  movements: tx.getMovements(),
+                  bills: tx.getPurchaseBills(),
+                  vendorLedger: tx.getVendorLedger(),
+                  actorName,
+                  allowNegativeStock: activeBusinessConfig.featureFlags.allowNegativeStock,
+                });
+
+          tx.saveItems(out.items);
+          tx.saveMovements(out.movements);
+          tx.savePurchaseBills(out.bills);
+          tx.saveVendorLedger(out.vendorLedger);
+          return out;
+        });
+
+        setManagedProducts(res.items);
+        setStockMovements(res.movements);
+        setPurchaseBills(res.bills);
+        setVendorLedger(res.vendorLedger);
+        const pendingCount = res.bill.lines.filter(
+          (l) => l.pendingSalePrice || l.pendingRack || l.pendingStockPutAway,
+        ).length;
+        showToast(
+          `Confirmed bill ${res.bill.billNumber} (₹${res.bill.grandTotal.toFixed(2)}) — stock & vendor ledger updated${
+            pendingCount > 0 ? ` · ${pendingCount} pending setup` : ''
+          }`,
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not confirm purchase bill.');
+      }
+    },
+    [
+      activeBusinessConfig.featureFlags.allowNegativeStock,
+      activeBusinessId,
+      actorName,
+      showToast,
+    ],
+  );
+
+  // Cancel Purchase Bill with mandatory reason -> reverses stock & vendor ledger atomically
+  const handleCancelPurchaseBill = useCallback(
+    (billId: string, reason: string) => {
+      try {
+        const res = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+          const out = cancelPurchaseBillAtomic({
+            billId,
+            reason,
+            items: tx.getItems(),
+            movements: tx.getMovements(),
+            bills: tx.getPurchaseBills(),
+            vendorLedger: tx.getVendorLedger(),
+            actorName,
+          });
+          tx.saveItems(out.items);
+          tx.saveMovements(out.movements);
+          tx.savePurchaseBills(out.bills);
+          tx.saveVendorLedger(out.vendorLedger);
+          return out;
+        });
+        setManagedProducts(res.items);
+        setStockMovements(res.movements);
+        setPurchaseBills(res.bills);
+        setVendorLedger(res.vendorLedger);
+        showToast(`Cancelled bill ${res.bill.billNumber} — stock & vendor ledger reversed`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not cancel purchase bill.');
+      }
+    },
+    [activeBusinessId, actorName, showToast],
+  );
+
+  // Pay Vendor (one or many bills, partial allowed) -> updates bill balances & Vendor Ledger atomically
+  const handleSettleVendorBills = useCallback(
+    (payload: {
+      vendorId: string;
+      allocations: VendorBillAllocation[];
+      mode: Exclude<PurchasePaymentMode, 'Credit'>;
+      referenceNo: string;
+      paidAt: string;
+      notes: string;
+    }) => {
+      try {
+        const res = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+          const out = settleVendorBillsAtomic({
+            businessId: activeBusinessId,
+            vendorId: payload.vendorId,
+            allocations: payload.allocations,
+            mode: payload.mode,
+            referenceNo: payload.referenceNo,
+            paidAt: payload.paidAt,
+            notes: payload.notes,
+            bills: tx.getPurchaseBills(),
+            vendorLedger: tx.getVendorLedger(),
+            actorName,
+          });
+          tx.savePurchaseBills(out.bills);
+          tx.saveVendorLedger(out.vendorLedger);
+          return out;
+        });
+        setPurchaseBills(res.bills);
+        setVendorLedger(res.vendorLedger);
+        showToast(
+          `Paid ${formatCurrency(res.totalSettled)} across ${res.settledBillCount} bill(s) via ${payload.mode}`,
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not record vendor payment.');
+      }
+    },
+    [activeBusinessId, actorName, showToast],
+  );
+
+  // Inline resolution from Pending Items screen (Sale Price, Rack, Stock Placed)
+  const handleResolvePendingItem = useCallback(
+    (payload: {
+      purchaseBillId: string;
+      lineId: string;
+      salePrice?: number;
+      pricingPercent?: number;
+      rackNumber?: string;
+      putAwayLocation?: string;
+      markStockPlaced?: boolean;
+    }) => {
+      try {
+        const res = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+          const out = resolvePendingItemSetupAtomic({
+            ...payload,
+            items: tx.getItems(),
+            bills: tx.getPurchaseBills(),
+            actorName,
+          });
+          tx.saveItems(out.items);
+          tx.savePurchaseBills(out.bills);
+          return out;
+        });
+        setManagedProducts(res.items);
+        setPurchaseBills(res.bills);
+        showToast('Saved pending item setup — ready for billing & stock shelf');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not update pending item.');
+      }
+    },
+    [activeBusinessId, actorName, showToast],
+  );
+
+  // Offline OCR Queue persistence via repository
+  const handleSaveToOfflineOcrQueue = useCallback(
+    (item: OfflineOcrQueueItem) => {
+      setOfflineOcrQueue((prev) => {
+        const next = [item, ...prev];
+        ksBillingRepository.saveOfflineOcrQueue(activeBusinessId, next);
+        return next;
+      });
+      showToast(`Saved "${item.sourceLabel}" to Offline OCR Queue`);
+    },
+    [activeBusinessId, showToast],
+  );
+
+  const handleRemoveFromOfflineOcrQueue = useCallback(
+    (queueId: string) => {
+      setOfflineOcrQueue((prev) => {
+        const next = prev.filter((q) => q.id !== queueId);
+        ksBillingRepository.saveOfflineOcrQueue(activeBusinessId, next);
+        return next;
+      });
+    },
+    [activeBusinessId],
   );
 
   // =========================================================================
@@ -1566,33 +1951,39 @@ export default function App() {
   const handleSaveVendor = useCallback(
     (record: VendorRecord, isEdit: boolean) => {
       const now = formatNowTimestamp();
-      if (isEdit) {
-        setVendorRecords((prev) => prev.map((v) => (v.id === record.id ? record : v)));
-      } else {
-        setVendorRecords((prev) => [record, ...prev]);
-      }
+      const scopedRecord: VendorRecord = {
+        ...record,
+        businessId: activeBusinessId,
+      };
+      setVendorRecords((prev) => {
+        const next = isEdit
+          ? prev.map((v) => (v.id === scopedRecord.id ? scopedRecord : v))
+          : [scopedRecord, ...prev];
+        ksBillingRepository.saveVendors(activeBusinessId, next);
+        return next;
+      });
       setAuditLogs((prev) => [
         {
-          id: `aud-v-${Date.now()}`,
+          id: generateUuid(),
           entityType: 'vendor',
-          entityId: record.id,
+          entityId: scopedRecord.id,
           action: isEdit ? 'Updated' : 'Created',
           actor: actorName,
           actorRole: activePermissions.label,
           timestamp: now,
           summary: isEdit
-            ? `Updated vendor profile "${record.name}".`
-            : `Added vendor "${record.name}" to Vendor Directory.`,
+            ? `Updated vendor profile "${scopedRecord.name}".`
+            : `Added vendor "${scopedRecord.name}" to Vendor Directory.`,
         },
         ...prev,
       ]);
       showToast(
         isEdit
-          ? `Updated vendor: ${record.name}`
-          : `Saved vendor "${record.name}" — ready for Purchase Entry`,
+          ? `Updated vendor: ${scopedRecord.name}`
+          : `Saved vendor "${scopedRecord.name}" — ready for Purchase Entry`,
       );
     },
-    [activePermissions.label, actorName, showToast],
+    [activeBusinessId, activePermissions.label, actorName, showToast],
   );
 
   const handleTogglePartyStatus = useCallback(
@@ -1715,7 +2106,8 @@ export default function App() {
         showToast(`Recorded ₹${amount.toFixed(2)} received in Customer Ledger`);
       } else {
         const entry: VendorLedgerEntry = {
-          id: `vl-pay-${Date.now()}`,
+          id: generateUuid(),
+          businessId: activeBusinessId,
           vendorId: id,
           date: today,
           type: 'Payment Made',
@@ -1726,10 +2118,14 @@ export default function App() {
           status: 'Confirmed',
           notes: notes || `Payment made via ${payMode}`,
         };
-        setVendorLedger((prev) => [entry, ...prev]);
+        setVendorLedger((prev) => {
+          const next = [entry, ...prev];
+          ksBillingRepository.saveVendorLedger(activeBusinessId, next);
+          return next;
+        });
         setAuditLogs((prev) => [
           {
-            id: `aud-pay-v-${Date.now()}`,
+            id: generateUuid(),
             entityType: 'vendor',
             entityId: id,
             action: 'Payment Recorded',
@@ -1743,7 +2139,7 @@ export default function App() {
         showToast(`Recorded ₹${amount.toFixed(2)} payout in Vendor Ledger`);
       }
     },
-    [activePermissions.label, actorName, showToast],
+    [activeBusinessId, activePermissions.label, actorName, showToast],
   );
 
   const handleUpdateNotes = useCallback(
@@ -1781,8 +2177,35 @@ export default function App() {
     setBillsDrawerOpen(true);
   }, []);
 
-  const existingPurchaseInvoiceNumbers = useMemo(
-    () => purchaseBills.map((b) => b.invoiceNumber),
+  const pendingItemsCount = useMemo(
+    () => collectPendingSetupItems(purchaseBills, managedProducts).length,
+    [purchaseBills, managedProducts],
+  );
+
+  // Summary view for Vendor Directory compatibility (Draft bills excluded until confirmed)
+  const directoryPurchaseBills: PurchaseBillRecord[] = useMemo(
+    () =>
+      purchaseBills
+        .filter((b) => b.status !== 'Draft')
+        .map((b) => ({
+          id: b.id,
+          vendorId: b.vendorId,
+          vendorName: b.vendorName,
+          invoiceNumber: b.billNumber,
+          invoiceDate: b.billDate,
+          itemCount: b.lines.length,
+          totalQty: roundMoney(b.lines.reduce((s, l) => s + l.qty, 0)),
+          subtotal: b.subtotal,
+          gstTotal: b.gstTotal,
+          grandTotal: b.grandTotal,
+          status: b.status === 'Cancelled' ? 'Cancelled' : 'Confirmed',
+          source:
+            b.source === 'OCR Gemini'
+              ? 'OCR Upload'
+              : b.source === 'OCR Offline'
+                ? 'OCR Camera'
+                : 'Manual',
+        })),
     [purchaseBills],
   );
 
@@ -1819,21 +2242,41 @@ export default function App() {
           userRole={userRole}
           onUserRoleChange={setUserRole}
           onNavigate={(view) => setActiveView(view)}
+          businesses={businessList}
+          activeBusinessId={activeBusinessId}
+          onSwitchBusiness={handleSwitchBusiness}
+          pendingItemsCount={pendingItemsCount}
         >
           {activeView === 'products' && (
             <InventoryModule
+              businessId={activeBusinessId}
+              featureFlags={activeBusinessConfig.featureFlags}
               products={managedProducts}
               movements={stockMovements}
+              invoices={recentBills}
+              physicalCounts={physicalCounts}
               vendors={vendorRecords}
-              existingPurchaseInvoiceNumbers={existingPurchaseInvoiceNumbers}
+              vendorLedger={vendorLedger}
+              purchaseBills={purchaseBills}
+              offlineOcrQueue={offlineOcrQueue}
+              initialPrefillBarcode={pendingBarcodeForAdd}
+              onClearPrefillBarcode={() => setPendingBarcodeForAdd(null)}
               permissions={activePermissions}
               actorName={actorName}
               onSaveProduct={handleSaveProduct}
               onImportProducts={handleImportProducts}
               onToggleProductStatus={handleToggleProductStatus}
+              onBulkUpdateSellable={handleBulkUpdateSellable}
               onRecordStockMovement={handleRecordStockMovement}
-              onQuickCreateVendor={handleQuickCreateVendor}
-              onConfirmOcrPurchase={handleConfirmOcrPurchase}
+              onPostPhysicalStockCount={handlePostPhysicalStockCount}
+              onQuickAddVendor={handleQuickAddVendor}
+              onSavePurchaseDraft={handleSavePurchaseDraft}
+              onConfirmPurchaseBill={handleConfirmPurchaseBill}
+              onCancelPurchaseBill={handleCancelPurchaseBill}
+              onSettleVendorBills={handleSettleVendorBills}
+              onResolvePendingItem={handleResolvePendingItem}
+              onSaveToOfflineOcrQueue={handleSaveToOfflineOcrQueue}
+              onRemoveFromOfflineOcrQueue={handleRemoveFromOfflineOcrQueue}
             />
           )}
 
@@ -1846,7 +2289,7 @@ export default function App() {
               customerLedger={customerLedger}
               customerEstimates={customerEstimates}
               vendorLedger={vendorLedger}
-              purchaseBills={purchaseBills}
+              purchaseBills={directoryPurchaseBills}
               auditLogs={auditLogs}
               permissions={activePermissions}
               actorName={actorName}
@@ -1872,7 +2315,7 @@ export default function App() {
               customerLedger={customerLedger}
               customerEstimates={customerEstimates}
               vendorLedger={vendorLedger}
-              purchaseBills={purchaseBills}
+              purchaseBills={directoryPurchaseBills}
               auditLogs={auditLogs}
               permissions={activePermissions}
               actorName={actorName}
@@ -1940,11 +2383,41 @@ export default function App() {
         onOpenAdminSettings={() => setActiveView('admin')}
         onOpenWorkspace={(view) => setActiveView(view)}
         onOpenVoiceBilling={() => setVoiceModalOpen(true)}
+        businesses={businessList}
+        activeBusinessId={activeBusinessId}
+        onSwitchBusiness={handleSwitchBusiness}
+        pendingItemsCount={pendingItemsCount}
       />
 
       {/* Main Responsive Billing Workspace */}
       <main className="flex-1 max-w-[1600px] w-full mx-auto px-2 sm:px-5 py-2 sm:py-3.5 pb-16 lg:pb-4">
         <MobileModeSwitcher mode={mode} onModeChange={(nextMode) => setMode(nextMode)} />
+
+        {negativeStockBanner.length > 0 && (
+          <div
+            role="alert"
+            data-testid="negative-stock-warning-banner"
+            className="mb-2.5 px-3 py-2 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 flex items-start justify-between gap-2 text-xs"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="min-w-0">
+                <span className="font-bold">
+                  Negative Stock Warning / எதிர்மறை கையிருப்பு எச்சரிக்கை:
+                </span>{' '}
+                <span>{negativeStockBanner.join(' · ')}</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNegativeStockBanner([])}
+              aria-label="Dismiss negative stock warning"
+              className="p-1 rounded-md text-amber-700 hover:bg-amber-100 shrink-0 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
 
         {/* Compact Non-Sticky Hybrid Status & Voice Quick Strip */}
         <div
@@ -2044,6 +2517,10 @@ export default function App() {
               <ScanBillingView
                 products={activeBillingProducts}
                 onAddProduct={handleAddProduct}
+                onAddUnknownBarcodeProduct={(barcode) => {
+                  setPendingBarcodeForAdd(barcode);
+                  setActiveView('products');
+                }}
               />
             )}
           </section>
@@ -2228,6 +2705,7 @@ export default function App() {
           setBillsDrawerOpen(false);
           setActiveReceipt(bill);
         }}
+        onCancelOrReturnBill={handleCancelOrReturnBill}
         onClose={() => setBillsDrawerOpen(false)}
       />
 
@@ -2238,6 +2716,7 @@ export default function App() {
         cart={cart}
         summary={summary}
         hybridCondition={hybridState.condition}
+        voiceGeminiFallbackEnabled={activeBusinessConfig.featureFlags.voiceGeminiFallbackEnabled}
         onAddItemsToCart={handleVoiceAddItems}
         onSetCartItemQty={(productId, qty) => handleUpdateQty(productId, qty)}
         onRemoveCartItem={(productId) => handleRemoveItem(productId)}

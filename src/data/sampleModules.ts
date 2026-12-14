@@ -27,7 +27,9 @@ const BRAND_BY_CATEGORY: Record<string, string> = {
   other: 'KS POS Hardware',
 };
 
-export function createInitialManagedProducts(): ManagedProduct[] {
+export function createInitialManagedProducts(
+  businessId = 'biz-ks-electronics',
+): ManagedProduct[] {
   const baseProducts: ManagedProduct[] = PRODUCTS.map((p, idx) => {
     // Keep realistic mix including Low Stock & 1 Out-of-Stock item for inventory overview
     const stockOverride = idx === 6 ? 3 : idx === 14 ? 0 : idx === 25 ? 4 : p.stock;
@@ -38,6 +40,17 @@ export function createInitialManagedProducts(): ManagedProduct[] {
 
     return {
       ...p,
+      businessId,
+      trackStock: true,
+      sellable: true,
+      sellMode: 'direct',
+      unitConfig: {
+        purchaseUnit: p.unit || 'Nos',
+        stockUnit: p.unit || 'Nos',
+        usageUnit: p.unit || 'Nos',
+        purchaseToStockFactor: 1,
+        stockToUsageFactor: 1,
+      },
       stock: stockOverride,
       purchasePrice,
       minStock,
@@ -59,6 +72,7 @@ export function createInitialManagedProducts(): ManagedProduct[] {
   // Include Samsung 4GB RAM so Tamil/English/Tanglish voice billing examples match live catalog
   const samsungRam: ManagedProduct = {
     id: 'p-136',
+    businessId,
     plu: '136',
     shortcutCode: 'SR',
     sku: 'CMP-SAM4G',
@@ -73,6 +87,16 @@ export function createInitialManagedProducts(): ManagedProduct[] {
     unit: 'Nos',
     stock: 14,
     minStock: 5,
+    trackStock: true,
+    sellable: true,
+    sellMode: 'direct',
+    unitConfig: {
+      purchaseUnit: 'Nos',
+      stockUnit: 'Nos',
+      usageUnit: 'Nos',
+      purchaseToStockFactor: 1,
+      stockToUsageFactor: 1,
+    },
     brand: 'Samsung',
     rackNumber: 'R-08A',
     marginType: 'percent',
@@ -89,10 +113,13 @@ export function createInitialManagedProducts(): ManagedProduct[] {
   return [...baseProducts, samsungRam];
 }
 
-export function createInitialStockMovements(): StockMovement[] {
+export function createInitialStockMovements(
+  businessId = 'biz-ks-electronics',
+): StockMovement[] {
   return [
     {
       id: 'mov-init-1',
+      businessId,
       reference: 'KS-2026-0002',
       productId: 'p-104',
       productName: 'Wi-Fi 6 Router',
@@ -108,6 +135,7 @@ export function createInitialStockMovements(): StockMovement[] {
     },
     {
       id: 'mov-init-2',
+      businessId,
       reference: 'PUR-2026-4410',
       productId: 'p-102',
       productName: '4K Dome CCTV',
@@ -123,6 +151,7 @@ export function createInitialStockMovements(): StockMovement[] {
     },
     {
       id: 'mov-init-3',
+      businessId,
       reference: 'DMG-2026-0012',
       productId: 'p-107',
       productName: 'HP Laptop i7',
@@ -138,6 +167,7 @@ export function createInitialStockMovements(): StockMovement[] {
     },
     {
       id: 'mov-init-4',
+      businessId,
       reference: 'SRN-2026-0008',
       productId: 'p-106',
       productName: 'Mech Keyboard',
@@ -153,6 +183,7 @@ export function createInitialStockMovements(): StockMovement[] {
     },
     {
       id: 'mov-init-5',
+      businessId,
       reference: 'TRF-2026-0004',
       productId: 'p-115',
       productName: 'Laser Printer',
@@ -168,6 +199,7 @@ export function createInitialStockMovements(): StockMovement[] {
     },
     {
       id: 'mov-init-6',
+      businessId,
       reference: 'OPEN-2026-0001',
       productId: 'p-101',
       productName: 'Dell Laptop',

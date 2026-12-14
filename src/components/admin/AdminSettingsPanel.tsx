@@ -34,6 +34,7 @@ import {
   generateInvoicePdf,
   shareOrDownloadInvoicePdf,
 } from '../../utils/invoicePdf';
+import { BusinessPresetSettingsPage } from './BusinessPresetSettingsPage';
 import { DeviceSettingsPage } from './DeviceSettingsPage';
 import { InvoiceDocumentPreview } from './InvoiceDocumentPreview';
 import { InvoiceTemplateSettings } from './InvoiceTemplateSettings';
@@ -57,6 +58,7 @@ const NAV_ITEMS: {
   shortLabel: string;
   icon: React.ComponentType<{ className?: string }>;
 }[] = [
+  { id: 'presets', label: 'Business Setup & Presets', shortLabel: 'Presets', icon: Building2 },
   { id: 'templates', label: 'Invoice Template Settings', shortLabel: 'Templates', icon: FileText },
   { id: 'printer', label: 'Printer Settings', shortLabel: 'Printer', icon: Printer },
   { id: 'whatsapp', label: 'WhatsApp Sharing Settings', shortLabel: 'WhatsApp', icon: MessageCircle },
@@ -386,6 +388,21 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
               mobilePane === 'preview' ? 'hidden lg:block' : 'block'
             }`}
           >
+            {activeTab === 'presets' && (
+              <BusinessPresetSettingsPage
+                business={activeConfig}
+                onUpdateFeatureFlags={(patch) =>
+                  updateActiveBusiness((prev) => ({
+                    ...prev,
+                    featureFlags: {
+                      ...prev.featureFlags,
+                      ...patch,
+                    },
+                  }))
+                }
+              />
+            )}
+
             {activeTab === 'templates' && (
               <InvoiceTemplateSettings
                 config={activeConfig}

@@ -9,6 +9,7 @@ import {
   Minus,
   Plus,
   Search,
+  Sparkles,
   Trash2,
   WifiOff,
   X,
@@ -22,7 +23,11 @@ import {
   VoiceUiState,
 } from '../../types/voice';
 import { formatCurrency } from '../../utils/billing';
-import { parseVoiceUtterance } from '../../utils/voiceParser';
+import {
+  GeminiVoiceFallbackProvider,
+  parseVoiceUtterance,
+  parseVoiceWithOptionalFallback,
+} from '../../utils/voiceParser';
 
 interface VoiceBillingModalProps {
   isOpen: boolean;
@@ -31,6 +36,8 @@ interface VoiceBillingModalProps {
   cart: CartItem[];
   summary: BillSummary;
   hybridCondition: HybridOperatingCondition;
+  voiceGeminiFallbackEnabled?: boolean;
+  confirmLabel?: string;
   onAddItemsToCart: (entries: { product: Product; qty: number }[]) => void;
   onSetCartItemQty: (productId: string, qty: number) => void;
   onRemoveCartItem: (productId: string) => void;
@@ -68,52 +75,46 @@ interface SpeechRecognitionInstanceLike {
 
 const SAMPLE_PHRASES: { label: string; langTag: string; phrase: string; testId: string }[] = [
   {
-    label: 'Tanglish Multi-Item',
+    label: 'Demo: No Commas',
     langTag: 'Tanglish',
-    phrase: 'Samsung 4GB RAM rendu, CCTV three, mouse one',
+    phrase: 'samsung 4gb ram 2 cctv 3',
+    testId: 'voice-sample-no-commas',
+  },
+  {
+    label: 'Demo: Tanglish',
+    langTag: 'Tanglish',
+    phrase: 'router rendu keyboard moonu',
     testId: 'voice-sample-tanglish',
   },
   {
-    label: 'English Add',
+    label: 'Demo: Prefix Qty',
     langTag: 'English',
-    phrase: 'Dell laptop two, add two keyboards',
-    testId: 'voice-sample-english',
+    phrase: '2 laptop 3 cctv',
+    testId: 'voice-sample-prefix-qty',
   },
   {
-    label: 'Tamil Qty Update',
+    label: 'Demo: Tamil',
+    langTag: 'Tamil',
+    phrase: 'oru printer',
+    testId: 'voice-sample-oru-printer',
+  },
+  {
+    label: 'Demo: Tamil Qty',
     langTag: 'Tamil',
     phrase: 'இந்த product quantity மூன்று',
     testId: 'voice-sample-tamil-qty',
   },
   {
-    label: 'Ambiguous Match',
-    langTag: 'Disambiguate',
-    phrase: 'Monitor two',
-    testId: 'voice-sample-ambiguous',
-  },
-  {
-    label: 'Unknown Item',
+    label: 'Demo: Unknown',
     langTag: 'Not Found',
     phrase: 'Apple Watch two',
     testId: 'voice-sample-unknown',
   },
   {
-    label: 'Open Payment',
+    label: 'Demo: Payment',
     langTag: 'Confirm Guard',
     phrase: 'Open payment',
     testId: 'voice-sample-payment',
-  },
-  {
-    label: 'Hold Bill',
-    langTag: 'Command',
-    phrase: 'Hold bill',
-    testId: 'voice-sample-hold',
-  },
-  {
-    label: 'Show Total',
-    langTag: 'Query',
-    phrase: 'Show bill total',
-    testId: 'voice-sample-total',
   },
 ];
 
@@ -133,6 +134,8 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
   cart,
   summary,
   hybridCondition,
+  voiceGeminiFallbackEnabled = false,
+  confirmLabel,
   onAddItemsToCart,
   onSetCartItemQty,
   onRemoveCartItem,
@@ -147,11 +150,13 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
   const [transcript, setTranscript] = useState('');
   const [parseResult, setParseResult] = useState<VoiceParseResult | null>(null);
   const [draftLines, setDraftLines] = useState<VoiceMatchedLine[]>([]);
+  const [inlineSearchByLine, setInlineSearchByLine] = useState<Record<string, string>>({});
   const [commandQtyInput, setCommandQtyInput] = useState<string>('');
   const [selectedCommandProduct, setSelectedCommandProduct] = useState<Product | null>(null);
   const [manualSearch, setManualSearch] = useState('');
   const [errorDetail, setErrorDetail] = useState('');
   const [addedFeedback, setAddedFeedback] = useState('');
+  const [fallbackBusy, setFallbackBusy] = useState(false);
 
   const recognitionRef = useRef<SpeechRecognitionInstanceLike | null>(null);
   const speechApiAvailable = useMemo(() => Boolean(getSpeechRecognitionCtor()), []);
@@ -206,6 +211,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
     setTranscript('');
     setParseResult(null);
     setDraftLines([]);
+    setInlineSearchByLine({});
     setCommandQtyInput('');
     setSelectedCommandProduct(null);
     setErrorDetail('');
@@ -213,27 +219,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
     setUiState('Ready to Listen');
   };
 
-  const evaluateTranscript = (spokenText: string) => {
-    const clean = spokenText.trim();
-    if (!clean) {
-      setUiState('Recognition Failed');
-      setErrorDetail('No speech words were captured. Cart was not modified.');
-      return;
-    }
-
-    setTranscript(clean);
-    setErrorDetail('');
-    setAddedFeedback('');
-    setUiState('Speech Recognized');
-
-    // Run deterministic matching against live Product Master
-    setUiState('Matching Products');
-    const result = parseVoiceUtterance({
-      transcript: clean,
-      products,
-      customers,
-      selectedProduct: lastCartProduct,
-    });
+  const applyParsedResult = (result: VoiceParseResult) => {
     setParseResult(result);
 
     if (result.commandType === 'CLEAR_VOICE_INPUT') {
@@ -248,6 +234,14 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
 
     if (result.commandType === 'ADD_ITEMS') {
       setDraftLines(result.items);
+      const initSearch: Record<string, string> = {};
+      for (const item of result.items) {
+        if (item.status === 'unknown') {
+          initSearch[item.id] = item.extractedProductText;
+        }
+      }
+      setInlineSearchByLine(initSearch);
+
       const hasAmbiguous = result.items.some((i) => i.status === 'ambiguous');
       const allUnknown =
         result.items.length > 0 && result.items.every((i) => i.status === 'unknown');
@@ -293,6 +287,50 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
     setErrorDetail('Could not understand that command. Cart was not modified.');
   };
 
+  const evaluateTranscript = (spokenText: string) => {
+    const clean = spokenText.trim();
+    if (!clean) {
+      setUiState('Recognition Failed');
+      setErrorDetail('No speech words were captured. Cart was not modified.');
+      return;
+    }
+
+    setTranscript(clean);
+    setErrorDetail('');
+    setAddedFeedback('');
+    setUiState('Matching Products');
+
+    const localResult = parseVoiceUtterance({
+      transcript: clean,
+      products,
+      customers,
+      selectedProduct: lastCartProduct,
+    });
+    applyParsedResult(localResult);
+
+    // Optional Gemini fallback ONLY when explicitly enabled in Admin Settings (OFF by default)
+    if (
+      voiceGeminiFallbackEnabled &&
+      !isOfflineEnv &&
+      localResult.commandType === 'ADD_ITEMS' &&
+      localResult.items.some((i) => i.status === 'unknown')
+    ) {
+      setFallbackBusy(true);
+      void parseVoiceWithOptionalFallback({
+        transcript: clean,
+        products,
+        customers,
+        selectedProduct: lastCartProduct,
+        fallbackEnabled: true,
+        fallbackProvider: new GeminiVoiceFallbackProvider(),
+      })
+        .then((enhanced) => {
+          applyParsedResult(enhanced);
+        })
+        .finally(() => setFallbackBusy(false));
+    }
+  };
+
   const handleStartMicrophone = () => {
     setErrorDetail('');
     setAddedFeedback('');
@@ -301,7 +339,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
     if (!Ctor) {
       setUiState('Recognition Failed');
       setErrorDetail(
-        'Browser Web Speech API is unavailable in this environment. Use the speech text box, sample phrases, or manual search below.',
+        'This browser does not support Web Speech API voice capture. Type or dictate into the text box below instead.',
       );
       return;
     }
@@ -322,20 +360,20 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
           evaluateTranscript(text);
         } else {
           setUiState('Recognition Failed');
-          setErrorDetail('Speech was unclear. Please try again or use manual search.');
+          setErrorDetail('Speech was unclear. Please try again or type into the box below.');
         }
       };
       rec.onerror = (event) => {
         if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
           setUiState('Microphone Permission Denied');
           setErrorDetail(
-            'Microphone access was denied by the browser. Allow microphone permission in browser settings or use manual search below.',
+            'Microphone access was denied by the browser. Allow microphone permission in browser settings or use the text box below.',
           );
         } else {
           setUiState('Recognition Failed');
           setErrorDetail(
             event.error === 'network'
-              ? 'Speech recognition service unavailable offline on this browser. Offline Tamil/English recognition depends on installed device speech packs — use manual search below.'
+              ? 'Speech recognition service unavailable offline. Type items into the text box or use manual search below.'
               : `Speech recognition stopped (${event.error}). Cart was not modified.`,
           );
         }
@@ -360,7 +398,6 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
     }
   };
 
-  // Resolve an ambiguous or unknown preview line to an explicit Product Master item
   const handleSelectCandidateForLine = (lineId: string, product: Product) => {
     setDraftLines((prev) => {
       const next = prev.map((line) =>
@@ -368,7 +405,8 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
           ? {
               ...line,
               matchedProduct: product,
-              status: line.quantity && line.quantity > 0 ? ('matched' as const) : ('needs_qty' as const),
+              quantity: line.quantity && line.quantity > 0 ? line.quantity : 1,
+              status: 'matched' as const,
             }
           : line,
       );
@@ -409,7 +447,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
       ...prev.filter((l) => l.status !== 'unknown'),
       {
         id: `vmanual-${Date.now()}`,
-        rawPhrase: `Manual search: ${product.shortName}`,
+        rawPhrase: `Quick search: ${product.shortName}`,
         extractedProductText: product.shortName,
         quantity: 1,
         status: 'matched',
@@ -425,7 +463,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
             commandType: 'ADD_ITEMS',
             requiresConfirmation: true,
             items: [],
-            summaryMessage: 'Selected via manual fallback. Confirm quantity to add to cart.',
+            summaryMessage: 'Selected via quick search. Confirm quantity to add.',
           },
     );
     setUiState('Product Preview');
@@ -447,7 +485,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
     const labelList = confirmableLines
       .map((l) => `${l.matchedProduct!.shortName} × ${l.quantity}`)
       .join(', ');
-    setAddedFeedback(`Added to cart: ${labelList}`);
+    setAddedFeedback(`Added: ${labelList}`);
     setDraftLines([]);
     setUiState('Added to Cart');
   };
@@ -547,35 +585,38 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
         {/* Header */}
         <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h2 id="voice-billing-title" className="text-sm sm:text-base font-bold text-slate-900">
-                Voice Billing (Tamil · English · Tanglish)
+                Voice Billing / குரல் பில்லிங் (Tamil · English · Tanglish)
               </h2>
-              <span className="text-slate-300" aria-hidden="true">
-                ·
-              </span>
               <span
                 data-testid="voice-ui-state"
-                className={`font-mono text-xs font-bold ${
+                className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-bold ${
                   uiState === 'Listening'
-                    ? 'text-blue-700'
+                    ? 'bg-blue-100 text-blue-800'
                     : uiState === 'Added to Cart'
-                      ? 'text-emerald-700'
+                      ? 'bg-emerald-100 text-emerald-800'
                       : uiState === 'Unknown Product' ||
                           uiState === 'Recognition Failed' ||
                           uiState === 'Microphone Permission Denied'
-                        ? 'text-red-700'
+                        ? 'bg-red-100 text-red-800'
                         : uiState === 'Ambiguous Product' || uiState === 'Confirmation Required'
-                          ? 'text-amber-700'
-                          : 'text-slate-700'
+                          ? 'bg-amber-100 text-amber-900'
+                          : 'bg-slate-100 text-slate-700'
                 }`}
               >
                 {uiState}
               </span>
+              {voiceGeminiFallbackEnabled && (
+                <span className="inline-flex items-center gap-1 rounded-md bg-violet-100 px-2 py-0.5 text-[10px] font-bold text-violet-800">
+                  <Sparkles className="w-3 h-3" aria-hidden="true" />
+                  AI Fallback On
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Shares the exact same live cart, customer, and totals. Always previews &amp; requires
-              explicit confirmation before modifying cart or opening payment.
+              Speak multiple items naturally without commas (e.g. &ldquo;samsung 4gb ram 2 cctv 3&rdquo;
+              or &ldquo;router rendu keyboard moonu&rdquo;). Always confirms before adding.
             </p>
           </div>
           <button
@@ -590,7 +631,22 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
 
         {/* Scrollable Body */}
         <div className="p-4 overflow-y-auto ks-scroll-y space-y-4 flex-1">
-          {/* Honest Offline / Browser Speech Availability Notice */}
+          {/* Browser Speech Support Fallback Notice */}
+          {!speechApiAvailable && (
+            <div
+              data-testid="voice-unsupported-browser-notice"
+              className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 flex items-start gap-2"
+            >
+              <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+              <div>
+                <span className="font-bold">Browser Speech Recognition Unavailable: </span>
+                This browser does not expose the Web Speech API. Type or paste spoken items directly
+                in the text box below (supports Tamil, Tanglish, and English without commas).
+              </div>
+            </div>
+          )}
+
+          {/* Offline Notice */}
           {isOfflineEnv && (
             <div
               data-testid="voice-offline-notice"
@@ -598,10 +654,9 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
             >
               <WifiOff className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
               <div>
-                <span className="font-bold">Offline / Disconnected Mode: </span>
-                Offline Tamil &amp; English speech recognition depends on your device, browser, and
-                installed local speech packs. If live voice recognition is unavailable, type phrases
-                or use Manual Product Search below.
+                <span className="font-bold">Offline Mode: </span>
+                On-device matching works offline. Live browser mic speech may require internet or
+                installed speech packs — text input below always works offline.
               </div>
             </div>
           )}
@@ -609,7 +664,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
           {/* Primary Microphone Capture Bar + Language Selector */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   data-testid="voice-mic-toggle-btn"
@@ -633,7 +688,6 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                   )}
                 </button>
 
-                {/* Speech Language Toggle */}
                 <div className="inline-flex items-center gap-1 p-1 bg-white border border-slate-200 rounded-lg">
                   <button
                     type="button"
@@ -645,7 +699,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    English / Tanglish
+                    en-IN (English / Tanglish)
                   </button>
                   <button
                     type="button"
@@ -657,50 +711,22 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    தமிழ் (Tamil)
+                    ta-IN (தமிழ்)
                   </button>
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5 text-[11px]">
-                <button
-                  type="button"
-                  data-testid="voice-sim-denied-btn"
-                  onClick={() => {
-                    setUiState('Microphone Permission Denied');
-                    setErrorDetail(
-                      'Microphone permission denied. Enable microphone access in browser settings or use manual search below.',
-                    );
-                  }}
-                  className="h-7 px-2 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer"
-                >
-                  Test Mic Denied
-                </button>
-                <button
-                  type="button"
-                  data-testid="voice-sim-failed-btn"
-                  onClick={() => {
-                    setUiState('Recognition Failed');
-                    setErrorDetail(
-                      'Speech recognition failed due to background counter noise. Cart was not modified.',
-                    );
-                  }}
-                  className="h-7 px-2 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer"
-                >
-                  Test Recognition Failed
-                </button>
-                <button
-                  type="button"
-                  data-testid="voice-clear-btn"
-                  onClick={resetVoiceSession}
-                  className="h-7 px-2 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium cursor-pointer"
-                >
-                  Clear
-                </button>
-              </div>
+              <button
+                type="button"
+                data-testid="voice-clear-btn"
+                onClick={resetVoiceSession}
+                className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold cursor-pointer"
+              >
+                Clear
+              </button>
             </div>
 
-            {/* Recognized Speech / Prototype Phrase Input */}
+            {/* Recognized Text / Text-box Fallback Input */}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -709,7 +735,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
               className="flex flex-col sm:flex-row gap-2"
             >
               <label htmlFor="voice-transcript-input" className="sr-only">
-                Recognized speech transcript
+                Recognized speech or typed phrase
               </label>
               <input
                 id="voice-transcript-input"
@@ -717,7 +743,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                 type="text"
                 value={transcript}
                 onChange={(e) => setTranscript(e.target.value)}
-                placeholder='Speak or test phrase e.g. "Samsung 4GB RAM rendu, CCTV three, mouse one"'
+                placeholder='Speak or type e.g. "samsung 4gb ram 2 cctv 3" or "router rendu keyboard moonu"'
                 className="w-full sm:flex-1 min-h-[40px] py-2 px-3 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
               />
               <button
@@ -725,19 +751,25 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                 data-testid="voice-parse-btn"
                 className="h-10 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Match Speech
+                {fallbackBusy ? 'Matching...' : 'Match Speech'}
               </button>
             </form>
 
-            {/* Quick Multilingual Sample Phrase Triggers */}
+            {/* Recognized Text Highlight Banner */}
+            {parseResult?.rawTranscript && (
+              <div
+                data-testid="voice-recognized-text-box"
+                className="rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-2 text-xs text-blue-950"
+              >
+                <span className="font-bold text-blue-800">Recognized Text: </span>
+                <span className="font-mono">&ldquo;{parseResult.rawTranscript}&rdquo;</span>
+              </div>
+            )}
+
+            {/* Demo Sample Phrases (Clearly labelled Demo) */}
             <div>
-              <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500 mb-1.5">
-                <span>Sample Voice Phrases (Click to test Tamil, English &amp; Tanglish workflows):</span>
-                {!speechApiAvailable && (
-                  <span className="text-amber-700 font-medium">
-                    Browser Speech API unavailable — prototype phrases active
-                  </span>
-                )}
+              <div className="text-[11px] text-slate-500 mb-1.5">
+                Demo Voice Phrases (click to test multi-item, Tanglish, Tamil &amp; disambiguation):
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {SAMPLE_PHRASES.map((sp) => (
@@ -746,7 +778,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                     type="button"
                     data-testid={sp.testId}
                     onClick={() => evaluateTranscript(sp.phrase)}
-                    className="min-h-[28px] py-1.5 px-2.5 rounded-lg border border-slate-200 bg-white hover:border-blue-400 hover:bg-blue-50 text-[11px] font-medium text-slate-700 text-left leading-snug cursor-pointer transition-colors"
+                    className="min-h-[28px] py-1 px-2.5 rounded-lg border border-slate-200 bg-white hover:border-blue-400 hover:bg-blue-50 text-[11px] font-medium text-slate-700 text-left cursor-pointer"
                   >
                     <span className="font-semibold text-slate-900">{sp.label}:</span>{' '}
                     <span className="text-slate-500">{sp.phrase}</span>
@@ -756,24 +788,21 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
             </div>
           </div>
 
-          {/* STATE: Microphone Permission Denied or Recognition Failed */}
+          {/* Error Panel */}
           {(uiState === 'Microphone Permission Denied' || uiState === 'Recognition Failed') && (
             <div
               data-testid="voice-error-panel"
-              className="rounded-xl border border-red-200 bg-red-50 p-3.5 text-xs text-red-900 space-y-2"
+              className="rounded-xl border border-red-200 bg-red-50 p-3.5 text-xs text-red-900 space-y-1.5"
             >
               <div className="flex items-center gap-2 font-bold">
                 <AlertCircle className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
                 <span>{uiState}</span>
               </div>
               <p className="text-red-800">{errorDetail}</p>
-              <div className="text-[11px] text-red-700 font-medium">
-                Active cart was not modified. Retry voice capture or search manually below.
-              </div>
             </div>
           )}
 
-          {/* STATE: Added to Cart */}
+          {/* Added Feedback */}
           {uiState === 'Added to Cart' && addedFeedback && (
             <div
               data-testid="voice-added-panel"
@@ -789,20 +818,20 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                   onClick={resetVoiceSession}
                   className="h-8 px-3 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-900 font-semibold cursor-pointer"
                 >
-                  Speak Next Item
+                  Speak Next
                 </button>
                 <button
                   type="button"
                   onClick={onClose}
                   className="h-8 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold cursor-pointer"
                 >
-                  Return to Billing
+                  Done
                 </button>
               </div>
             </div>
           )}
 
-          {/* STATE: Show Current Bill Total */}
+          {/* Bill Total Query */}
           {parseResult?.commandType === 'SHOW_BILL_TOTAL' && (
             <div
               data-testid="voice-bill-total-card"
@@ -814,8 +843,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                   {formatCurrency(summary.grandTotal)}
                 </div>
                 <div className="text-xs text-slate-600 mt-0.5">
-                  {summary.itemCount} line item(s) · {summary.totalQty} total qty · Tax{' '}
-                  {formatCurrency(summary.taxTotal)}
+                  {summary.itemCount} line item(s) · {summary.totalQty} total qty
                 </div>
               </div>
               <button
@@ -828,7 +856,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
             </div>
           )}
 
-          {/* STATE: Product Preview / Ambiguous Product / Unknown Product (ADD_ITEMS) */}
+          {/* ADD_ITEMS Preview with Status Chips (Matched / Pick one / Not found) + Inline Quick-Search */}
           {parseResult?.commandType === 'ADD_ITEMS' && draftLines.length > 0 && (
             <div
               data-testid="voice-product-preview"
@@ -837,69 +865,103 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
               <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-bold text-slate-900">
-                    Voice Match Preview — Confirm Before Adding to Cart
+                    Parsed Items — Review &amp; Confirm / உறுதிப்படுத்தவும்
                   </h3>
                   <p className="text-[11px] text-slate-500">{parseResult.summaryMessage}</p>
                 </div>
-                <span className="font-mono text-[11px] text-slate-600">
-                  {confirmableLines.length} ready · {unresolvedLineCount} needs action
-                </span>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                  <span className="rounded bg-emerald-100 text-emerald-800 px-2 py-0.5">
+                    {confirmableLines.length} matched
+                  </span>
+                  {unresolvedLineCount > 0 && (
+                    <span className="rounded bg-amber-100 text-amber-900 px-2 py-0.5">
+                      {unresolvedLineCount} pending
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div className="divide-y divide-slate-100">
-                {draftLines.map((line) => (
-                  <div
-                    key={line.id}
-                    data-testid={`voice-preview-row-${line.status}`}
-                    className="p-3.5 space-y-2"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        {line.matchedProduct ? (
-                          <>
-                            <div className="text-xs font-bold text-slate-900">
-                              {line.matchedProduct.shortName}{' '}
-                              <span className="font-normal text-slate-500">
-                                ({line.matchedProduct.name})
-                              </span>
-                            </div>
-                            <div className="text-[11px] text-slate-500 font-mono mt-0.5">
-                              {formatCurrency(line.matchedProduct.price)} / {line.matchedProduct.unit}{' '}
-                              · Stock: {line.matchedProduct.stock} {line.matchedProduct.unit} · Spoken: &ldquo;
-                              {line.rawPhrase}&rdquo;
-                            </div>
-                          </>
-                        ) : (
-                          <>
-                            <div className="text-xs font-bold text-red-700 flex items-center gap-1.5">
-                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                              <span>
-                                {line.status === 'ambiguous'
-                                  ? `Multiple Matches for "${line.extractedProductText}" — Select Exact Product`
-                                  : `Product Not Found: "${line.extractedProductText}"`}
-                              </span>
-                            </div>
-                            <div className="text-[11px] text-slate-500 mt-0.5">
-                              Spoken: &ldquo;{line.rawPhrase}&rdquo;
-                              {line.status === 'unknown' &&
-                                ' — Products are never auto-created. Search manually below.'}
-                            </div>
-                          </>
-                        )}
-                      </div>
+                {draftLines.map((line) => {
+                  const chipLabel =
+                    line.status === 'matched'
+                      ? 'Matched'
+                      : line.status === 'ambiguous'
+                        ? 'Pick one'
+                        : line.status === 'needs_qty'
+                          ? 'Set qty'
+                          : 'Not found';
+                  const chipClass =
+                    line.status === 'matched'
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : line.status === 'ambiguous' || line.status === 'needs_qty'
+                        ? 'bg-amber-100 text-amber-900'
+                        : 'bg-rose-100 text-rose-800';
 
-                      <div className="flex items-center gap-2 shrink-0">
-                        {/* Quantity Editor (supports unclear qty prompt!) */}
-                        {line.matchedProduct && (
-                          <div className="flex items-center gap-1">
-                            {line.quantity === null && (
-                              <span className="text-[11px] font-semibold text-amber-700 mr-1">
-                                Confirm Qty:
+                  const rowQuery = (inlineSearchByLine[line.id] ?? '').trim().toLowerCase();
+                  const inlineMatches =
+                    line.status === 'unknown'
+                      ? products
+                          .filter((p) => {
+                            if (!rowQuery) return true;
+                            return (
+                              p.name.toLowerCase().includes(rowQuery) ||
+                              p.shortName.toLowerCase().includes(rowQuery) ||
+                              p.tamilName.toLowerCase().includes(rowQuery) ||
+                              p.shortcutCode.toLowerCase().includes(rowQuery) ||
+                              p.barcode.toLowerCase().includes(rowQuery)
+                            );
+                          })
+                          .slice(0, 4)
+                      : [];
+
+                  return (
+                    <div
+                      key={line.id}
+                      data-testid={`voice-preview-row-${line.status}`}
+                      className="p-3.5 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              data-testid={`voice-chip-${line.status}`}
+                              className={`rounded-md px-2 py-0.5 text-[10.5px] font-bold uppercase tracking-wide ${chipClass}`}
+                            >
+                              {chipLabel}
+                            </span>
+                            {line.matchedProduct ? (
+                              <span className="text-xs font-bold text-slate-900">
+                                {line.matchedProduct.shortName}{' '}
+                                <span className="font-normal text-slate-500">
+                                  ({line.matchedProduct.name})
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="text-xs font-bold text-slate-900">
+                                &ldquo;{line.extractedProductText}&rdquo;
                               </span>
                             )}
+                          </div>
+
+                          <div className="text-[11px] text-slate-500 font-mono mt-1">
+                            Spoken: &ldquo;{line.rawPhrase}&rdquo;
+                            {line.matchedProduct && (
+                              <>
+                                {' '}
+                                · {formatCurrency(line.matchedProduct.price)} /{' '}
+                                {line.matchedProduct.unit} · Stock: {line.matchedProduct.stock}
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Editable Quantity + Remove */}
+                        <div className="flex items-center gap-2 shrink-0">
+                          <div className="flex items-center gap-1">
                             <button
                               type="button"
-                              aria-label="Decrease preview quantity"
+                              aria-label="Decrease quantity"
                               onClick={() =>
                                 handleUpdateLineQty(line.id, Math.max(1, (line.quantity ?? 1) - 1))
                               }
@@ -910,7 +972,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                             <input
                               type="number"
                               min={1}
-                              aria-label={`Quantity for ${line.matchedProduct.shortName}`}
+                              aria-label={`Quantity for ${line.extractedProductText}`}
                               value={line.quantity ?? ''}
                               placeholder="?"
                               onChange={(e) => {
@@ -925,7 +987,7 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                             />
                             <button
                               type="button"
-                              aria-label="Increase preview quantity"
+                              aria-label="Increase quantity"
                               onClick={() =>
                                 handleUpdateLineQty(line.id, (line.quantity ?? 0) + 1)
                               }
@@ -934,50 +996,94 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                               <Plus className="w-3 h-3" aria-hidden="true" />
                             </button>
                           </div>
-                        )}
 
-                        <button
-                          type="button"
-                          aria-label={`Remove ${line.extractedProductText}`}
-                          onClick={() => handleRemoveDraftLine(line.id)}
-                          className="w-7 h-7 rounded-md hover:bg-red-50 text-slate-400 hover:text-red-600 flex items-center justify-center cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Ambiguous Product Disambiguation Picker (Never Guesses!) */}
-                    {line.status === 'ambiguous' && line.candidateProducts && (
-                      <div
-                        data-testid="voice-ambiguous-options"
-                        className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1"
-                      >
-                        {line.candidateProducts.map((cand) => (
                           <button
-                            key={cand.id}
                             type="button"
-                            data-testid={`voice-pick-candidate-${cand.id}`}
-                            onClick={() => handleSelectCandidateForLine(line.id, cand)}
-                            className="p-2 rounded-lg border border-amber-300 bg-amber-50/70 hover:bg-blue-50 hover:border-blue-500 text-left transition-colors cursor-pointer"
+                            aria-label={`Remove ${line.extractedProductText}`}
+                            onClick={() => handleRemoveDraftLine(line.id)}
+                            className="w-7 h-7 rounded-md hover:bg-red-50 text-slate-400 hover:text-red-600 flex items-center justify-center cursor-pointer"
                           >
-                            <div className="text-xs font-bold text-slate-900 truncate">
-                              {cand.shortName}
-                            </div>
-                            <div className="text-[11px] font-mono text-slate-600">
-                              {formatCurrency(cand.price)} · Stock: {cand.stock} {cand.unit}
-                            </div>
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                           </button>
-                        ))}
+                        </div>
                       </div>
-                    )}
-                  </div>
-                ))}
+
+                      {/* Ambiguous Disambiguation Picker (Top 5 candidates, never auto-picked) */}
+                      {line.status === 'ambiguous' && line.candidateProducts && (
+                        <div
+                          data-testid="voice-ambiguous-options"
+                          className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1"
+                        >
+                          {line.candidateProducts.slice(0, 5).map((cand) => (
+                            <button
+                              key={cand.id}
+                              type="button"
+                              data-testid={`voice-pick-candidate-${cand.id}`}
+                              onClick={() => handleSelectCandidateForLine(line.id, cand)}
+                              className="p-2 rounded-lg border border-amber-300 bg-amber-50/70 hover:bg-blue-50 hover:border-blue-500 text-left transition-colors cursor-pointer"
+                            >
+                              <div className="text-xs font-bold text-slate-900 truncate">
+                                {cand.shortName} — {cand.name}
+                              </div>
+                              <div className="text-[11px] font-mono text-slate-600">
+                                {formatCurrency(cand.price)} · Stock: {cand.stock} {cand.unit}
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Not Found Row -> Inline Quick-Search (Never auto-creates product) */}
+                      {line.status === 'unknown' && (
+                        <div
+                          data-testid="voice-not-found-quick-search"
+                          className="rounded-lg border border-rose-200 bg-rose-50/50 p-2.5 space-y-2"
+                        >
+                          <div className="relative">
+                            <Search
+                              className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2"
+                              aria-hidden="true"
+                            />
+                            <input
+                              type="text"
+                              value={inlineSearchByLine[line.id] ?? ''}
+                              onChange={(e) =>
+                                setInlineSearchByLine((prev) => ({
+                                  ...prev,
+                                  [line.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="Quick-search catalog to match this item..."
+                              className="w-full h-8 pl-8 pr-2.5 rounded-md border border-slate-300 bg-white text-xs text-slate-900"
+                            />
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {inlineMatches.map((p) => (
+                              <button
+                                key={p.id}
+                                type="button"
+                                onClick={() => handleSelectCandidateForLine(line.id, p)}
+                                className="px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:border-blue-500 hover:bg-blue-50 text-[11px] font-semibold text-slate-800 cursor-pointer"
+                              >
+                                {p.shortName} · {formatCurrency(p.price)}
+                              </button>
+                            ))}
+                            {inlineMatches.length === 0 && (
+                              <span className="text-[11px] text-slate-500">
+                                No catalog items match &ldquo;{inlineSearchByLine[line.id]}&rdquo;.
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
 
               <div className="px-3.5 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] text-slate-600">
-                  Items are added to cart only after clicking Confirm.
+                  Only matched items with valid quantity will be added.
                 </span>
                 <div className="flex items-center gap-2">
                   <button
@@ -995,14 +1101,18 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                     className="h-9 px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                   >
                     <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Confirm &amp; Add ({confirmableLines.length}) to Cart</span>
+                    <span>
+                      {confirmLabel
+                        ? `${confirmLabel} (${confirmableLines.length})`
+                        : `Add all confirmed (${confirmableLines.length})`}
+                    </span>
                   </button>
                 </div>
               </div>
             </div>
           )}
 
-          {/* STATE: Confirmation Required for Billing Commands (Payment, Hold, Remove, Qty Change, Customer) */}
+          {/* Confirmation Card for Billing Commands */}
           {parseResult &&
             parseResult.commandType !== 'ADD_ITEMS' &&
             parseResult.commandType !== 'SHOW_BILL_TOTAL' &&
@@ -1025,7 +1135,6 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                   </div>
                 </div>
 
-                {/* Customer Search Matches */}
                 {parseResult.commandType === 'SEARCH_CUSTOMER' && (
                   <div className="space-y-1.5">
                     {(parseResult.matchedCustomers ?? []).map((cust) => (
@@ -1051,7 +1160,6 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                   </div>
                 )}
 
-                {/* Product/Qty selector for Quantity Update / Remove commands */}
                 {(parseResult.commandType === 'SET_ITEM_QTY' ||
                   parseResult.commandType === 'INCREASE_QTY' ||
                   parseResult.commandType === 'DECREASE_QTY' ||
@@ -1121,11 +1229,9 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
           <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-xs font-bold text-slate-800">
-                Manual Product Search Fallback (Same Cart)
+                Manual Product Search / தேடல் (Same Cart)
               </h3>
-              <span className="text-[11px] text-slate-500">
-                Never auto-creates unknown products
-              </span>
+              <span className="text-[11px] text-slate-500">Never auto-creates unknown items</span>
             </div>
             <div className="relative">
               <Search
@@ -1137,24 +1243,24 @@ export const VoiceBillingModal: React.FC<VoiceBillingModalProps> = ({
                 data-testid="voice-manual-search-input"
                 value={manualSearch}
                 onChange={(e) => setManualSearch(e.target.value)}
-                placeholder="Search Product Master by English/Tamil name, PLU, or barcode..."
-                className="w-full h-9 pl-8 pr-3 rounded-lg border border-slate-300 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                placeholder="Search by product name, Tamil name, PLU, or barcode..."
+                className="w-full h-9 pl-9 pr-3 rounded-lg border border-slate-300 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
               />
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-36 overflow-y-auto ks-scroll-y">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
               {manualResults.map((p) => (
                 <button
                   key={p.id}
                   type="button"
                   onClick={() => handleManualAddToPreview(p)}
-                  className="px-2.5 py-2 rounded-lg border border-slate-200 hover:border-blue-400 hover:bg-blue-50/60 text-left flex items-center justify-between gap-2 cursor-pointer"
+                  className="p-2 rounded-lg border border-slate-200 hover:border-blue-400 hover:bg-blue-50/50 text-left flex items-center justify-between gap-2 cursor-pointer"
                 >
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-slate-900 truncate">
                       {p.shortName}
                     </div>
-                    <div className="text-[10px] text-slate-500 font-mono">
-                      #{p.plu} · Stock {p.stock} {p.unit}
+                    <div className="text-[10.5px] text-slate-500 truncate">
+                      {p.tamilName} · #{p.plu}
                     </div>
                   </div>
                   <span className="font-mono text-xs font-bold text-blue-700 shrink-0">
