@@ -172,9 +172,10 @@ export const CompanyConsole: React.FC<CompanyConsoleProps> = ({
   const handleConfirmRenewal = (e: React.FormEvent) => {
     e.preventDefault();
     if (!renewTargetStoreId) return;
-    const amt = parseFloat(renewAmount);
-    if (!Number.isFinite(amt) || amt <= 0) {
-      flash('Enter a valid renewal amount > 0 INR.');
+    const raw = renewAmount.trim();
+    const amt = raw === '' ? 0 : parseFloat(raw);
+    if (!Number.isFinite(amt) || amt < 0) {
+      flash('Enter a valid non-negative renewal amount (0 or more INR).');
       return;
     }
     const next = recordRenewalPayment(platformState, {
@@ -826,10 +827,12 @@ export const CompanyConsole: React.FC<CompanyConsoleProps> = ({
           >
             <h3 className="text-sm font-bold text-slate-900">Record Payment &amp; Renew Licence</h3>
             <div>
-              <label className="block font-semibold text-slate-700 mb-1">Amount (INR)</label>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Amount (INR · Any Manual Value / 0)
+              </label>
               <input
                 type="number"
-                min={1}
+                min={0}
                 value={renewAmount}
                 onChange={(e) => setRenewAmount(e.target.value)}
                 className="w-full h-9 px-3 rounded-lg border border-slate-300 font-mono"

@@ -48,12 +48,15 @@ import { ROLE_PERMISSIONS } from '../../utils/directoryLogic';
 import { detectDeviceCapabilities } from '../../utils/adminSettings';
 import { deriveHybridStatus } from '../../utils/hybridLogic';
 import {
+  EXTRA_BUSINESS_UPSELL_MESSAGE,
   addDaysToDateStr,
   addMonthsToDateStr,
   addYearsToDateStr,
+  canAddBusinessUnitForStore,
   canAssignStoreUser,
   computeDaysLeft,
   deriveLicenceStatus,
+  getStoreBusinessLimitSummary,
   getStoreUserSeatSummary,
   normalizeEmail,
   toIsoDateOnly,
@@ -169,6 +172,8 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
   const status = deriveLicenceStatus(store.licence);
   const daysLeft = computeDaysLeft(store.licence.endDate);
   const seatSummary = getStoreUserSeatSummary(draft);
+  const bizLimitSummary = getStoreBusinessLimitSummary(draft);
+  const canAddAnotherBiz = canAddBusinessUnitForStore(draft, 'super_admin');
 
   const primaryBizId = draft.businessUnits[0]?.businessId;
   const primaryBizConfig =
@@ -176,9 +181,15 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
     Object.values(adminSettings.businesses)[0];
 
   const handleSaveStoreDetails = () => {
-    const sanitizedAddons = draft.enabledAddons.filter(isAddonCompleted);
+    const extraBizLimit = Math.max(0, draft.extraBusinessLimit ?? 0);
+    const mergedAddons =
+      extraBizLimit > 0
+        ? Array.from(new Set<AddonId>([...draft.enabledAddons, 'extra_businesses']))
+        : draft.enabledAddons;
+    const sanitizedAddons = mergedAddons.filter(isAddonCompleted);
     const updatedStore: StoreRecord = {
       ...draft,
+      extraBusinessLimit: extraBizLimit,
       ownerEmail: normalizeEmail(draft.ownerEmail),
       enabledAddons: sanitizedAddons,
       updatedAt: toIsoDateOnly(new Date()),
@@ -252,7 +263,11 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
         amountInr:
           licMode === 'trial' || licMode === 'complimentary'
             ? 0
-            : parseFloat(licAmount),
+            : licAmount.trim() === ''
+              ? licMode === 'yearly'
+                ? 3000
+                : 0
+              : parseFloat(licAmount),
         complimentaryReason: licMode === 'complimentary' ? licCompReason : undefined,
         paymentReference: licRef,
         changedBy: actorEmail,
@@ -440,41 +455,85 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
             </div>
           </section>
 
-          {/* Business Names (With / Without GST) */}
+          {/* Business Names (With / Without GST + 3rd+ Paid Add-On Limit) */}
           <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3 text-xs">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold text-slate-900">
-                  Business Names (With / Without GST)
+                  Business Names ({bizLimitSummary.used} / {bizLimitSummary.totalAllowed} active)
                 </h3>
                 <p className="text-[11px] text-slate-500">
-                  Each business name keeps completely isolated items, bills, stock, and ledgers.
+                  Base store includes 2 business names. Each unit keeps isolated items, bills,
+                  stock, customers, Money Flow &amp; Partner ledgers.
                 </p>
               </div>
-              {draft.businessUnits.length < 2 && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      businessUnits: [
-                        ...prev.businessUnits,
-                        {
-                          slot: 2,
-                          businessId: `biz-${prev.id}-2`,
-                          name: `${prev.companyName} (Counter 2)`,
-                          gstType: 'without_gst',
-                        },
-                      ],
-                    }))
-                  }
-                  className="h-8 px-3 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 font-semibold flex items-center gap-1 cursor-pointer"
+              <div className="flex flex-wrap items-center gap-2">
+                <label
+                  data-testid="store-extra-business-limit-control"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50/70 text-indigo-950 font-semibold"
                 >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add Business Name 2</span>
-                </button>
-              )}
+                  <span>3rd+ Extra Limit (Paid Add-On):</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={10}
+                    data-testid="extra-business-limit-input"
+                    value={draft.extraBusinessLimit ?? 0}
+                    onChange={(e) => {
+                      const val = Math.max(0, parseInt(e.target.value || '0', 10) || 0);
+                      setDraft((prev) => ({
+                        ...prev,
+                        extraBusinessLimit: val,
+                        enabledAddons:
+                          val > 0
+                            ? Array.from(new Set<AddonId>([...prev.enabledAddons, 'extra_businesses']))
+                            : prev.enabledAddons,
+                      }));
+                    }}
+                    className="w-16 h-7 px-2 rounded border border-indigo-300 bg-white font-mono text-center"
+                  />
+                </label>
+
+                {canAddAnotherBiz.allowed && (
+                  <button
+                    type="button"
+                    data-testid="store-add-business-unit-btn"
+                    onClick={() =>
+                      setDraft((prev) => {
+                        const nextSlot =
+                          prev.businessUnits.reduce((max, b) => Math.max(max, b.slot), 0) + 1;
+                        return {
+                          ...prev,
+                          businessUnits: [
+                            ...prev.businessUnits,
+                            {
+                              slot: nextSlot,
+                              businessId: `biz-${prev.id}-${nextSlot}`,
+                              name: `${prev.companyName} (Business ${nextSlot})`,
+                              gstType: 'without_gst',
+                            },
+                          ],
+                        };
+                      })
+                    }
+                    className="h-8 px-3 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 font-semibold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Business Name #{draft.businessUnits.length + 1}</span>
+                  </button>
+                )}
+              </div>
             </div>
+
+            {!canAddAnotherBiz.allowed && (
+              <div
+                data-testid="extra-business-upsell-notice"
+                className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-amber-900 font-medium"
+              >
+                {canAddAnotherBiz.reason || EXTRA_BUSINESS_UPSELL_MESSAGE} (Increase Extra Limit
+                above to assign a 3rd+ business name.)
+              </div>
+            )}
 
             {draft.businessUnits.map((unit, idx) => (
               <div
@@ -852,7 +911,8 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
                             onClick={() => {
                               setAddonError(null);
                               try {
-                                const amt = parseFloat(addonAmount);
+                                const raw = addonAmount.trim();
+                                const amt = raw === '' ? 0 : parseFloat(raw);
                                 const next = applyStoreAddOnInState(platformState, {
                                   storeId: store.id,
                                   addOnId: cat.id,
@@ -1088,7 +1148,10 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
             >
               <option value="business_1">Business 1</option>
               {draft.businessUnits.length >= 2 && <option value="business_2">Business 2</option>}
-              {draft.businessUnits.length >= 2 && <option value="both">Both</option>}
+              {draft.businessUnits.length >= 3 && <option value="business_3">Business 3</option>}
+              {draft.businessUnits.length >= 2 && (
+                <option value="both">All ({draft.businessUnits.length})</option>
+              )}
             </select>
             <button
               type="button"
@@ -1137,7 +1200,10 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
                   >
                     <option value="business_1">Business 1</option>
                     {draft.businessUnits.length >= 2 && <option value="business_2">Business 2</option>}
-                    {draft.businessUnits.length >= 2 && <option value="both">Both</option>}
+                    {draft.businessUnits.length >= 3 && <option value="business_3">Business 3</option>}
+                    {draft.businessUnits.length >= 2 && (
+                      <option value="both">All ({draft.businessUnits.length})</option>
+                    )}
                   </select>
                   <button
                     type="button"
@@ -1249,13 +1315,16 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
               </div>
               {(licMode === 'monthly' || licMode === 'yearly') && (
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Amount (INR)</label>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Amount (INR · Any Manual Value / 0)
+                  </label>
                   <input
                     type="number"
-                    min={1}
+                    min={0}
+                    data-testid="licence-manual-amount-input"
                     value={licAmount}
                     onChange={(e) => setLicAmount(e.target.value)}
-                    placeholder={licMode === 'monthly' ? 'Required' : '3000'}
+                    placeholder={licMode === 'monthly' ? 'Enter INR (0+)' : '3000'}
                     className="w-full h-9 px-2.5 rounded-lg border border-slate-300 font-mono"
                   />
                 </div>

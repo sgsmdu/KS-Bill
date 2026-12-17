@@ -28,7 +28,17 @@ import {
   generateInvoicePdf,
   shareOrDownloadInvoicePdf,
 } from '../../utils/invoicePdf';
+import { EXTRA_BUSINESS_UPSELL_MESSAGE } from '../../utils/licenceLogic';
+import {
+  BusinessBackupStateInput,
+  KsBusinessBackupPayload,
+} from '../../utils/databaseBackup';
+import { CompletedBill } from '../../types/billing';
+import { ManagedProduct, PurchaseBill } from '../../types/inventory';
+import { PlatformRole } from '../../types/platform';
 import { SHOP_SETTINGS_TABS } from '../../utils/shopGating';
+import { DatabaseBackupPanel } from './DatabaseBackupPanel';
+import { GstFilingPanel } from './GstFilingPanel';
 import { InvoiceDocumentPreview } from './InvoiceDocumentPreview';
 import { PdfDocumentSettingsPage } from './PdfDocumentSettingsPage';
 import { PrinterSettingsPage } from './PrinterSettingsPage';
@@ -39,6 +49,13 @@ interface AdminSettingsPanelProps {
   onSaveStore: (nextStore: AdminSettingsStore) => void;
   onBackToBilling: () => void;
   initialTab?: AdminSettingsTab;
+  storeBusinessUnitCount?: number;
+  platformRole?: PlatformRole;
+  getCurrentBackupInput?: () => BusinessBackupStateInput | null;
+  onApplyRestoredBackup?: (payload: KsBusinessBackupPayload) => void;
+  businessInvoices?: CompletedBill[];
+  businessPurchaseBills?: PurchaseBill[];
+  businessItems?: ManagedProduct[];
 }
 
 const ALL_SHOP_NAV_ITEMS: {
@@ -59,6 +76,13 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
   onSaveStore,
   onBackToBilling,
   initialTab,
+  storeBusinessUnitCount = 1,
+  platformRole = 'admin',
+  getCurrentBackupInput,
+  onApplyRestoredBackup,
+  businessInvoices,
+  businessPurchaseBills,
+  businessItems,
 }) => {
   const [draftStore, setDraftStore] = useState<AdminSettingsStore>(() =>
     JSON.parse(JSON.stringify(store)) as AdminSettingsStore,
@@ -214,6 +238,17 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
                   Console-locked Template: {getFormatLabel(activeConfig.defaultFormat)} (
                   {activeConfig.defaultLanguage === 'ta' ? 'தமிழ்' : 'English'})
                 </span>
+                {storeBusinessUnitCount >= 2 && platformRole !== 'super_admin' && (
+                  <>
+                    <span>·</span>
+                    <span
+                      data-testid="shop-extra-business-upsell"
+                      className="font-medium text-amber-800"
+                    >
+                      {EXTRA_BUSINESS_UPSELL_MESSAGE}
+                    </span>
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -375,6 +410,26 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
                 onDownloadPdf={handleDownloadPdf}
                 onSharePdf={handleSharePdf}
                 isExportingPdf={isExportingPdf}
+              />
+            )}
+
+            {getCurrentBackupInput && onApplyRestoredBackup && (
+              <DatabaseBackupPanel
+                actorRole={platformRole}
+                getCurrentBackupInput={getCurrentBackupInput}
+                onApplyRestoredBackup={onApplyRestoredBackup}
+                onNotify={flashNotice}
+              />
+            )}
+
+            {businessInvoices && businessPurchaseBills && businessItems && (
+              <GstFilingPanel
+                actorRole={platformRole}
+                businessConfig={activeConfig}
+                invoices={businessInvoices}
+                purchaseBills={businessPurchaseBills}
+                items={businessItems}
+                onNotify={flashNotice}
               />
             )}
           </section>

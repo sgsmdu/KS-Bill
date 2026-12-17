@@ -150,7 +150,11 @@ export const NewShopWizardModal: React.FC<NewShopWizardModalProps> = ({
         amountInr:
           planMode === 'trial' || planMode === 'complimentary'
             ? 0
-            : parseFloat(amountInput),
+            : amountInput.trim() === ''
+              ? planMode === 'yearly'
+                ? 3000
+                : 0
+              : Math.max(0, parseFloat(amountInput) || 0),
         complimentaryReason: planMode === 'complimentary' ? compReason : undefined,
         complimentaryEndDate: planMode === 'complimentary' && !compNoExpiry ? compEndDate : null,
         complimentaryNoExpiry: planMode === 'complimentary' ? compNoExpiry : false,
@@ -456,14 +460,14 @@ export const NewShopWizardModal: React.FC<NewShopWizardModalProps> = ({
                 {(planMode === 'yearly' || planMode === 'monthly') && (
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">
-                      Amount (INR) {planMode === 'monthly' ? '*' : ''}
+                      Amount (INR · Any Manual Value / 0)
                     </label>
                     <input
                       type="number"
-                      min={1}
+                      min={0}
                       value={amountInput}
                       onChange={(e) => setAmountInput(e.target.value)}
-                      placeholder={planMode === 'monthly' ? 'Enter monthly INR' : '3000'}
+                      placeholder={planMode === 'monthly' ? 'Enter any INR (0+)' : '3000'}
                       className="w-full h-9 px-3 rounded-lg border border-slate-300 font-mono"
                     />
                   </div>
@@ -524,7 +528,9 @@ export const NewShopWizardModal: React.FC<NewShopWizardModalProps> = ({
               {/* Business Names */}
               <div className="rounded-xl border border-slate-200 p-3.5 space-y-3">
                 <div className="flex items-center justify-between">
-                  <div className="font-bold text-slate-900">Business Names (With / Without GST)</div>
+                  <div className="font-bold text-slate-900">
+                    Business Names (Base 2 included · 3rd+ via Store Detail Add-on)
+                  </div>
                   <button
                     type="button"
                     onClick={() => setHasBiz2((v) => !v)}

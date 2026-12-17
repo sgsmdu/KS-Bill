@@ -73,6 +73,13 @@ export const ADDONS_CATALOG: AddonCatalogItem[] = [
     status: 'completed',
   },
   {
+    id: 'extra_businesses',
+    name: 'Additional Business Names (3rd+)',
+    description: 'Paid add-on controlled by Super Admin to add a 3rd or more isolated business names.',
+    category: 'Core Module',
+    status: 'completed',
+  },
+  {
     id: 'money_flow',
     name: 'Money Flow',
     description: 'Cash & Bank accounts, derived sales/purchase flows, Day Book, nested expenses & reports.',

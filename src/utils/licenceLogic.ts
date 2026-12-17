@@ -4,6 +4,7 @@ import {
   LicenceConfig,
   LicenceHistoryEntry,
   LicenceMode,
+  PlatformRole,
   StoreRecord,
   StoreUser,
   TrialUsedRegistry,
@@ -167,16 +168,22 @@ export function buildLicenceAndHistoryEntry(input: CreateLicenceChangeInput): {
     amountInr = 0;
   } else if (input.mode === 'monthly') {
     noExpiry = false;
-    if (input.amountInr === undefined || input.amountInr === null || !Number.isFinite(input.amountInr) || input.amountInr <= 0) {
-      throw new Error('Monthly licence requires Super Admin to enter a valid price (> 0 INR).');
+    if (
+      input.amountInr === undefined ||
+      input.amountInr === null ||
+      !Number.isFinite(input.amountInr) ||
+      input.amountInr < 0
+    ) {
+      throw new Error('Monthly licence requires Super Admin to enter a valid price (>= 0 INR).');
     }
     amountInr = Math.round(input.amountInr);
     endDate = input.endDate || addMonthsToDateStr(input.startDate, 1);
   } else if (input.mode === 'yearly') {
     noExpiry = false;
-    const price = input.amountInr ?? 3000;
-    if (!Number.isFinite(price) || price <= 0) {
-      throw new Error('Yearly licence price must be greater than 0 INR.');
+    const price =
+      input.amountInr === undefined || input.amountInr === null ? 3000 : input.amountInr;
+    if (!Number.isFinite(price) || price < 0) {
+      throw new Error('Yearly licence price must be 0 INR or greater.');
     }
     amountInr = Math.round(price);
     endDate = input.endDate || addYearsToDateStr(input.startDate, 1);
@@ -185,7 +192,13 @@ export function buildLicenceAndHistoryEntry(input: CreateLicenceChangeInput): {
     if (!reason) {
       throw new Error('Complimentary licence requires a reason (demo / internal / partner).');
     }
-    amountInr = 0;
+    amountInr =
+      input.amountInr !== undefined &&
+      input.amountInr !== null &&
+      Number.isFinite(input.amountInr) &&
+      input.amountInr >= 0
+        ? Math.round(input.amountInr)
+        : 0;
     if (noExpiry) {
       endDate = null;
     } else if (!endDate) {
@@ -298,16 +311,75 @@ export function canAssignStoreUser(
   return { allowed: true, isExtraAddon: true };
 }
 
+export const DEFAULT_BUSINESS_NAME_LIMIT = 2;
+
+export const EXTRA_BUSINESS_UPSELL_MESSAGE =
+  'Additional business names require a KS Billing add-on. Contact KS Billing to enable.';
+
+export function getStoreBusinessLimitSummary(store: StoreRecord): {
+  used: number;
+  baseLimit: number;
+  extraBusinessLimit: number;
+  totalAllowed: number;
+  hasExtraBusinessAddon: boolean;
+} {
+  const extraBusinessLimit = Math.max(0, store.extraBusinessLimit ?? 0);
+  return {
+    used: store.businessUnits.length,
+    baseLimit: DEFAULT_BUSINESS_NAME_LIMIT,
+    extraBusinessLimit,
+    totalAllowed: DEFAULT_BUSINESS_NAME_LIMIT + extraBusinessLimit,
+    hasExtraBusinessAddon:
+      extraBusinessLimit > 0 || store.enabledAddons.includes('extra_businesses'),
+  };
+}
+
+export function canAddBusinessUnitForStore(
+  store: StoreRecord,
+  actorRole: PlatformRole,
+): { allowed: boolean; isExtraAddon: boolean; reason?: string } {
+  const currentCount = store.businessUnits.length;
+  const extraLimit = Math.max(0, store.extraBusinessLimit ?? 0);
+  const totalAllowed = DEFAULT_BUSINESS_NAME_LIMIT + extraLimit;
+
+  if (actorRole !== 'super_admin') {
+    return {
+      allowed: false,
+      isExtraAddon: true,
+      reason: EXTRA_BUSINESS_UPSELL_MESSAGE,
+    };
+  }
+
+  if (currentCount < DEFAULT_BUSINESS_NAME_LIMIT) {
+    return { allowed: true, isExtraAddon: false };
+  }
+
+  if (currentCount >= totalAllowed) {
+    return {
+      allowed: false,
+      isExtraAddon: true,
+      reason:
+        extraLimit === 0
+          ? EXTRA_BUSINESS_UPSELL_MESSAGE
+          : `Additional business name limit (${totalAllowed}) reached for ${store.companyName}. Increase Extra Business Limit to add another.`,
+    };
+  }
+
+  return { allowed: true, isExtraAddon: true };
+}
+
 export function getAllowedBusinessIdsForUser(
   store: StoreRecord,
   user: Pick<StoreUser, 'businessAccess'> | null,
 ): string[] {
   const allIds = store.businessUnits.map((b) => b.businessId);
-  if (!user || user.businessAccess === 'both') return allIds;
-  if (user.businessAccess === 'business_1') {
-    const first = store.businessUnits.find((b) => b.slot === 1) ?? store.businessUnits[0];
-    return first ? [first.businessId] : allIds;
+  if (!user || user.businessAccess === 'both' || user.businessAccess === 'all') return allIds;
+  const match = user.businessAccess.match(/^business_(\d+)$/);
+  if (match) {
+    const slotNum = parseInt(match[1], 10);
+    const found =
+      store.businessUnits.find((b) => b.slot === slotNum) ?? store.businessUnits[slotNum - 1];
+    return found ? [found.businessId] : allIds.slice(0, 1);
   }
-  const second = store.businessUnits.find((b) => b.slot === 2);
-  return second ? [second.businessId] : allIds.slice(0, 1);
+  return allIds;
 }

@@ -17,6 +17,7 @@ import {
   BusinessAccessScope,
   LicenceMode,
   OwnerGroup,
+  PlatformRole,
   PlatformState,
   SaleRecord,
   StoreBusinessUnit,
@@ -33,9 +34,11 @@ import {
 } from '../utils/addOnLogic';
 import { createBusinessConfig } from '../utils/adminSettings';
 import {
+  EXTRA_BUSINESS_UPSELL_MESSAGE,
   addDaysToDateStr,
   applyLicenceChange,
   buildLicenceAndHistoryEntry,
+  canAddBusinessUnitForStore,
   canAssignStoreUser,
   isTrialAllowedForOwner,
   normalizeEmail,
@@ -92,6 +95,7 @@ export function loadPlatformState(storage?: StorageLike): PlatformState {
           );
       return {
         ...s,
+        extraBusinessLimit: Math.max(0, s.extraBusinessLimit ?? 0),
         addOns,
       };
     });
@@ -302,6 +306,7 @@ export interface NewShopWizardInput {
     businessAccess: BusinessAccessScope;
   }[];
   extraUserLimit?: number;
+  extraBusinessLimit?: number;
   existingOwnerGroupId?: string;
   createdByEmail: string;
 }
@@ -330,6 +335,13 @@ export function createStoreFromWizard(
   }
 
   const sanitizedAddons = input.enabledAddons.filter(isAddonCompleted);
+  const extraBizLimit = Math.max(
+    0,
+    input.extraBusinessLimit ?? (sanitizedAddons.includes('extra_businesses') ? 1 : 0),
+  );
+  if (input.businessUnits.length > 2 + extraBizLimit) {
+    throw new Error(EXTRA_BUSINESS_UPSELL_MESSAGE);
+  }
   const storeId = `store-${generateUuid().slice(0, 8)}`;
   const targetExistingGroup = input.existingOwnerGroupId
     ? state.ownerGroups.find((g) => g.id === input.existingOwnerGroupId)
@@ -337,13 +349,15 @@ export function createStoreFromWizard(
   const ownerGroupId =
     targetExistingGroup?.id || `owner-${ownerEmail.replace(/[^a-z0-9]/g, '-')}-${generateUuid().slice(0, 4)}`;
 
-  const businessUnits: StoreBusinessUnit[] = input.businessUnits.slice(0, 2).map((u, idx) => ({
-    slot: (idx === 0 ? 1 : 2) as 1 | 2,
-    businessId: `biz-${storeId}-${idx + 1}`,
-    name: u.name.trim(),
-    gstType: u.gstType,
-    gstin: u.gstType === 'with_gst' ? (u.gstin || '').trim().toUpperCase() : undefined,
-  }));
+  const businessUnits: StoreBusinessUnit[] = input.businessUnits
+    .slice(0, 2 + extraBizLimit)
+    .map((u, idx) => ({
+      slot: idx + 1,
+      businessId: `biz-${storeId}-${idx + 1}`,
+      name: u.name.trim(),
+      gstType: u.gstType,
+      gstin: u.gstType === 'with_gst' ? (u.gstin || '').trim().toUpperCase() : undefined,
+    }));
 
   const licBuilt = buildLicenceAndHistoryEntry({
     storeId,
@@ -379,6 +393,7 @@ export function createStoreFromWizard(
     templateSelection: input.templateSelection,
     users: baseUsers,
     extraUserLimit: Math.max(0, input.extraUserLimit ?? 0),
+    extraBusinessLimit: extraBizLimit,
     licence: {
       ...licBuilt.nextFields,
       history: [licBuilt.historyEntry],
@@ -429,7 +444,9 @@ export function createStoreFromWizard(
       : state.trialUsed;
 
   const saleRecord: SaleRecord | null =
-    licBuilt.nextFields.amountInr > 0
+    licBuilt.nextFields.amountInr > 0 ||
+    input.planMode === 'monthly' ||
+    input.planMode === 'yearly'
       ? {
           id: `sale-${generateUuid().slice(0, 8)}`,
           storeId,
@@ -438,7 +455,7 @@ export function createStoreFromWizard(
           planMode: input.planMode,
           amountInr: licBuilt.nextFields.amountInr,
           status: 'Paid',
-          paymentMode: 'UPI',
+          paymentMode: licBuilt.nextFields.amountInr === 0 ? 'Complimentary' : 'UPI',
           date: input.startDate,
           reference: licBuilt.historyEntry.paymentReference,
           note: 'Initial licence activation',
@@ -524,15 +541,20 @@ export function changeStoreLicenceInState(
 
   const latestHistory = nextLicence.history[0];
   const nextSale: SaleRecord | null =
-    latestHistory && latestHistory.amountInr > 0
+    latestHistory &&
+    (latestHistory.amountInr > 0 ||
+      params.mode === 'monthly' ||
+      params.mode === 'yearly')
       ? {
           id: `sale-${generateUuid().slice(0, 8)}`,
           storeId: target.id,
           companyName: target.companyName,
+          itemKind: 'licence',
           planMode: params.mode,
           amountInr: latestHistory.amountInr,
           status: params.recordSaleStatus ?? 'Paid',
-          paymentMode: params.paymentMode ?? 'UPI',
+          paymentMode:
+            latestHistory.amountInr === 0 ? 'Complimentary' : (params.paymentMode ?? 'UPI'),
           date: params.startDate,
           reference: latestHistory.paymentReference,
           note: params.note,
@@ -766,5 +788,91 @@ export function unlinkStoreFromOwnerGroupInState(
         ? { ...s, ownerGroupId: `standalone-${s.id}`, updatedAt: today }
         : s,
     ),
+  };
+}
+
+export function setStoreExtraBusinessLimitInState(
+  state: PlatformState,
+  params: {
+    storeId: string;
+    actorRole: PlatformRole;
+    extraBusinessLimit: number;
+  },
+): PlatformState {
+  if (params.actorRole !== 'super_admin') {
+    throw new Error(EXTRA_BUSINESS_UPSELL_MESSAGE);
+  }
+  const target = state.stores.find((s) => s.id === params.storeId);
+  if (!target) throw new Error(`Store not found: ${params.storeId}`);
+  const nextLimit = Math.max(0, Math.floor(params.extraBusinessLimit));
+  const today = toIsoDateOnly(new Date());
+
+  return {
+    ...state,
+    stores: state.stores.map((s) => {
+      if (s.id !== target.id) return s;
+      const nextAddons =
+        nextLimit > 0
+          ? Array.from(new Set<AddonId>([...s.enabledAddons, 'extra_businesses']))
+          : s.enabledAddons;
+      return {
+        ...s,
+        extraBusinessLimit: nextLimit,
+        enabledAddons: nextAddons,
+        updatedAt: today,
+      };
+    }),
+  };
+}
+
+export function addBusinessUnitToStoreInState(
+  state: PlatformState,
+  params: {
+    storeId: string;
+    actorRole: PlatformRole;
+    name: string;
+    gstType: 'with_gst' | 'without_gst';
+    gstin?: string;
+  },
+): { nextState: PlatformState; addedUnit: StoreBusinessUnit } {
+  const target = state.stores.find((s) => s.id === params.storeId);
+  if (!target) throw new Error(`Store not found: ${params.storeId}`);
+
+  const check = canAddBusinessUnitForStore(target, params.actorRole);
+  if (!check.allowed) {
+    throw new Error(check.reason || EXTRA_BUSINESS_UPSELL_MESSAGE);
+  }
+
+  const name = params.name.trim();
+  if (!name) throw new Error('Business name is required.');
+
+  const nextSlot =
+    target.businessUnits.reduce((max, b) => Math.max(max, b.slot), 0) + 1;
+  const addedUnit: StoreBusinessUnit = {
+    slot: nextSlot,
+    businessId: `biz-${target.id}-${nextSlot}`,
+    name,
+    gstType: params.gstType,
+    gstin:
+      params.gstType === 'with_gst'
+        ? (params.gstin || '').trim().toUpperCase() || undefined
+        : undefined,
+  };
+  const today = toIsoDateOnly(new Date());
+
+  return {
+    addedUnit,
+    nextState: {
+      ...state,
+      stores: state.stores.map((s) =>
+        s.id === target.id
+          ? {
+              ...s,
+              businessUnits: [...s.businessUnits, addedUnit],
+              updatedAt: today,
+            }
+          : s,
+      ),
+    },
   };
 }

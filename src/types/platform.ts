@@ -11,7 +11,12 @@ export type DerivedLicenceStatus = 'Trial' | 'Active' | 'Expiring' | 'Expired' |
 
 export type ComplimentaryReason = 'demo' | 'internal' | 'partner';
 
-export type BusinessAccessScope = 'business_1' | 'business_2' | 'both';
+export type BusinessAccessScope =
+  | 'business_1'
+  | 'business_2'
+  | 'business_3'
+  | 'both'
+  | 'all';
 
 export type AddonId =
   | 'inventory_stock'
@@ -22,6 +27,7 @@ export type AddonId =
   | 'recipes_portions'
   | 'reports_analytics'
   | 'extra_users'
+  | 'extra_businesses'
   | 'money_flow'
   | 'partner_money_flow'
   | 'eway_bill'
@@ -89,7 +95,7 @@ export interface LicenceConfig {
 }
 
 export interface StoreBusinessUnit {
-  slot: 1 | 2;
+  slot: number;
   businessId: string;
   name: string;
   gstType: 'with_gst' | 'without_gst';
@@ -123,7 +129,8 @@ export interface StoreRecord {
   fieldPack: string;
   presetType: BusinessPresetType;
   isInternalCompanyStore?: boolean;
-  businessUnits: StoreBusinessUnit[]; // 1 or 2 business names (With/Without GST)
+  businessUnits: StoreBusinessUnit[]; // Default 1-2 business names; 3rd+ requires Super Admin paid add-on
+  extraBusinessLimit?: number; // Extra business names beyond default 2 (0 by default)
   enabledAddons: AddonId[];
   addOns: StoreAddOnRecord[];
   allowedBillingModes: BillingMode[];

@@ -135,6 +135,11 @@ import {
   isDesktopKeyboardDevice,
 } from './utils/desktopShortcuts';
 import {
+  BusinessBackupStateInput,
+  KsBusinessBackupPayload,
+  mergeRestoredBusinessSettings,
+} from './utils/databaseBackup';
+import {
   getEffectiveModulePermissions,
   isStoreAddOnWritable,
 } from './utils/addOnLogic';
@@ -782,6 +787,96 @@ export default function App() {
       if (msg) showToast(msg);
     },
     [activeBusinessId, showToast],
+  );
+
+  const getCurrentBusinessBackupInput = useCallback((): BusinessBackupStateInput | null => {
+    if (!activeStore) return null;
+    return {
+      store: activeStore,
+      businessId: activeBusinessId,
+      invoiceCounter: invoiceSeq,
+      settings: activeBusinessConfig,
+      items: managedProducts,
+      movements: stockMovements,
+      invoices: recentBills,
+      heldBills,
+      physicalCounts,
+      purchaseBills,
+      vendors: vendorRecords,
+      vendorLedger,
+      offlineOcrQueue,
+      customers: customerRecords,
+      customerLedger,
+      auditLogs,
+      moneyFlow: moneyFlowBucket,
+      partner: partnerBucket,
+    };
+  }, [
+    activeBusinessConfig,
+    activeBusinessId,
+    activeStore,
+    auditLogs,
+    customerLedger,
+    customerRecords,
+    heldBills,
+    invoiceSeq,
+    managedProducts,
+    moneyFlowBucket,
+    offlineOcrQueue,
+    partnerBucket,
+    physicalCounts,
+    purchaseBills,
+    recentBills,
+    stockMovements,
+    vendorLedger,
+    vendorRecords,
+  ]);
+
+  const handleApplyRestoredBackup = useCallback(
+    (payload: KsBusinessBackupPayload) => {
+      const bizId = activeBusinessId;
+      const d = payload.data;
+
+      ksBillingRepository.saveItems(bizId, d.items);
+      ksBillingRepository.saveMovements(bizId, d.movements);
+      ksBillingRepository.saveInvoices(bizId, d.invoices);
+      ksBillingRepository.saveHeldBills(bizId, d.heldBills);
+      ksBillingRepository.savePhysicalCounts(bizId, d.physicalCounts);
+      ksBillingRepository.savePurchaseBills(bizId, d.purchaseBills);
+      ksBillingRepository.saveVendors(bizId, d.vendors);
+      ksBillingRepository.saveVendorLedger(bizId, d.vendorLedger);
+      ksBillingRepository.saveOfflineOcrQueue(bizId, d.offlineOcrQueue);
+      ksBillingRepository.saveInvoiceCounter(bizId, d.invoiceCounter);
+
+      saveBusinessDirectoryBucket(bizId, {
+        customers: d.customers,
+        customerLedger: d.customerLedger,
+        auditLogs: d.auditLogs,
+      });
+
+      if (d.moneyFlow) {
+        saveMoneyFlowBucket(bizId, d.moneyFlow);
+        setMoneyFlowBucket(d.moneyFlow);
+      }
+      if (d.partner) {
+        savePartnerBucket(bizId, d.partner);
+        setPartnerBucket(d.partner);
+      }
+      if (d.settings) {
+        const nextSettings = mergeRestoredBusinessSettings(adminSettings, bizId, d.settings);
+        ksBillingRepository.saveAdminSettings(nextSettings);
+        setAdminSettings(nextSettings);
+      }
+
+      loadBusinessScopedData(bizId);
+      setCart([]);
+      setBillDiscount({ type: 'percent', value: 0 });
+      setBillNote('');
+      setSelectedCustomer(CASH_BILL_CUSTOMER);
+      setLastRemovedItem(null);
+      showToast(`Restored database backup for ${payload.businessName}.`);
+    },
+    [activeBusinessId, adminSettings, loadBusinessScopedData, showToast],
   );
 
   useEffect(() => {
@@ -2975,6 +3070,13 @@ export default function App() {
             setActiveView('billing');
           }}
           initialTab={adminInitialTab}
+          storeBusinessUnitCount={activeStore?.businessUnits.length ?? 1}
+          platformRole={effectiveShopRole}
+          getCurrentBackupInput={getCurrentBusinessBackupInput}
+          onApplyRestoredBackup={handleApplyRestoredBackup}
+          businessInvoices={recentBills}
+          businessPurchaseBills={purchaseBills}
+          businessItems={managedProducts}
         />
         <OfflineIndicator />
         {blockingStorageModal}
