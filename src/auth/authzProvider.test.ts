@@ -29,19 +29,22 @@ test('Phase 1 SECURITY FIX: unknown or unassigned emails get NO_ACTIVE_LICENCE (
 
 test('Phase 1: Super Admin supports 1 or 2 linked emails and routes to #/console', () => {
   const state = createInitialPlatformState(new Date('2026-12-16T00:00:00Z'));
-  state.superAdminEmails = ['ksbilling.owner@gmail.com', 'ksbilling.partner@gmail.com'];
+  assert.deepEqual(state.superAdminEmails, [
+    'spidergridsolutions@gmail.com',
+    'ksbilling.owner@gmail.com',
+  ]);
 
-  const first = resolveLoginForGoogleEmail('KSBILLING.OWNER@gmail.com', state);
-  const second = resolveLoginForGoogleEmail('ksbilling.partner@gmail.com', state);
-  assert.equal(first.authorized, true);
-  assert.equal(second.authorized, true);
-  if (first.authorized && second.authorized) {
-    assert.equal(first.session.role, 'super_admin');
-    assert.equal(second.session.role, 'super_admin');
-    assert.equal(getDefaultHashForRole(first.session.role), '#/console');
-    assert.equal(canAccessHashRoute(first.session, '#/console', state), true);
-    assert.equal(canAccessHashRoute(first.session, '#/app', state), true); // Console | Billing toggle
-    assert.equal(canAccessHashRoute(first.session, '#/owner', state), false);
+  const primary = resolveLoginForGoogleEmail('SPIDERGRIDSOLUTIONS@gmail.com', state);
+  const secondary = resolveLoginForGoogleEmail('KSBILLING.OWNER@gmail.com', state);
+  assert.equal(primary.authorized, true);
+  assert.equal(secondary.authorized, true);
+  if (primary.authorized && secondary.authorized) {
+    assert.equal(primary.session.role, 'super_admin');
+    assert.equal(secondary.session.role, 'super_admin');
+    assert.equal(getDefaultHashForRole(primary.session.role), '#/console');
+    assert.equal(canAccessHashRoute(primary.session, '#/console', state), true);
+    assert.equal(canAccessHashRoute(primary.session, '#/app', state), true); // Console | Billing toggle
+    assert.equal(canAccessHashRoute(primary.session, '#/owner', state), false);
   }
 });
 

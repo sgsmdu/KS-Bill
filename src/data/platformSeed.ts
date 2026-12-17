@@ -497,7 +497,7 @@ export function createInitialPlatformState(referenceDate: Date = new Date()): Pl
   trialUsed = recordTrialUsed(trialUsed, kovaiStore.ownerEmail, kovaiStore.ownerPhone);
 
   return {
-    superAdminEmails: ['ksbilling.owner@gmail.com'],
+    superAdminEmails: ['spidergridsolutions@gmail.com', 'ksbilling.owner@gmail.com'],
     stores: [
       internalStore,
       muruganEntStore,
