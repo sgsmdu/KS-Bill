@@ -1,0 +1,465 @@
+import React, { useMemo, useState } from 'react';
+import {
+  BarChart3,
+  Building2,
+  Eye,
+  Lock,
+  LogOut,
+  Package,
+  ReceiptText,
+  Store,
+} from 'lucide-react';
+import { ksBillingRepository } from '../../repositories/localBillingRepository';
+import { AuthSession, StoreRecord } from '../../types/platform';
+import { formatCurrency } from '../../utils/billing';
+import { buildOwnerMultiStoreSummary } from '../../utils/ownerReports';
+import { PrototypeLoginSwitcher } from '../auth/LoginScreen';
+
+interface OwnerDashboardProps {
+  session: AuthSession;
+  ownerStores: StoreRecord[];
+  onPrototypeLogin?: (email: string, displayName?: string) => void;
+  onSignOut: () => void;
+}
+
+export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
+  session,
+  ownerStores,
+  onPrototypeLogin,
+  onSignOut,
+}) => {
+  const summary = useMemo(
+    () =>
+      buildOwnerMultiStoreSummary(ownerStores, {
+        getInvoices: (bizId) => ksBillingRepository.listInvoices(bizId),
+        getItems: (bizId) => ksBillingRepository.listItems(bizId),
+      }),
+    [ownerStores],
+  );
+
+  const [selectedBusinessId, setSelectedBusinessId] = useState<string>(
+    () => summary.allBusinessReports[0]?.businessId ?? '',
+  );
+  const [drillTab, setDrillTab] = useState<'bills' | 'stock'>('bills');
+
+  const selectedBiz =
+    summary.allBusinessReports.find((b) => b.businessId === selectedBusinessId) ??
+    summary.allBusinessReports[0] ??
+    null;
+
+  return (
+    <div data-testid="owner-view-shell" className="min-h-screen flex flex-col bg-[#F6F7F9] text-slate-900">
+      <header className="sticky top-0 z-30 bg-white border-b border-slate-200">
+        <div className="max-w-[1600px] mx-auto px-3 sm:px-5 h-14 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center font-extrabold text-xs shrink-0">
+              KS
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h1 className="text-sm sm:text-base font-extrabold text-slate-900 truncate">
+                  Owner Multi-Store Reports
+                </h1>
+                <span
+                  data-testid="owner-readonly-badge"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-[10.5px] font-bold text-slate-700"
+                >
+                  <Lock className="w-3 h-3" aria-hidden="true" />
+                  <span>Read-Only</span>
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-500 font-mono truncate">
+                {session.displayName} ({session.email}) · {ownerStores.length} stores
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {onPrototypeLogin && (
+              <div className="hidden md:block">
+                <PrototypeLoginSwitcher
+                  currentEmail={session.email}
+                  onSelectEmail={onPrototypeLogin}
+                  compact
+                />
+              </div>
+            )}
+            <button
+              type="button"
+              data-testid="owner-signout-btn"
+              onClick={onSignOut}
+              className="h-8 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Sign out</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-1 max-w-[1600px] w-full mx-auto px-3 sm:px-5 py-4 space-y-5">
+        {/* Strictly Separated GST vs Non-GST Summary Cards (NEVER merged into one combined grand total) */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <section
+            data-testid="owner-with-gst-summary"
+            className="bg-white border border-emerald-200 rounded-xl p-4 space-y-3"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-sm font-extrabold text-emerald-950">
+                  With-GST Businesses Summary
+                </h2>
+                <p className="text-[11px] text-emerald-800">
+                  {summary.withGstGrandSummary.businessCount} GST business unit(s) · Kept strictly
+                  separate from Without-GST totals
+                </p>
+              </div>
+              <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10.5px] font-bold">
+                WITH GST
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+              <div className="rounded-lg bg-emerald-50/60 p-2.5">
+                <div className="text-[11px] text-emerald-800">Daily Sales</div>
+                <div className="font-mono font-extrabold text-sm text-emerald-950 mt-0.5">
+                  {formatCurrency(summary.withGstGrandSummary.dailySalesInr)}
+                </div>
+              </div>
+              <div className="rounded-lg bg-emerald-50/60 p-2.5">
+                <div className="text-[11px] text-emerald-800">Monthly Sales</div>
+                <div className="font-mono font-extrabold text-sm text-emerald-950 mt-0.5">
+                  {formatCurrency(summary.withGstGrandSummary.monthlySalesInr)}
+                </div>
+              </div>
+              <div className="rounded-lg bg-emerald-50/60 p-2.5">
+                <div className="text-[11px] text-emerald-800">GST Tax / Bills</div>
+                <div className="font-mono font-bold text-sm text-emerald-950 mt-0.5">
+                  {formatCurrency(summary.withGstGrandSummary.totalTaxInr)} ·{' '}
+                  {summary.withGstGrandSummary.confirmedBillCount}
+                </div>
+              </div>
+              <div className="rounded-lg bg-emerald-50/60 p-2.5">
+                <div className="text-[11px] text-emerald-800">Stock Value</div>
+                <div className="font-mono font-bold text-sm text-emerald-950 mt-0.5">
+                  {formatCurrency(summary.withGstGrandSummary.stockValueInr)}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section
+            data-testid="owner-without-gst-summary"
+            className="bg-white border border-slate-200 rounded-xl p-4 space-y-3"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-sm font-extrabold text-slate-900">
+                  Without-GST Businesses Summary
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  {summary.withoutGstGrandSummary.businessCount} Non-GST business unit(s) · Never
+                  merged with With-GST totals
+                </p>
+              </div>
+              <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[10.5px] font-bold">
+                WITHOUT GST
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+              <div className="rounded-lg bg-slate-50 p-2.5">
+                <div className="text-[11px] text-slate-600">Daily Sales</div>
+                <div className="font-mono font-extrabold text-sm text-slate-900 mt-0.5">
+                  {formatCurrency(summary.withoutGstGrandSummary.dailySalesInr)}
+                </div>
+              </div>
+              <div className="rounded-lg bg-slate-50 p-2.5">
+                <div className="text-[11px] text-slate-600">Monthly Sales</div>
+                <div className="font-mono font-extrabold text-sm text-slate-900 mt-0.5">
+                  {formatCurrency(summary.withoutGstGrandSummary.monthlySalesInr)}
+                </div>
+              </div>
+              <div className="rounded-lg bg-slate-50 p-2.5">
+                <div className="text-[11px] text-slate-600">Total Bills</div>
+                <div className="font-mono font-bold text-sm text-slate-900 mt-0.5">
+                  {summary.withoutGstGrandSummary.confirmedBillCount} bills
+                </div>
+              </div>
+              <div className="rounded-lg bg-slate-50 p-2.5">
+                <div className="text-[11px] text-slate-600">Stock Value</div>
+                <div className="font-mono font-bold text-sm text-slate-900 mt-0.5">
+                  {formatCurrency(summary.withoutGstGrandSummary.stockValueInr)}
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        {/* Store List */}
+        <section className="space-y-3">
+          <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+            <Store className="w-4 h-4 text-blue-700" aria-hidden="true" />
+            <span>Your Stores ({summary.stores.length})</span>
+          </h2>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {summary.stores.map((st) => (
+              <div
+                key={st.store.id}
+                className="bg-white border border-slate-200 rounded-xl p-4 space-y-3 text-xs"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-extrabold text-slate-900">
+                      {st.store.companyName}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {st.store.shopType} · {st.businessReports.length} business name(s)
+                    </div>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                      st.licenceStatus === 'Expired' || st.licenceStatus === 'Suspended'
+                        ? 'bg-rose-100 text-rose-800'
+                        : st.licenceStatus === 'Expiring'
+                          ? 'bg-amber-100 text-amber-900'
+                          : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    {st.licenceStatus}
+                    {st.daysLeft !== null ? ` · ${st.daysLeft}d left` : ''}
+                  </span>
+                </div>
+
+                <div className="space-y-2">
+                  {st.businessReports.map((biz) => (
+                    <div
+                      key={biz.businessId}
+                      className={`rounded-lg border p-2.5 flex flex-wrap items-center justify-between gap-2 ${
+                        selectedBiz?.businessId === biz.businessId
+                          ? 'border-blue-500 bg-blue-50/40'
+                          : 'border-slate-200 bg-slate-50/50'
+                      }`}
+                    >
+                      <div>
+                        <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                          <Building2 className="w-3.5 h-3.5 text-slate-500" />
+                          <span>{biz.businessName}</span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                              biz.gstType === 'with_gst'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {biz.gstType === 'with_gst' ? 'With GST' : 'Without GST'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-600 font-mono mt-0.5">
+                          Today {formatCurrency(biz.dailySalesInr)} · Month{' '}
+                          {formatCurrency(biz.monthlySalesInr)} · Stock{' '}
+                          {formatCurrency(biz.stockValueInr)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        data-testid={`owner-inspect-${biz.businessId}`}
+                        onClick={() => setSelectedBusinessId(biz.businessId)}
+                        className="h-7 px-2.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Eye className="w-3 h-3" />
+                        <span>View Report</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* Side-by-Side Comparison Table */}
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex items-center gap-2">
+            <BarChart3 className="w-4 h-4 text-blue-700" aria-hidden="true" />
+            <h2 className="text-sm font-bold text-slate-900">
+              Side-by-Side Business Name Comparison (Daily · Monthly · Payments · Stock)
+            </h2>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold text-slate-500">
+                  <th className="py-2.5 px-4">Store / Business Name</th>
+                  <th className="py-2.5 px-3">GST Type</th>
+                  <th className="py-2.5 px-3 text-right">Daily Sales</th>
+                  <th className="py-2.5 px-3 text-right">Monthly Sales</th>
+                  <th className="py-2.5 px-3 text-right">Cash / UPI / Card</th>
+                  <th className="py-2.5 px-3 text-right">Confirmed / Cancelled</th>
+                  <th className="py-2.5 px-4 text-right">Stock Value (Low)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {summary.allBusinessReports.map((biz) => (
+                  <tr
+                    key={biz.businessId}
+                    onClick={() => setSelectedBusinessId(biz.businessId)}
+                    className={`cursor-pointer ${
+                      selectedBiz?.businessId === biz.businessId
+                        ? 'bg-blue-50/60'
+                        : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <td className="py-2.5 px-4">
+                      <div className="font-bold text-slate-900">{biz.businessName}</div>
+                      <div className="text-[11px] text-slate-500">{biz.storeName}</div>
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10.5px] font-bold ${
+                          biz.gstType === 'with_gst'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {biz.gstType === 'with_gst' ? 'With GST' : 'Without GST'}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-bold">
+                      {formatCurrency(biz.dailySalesInr)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-bold">
+                      {formatCurrency(biz.monthlySalesInr)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono text-[11px]">
+                      {formatCurrency(biz.paymentsByMethod.Cash)} /{' '}
+                      {formatCurrency(biz.paymentsByMethod.UPI)} /{' '}
+                      {formatCurrency(biz.paymentsByMethod.Card)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono">
+                      {biz.confirmedBillCount} / {biz.cancelledBillCount}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono">
+                      {formatCurrency(biz.stockValueInr)} ({biz.lowOrOutStockCount} low)
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {/* Read-Only Drill-Down */}
+        {selectedBiz && (
+          <section
+            data-testid="owner-drilldown-panel"
+            className="bg-white border border-slate-200 rounded-xl overflow-hidden text-xs"
+          >
+            <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Read-Only Drill-Down · {selectedBiz.businessName} ({selectedBiz.storeName})
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Owner view cannot create, edit, or cancel bills.
+                </p>
+              </div>
+              <div className="inline-flex gap-1 p-0.5 rounded-lg bg-slate-200/70">
+                <button
+                  type="button"
+                  onClick={() => setDrillTab('bills')}
+                  className={`h-7 px-3 rounded-md font-semibold flex items-center gap-1 cursor-pointer ${
+                    drillTab === 'bills' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  <ReceiptText className="w-3.5 h-3.5" />
+                  <span>Bills ({selectedBiz.bills.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDrillTab('stock')}
+                  className={`h-7 px-3 rounded-md font-semibold flex items-center gap-1 cursor-pointer ${
+                    drillTab === 'stock' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  <Package className="w-3.5 h-3.5" />
+                  <span>Stock ({selectedBiz.items.length})</span>
+                </button>
+              </div>
+            </div>
+
+            {drillTab === 'bills' ? (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold text-slate-500">
+                      <th className="py-2 px-4">Invoice #</th>
+                      <th className="py-2 px-3">Date</th>
+                      <th className="py-2 px-3">Customer</th>
+                      <th className="py-2 px-3">Payment</th>
+                      <th className="py-2 px-3">Status</th>
+                      <th className="py-2 px-4 text-right">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {selectedBiz.bills.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-6 text-center text-slate-500">
+                          No bills recorded yet for this business unit.
+                        </td>
+                      </tr>
+                    ) : (
+                      selectedBiz.bills.map((bill) => (
+                        <tr key={bill.id || bill.invoiceNumber}>
+                          <td className="py-2 px-4 font-mono font-bold text-slate-900">
+                            {bill.invoiceNumber}
+                          </td>
+                          <td className="py-2 px-3 text-slate-600">{bill.createdAt}</td>
+                          <td className="py-2 px-3">{bill.customer.name}</td>
+                          <td className="py-2 px-3">{bill.paymentMethod}</td>
+                          <td className="py-2 px-3">{bill.status ?? 'Confirmed'}</td>
+                          <td className="py-2 px-4 text-right font-mono font-bold">
+                            {formatCurrency(bill.summary.grandTotal)}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold text-slate-500">
+                      <th className="py-2 px-4">Item</th>
+                      <th className="py-2 px-3">Category</th>
+                      <th className="py-2 px-3 text-right">Sale Price</th>
+                      <th className="py-2 px-3 text-right">Stock</th>
+                      <th className="py-2 px-4 text-right">Min Stock</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {selectedBiz.items.map((item) => (
+                      <tr key={item.id}>
+                        <td className="py-2 px-4 font-semibold text-slate-900">{item.name}</td>
+                        <td className="py-2 px-3 text-slate-600">{item.categoryId}</td>
+                        <td className="py-2 px-3 text-right font-mono">
+                          {formatCurrency(item.price)}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono font-bold">
+                          {item.stock} {item.unit}
+                        </td>
+                        <td className="py-2 px-4 text-right font-mono text-slate-500">
+                          {item.minStock}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        )}
+      </main>
+    </div>
+  );
+};

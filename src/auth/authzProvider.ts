@@ -1,0 +1,288 @@
+import {
+  AuthSession,
+  AuthzProvider,
+  HashRoute,
+  LoginResolution,
+  PlatformRole,
+  PlatformState,
+  StoreRecord,
+} from '../types/platform';
+import {
+  getAllowedBusinessIdsForUser,
+  isLicenceUsableForNewBills,
+  normalizeEmail,
+} from '../utils/licenceLogic';
+
+export const PROTOTYPE_LOGIN_ACCOUNTS: {
+  label: string;
+  roleLabel: string;
+  email: string;
+  description: string;
+}[] = [
+  {
+    label: 'Super Admin (KS Billing)',
+    roleLabel: 'super_admin',
+    email: 'ksbilling.owner@gmail.com',
+    description: 'Company Console (#/console) + Internal Billing toggle',
+  },
+  {
+    label: 'Multi-Store Owner (2 stores)',
+    roleLabel: 'owner',
+    email: 'murugan.owner@gmail.com',
+    description: 'Read-only Multi-Store Reports (#/owner)',
+  },
+  {
+    label: 'Shop Admin (Anitha)',
+    roleLabel: 'admin',
+    email: 'anitha.admin@gmail.com',
+    description: 'Sri Murugan Enterprises (#/app, both businesses)',
+  },
+  {
+    label: 'Shop Cashier (Karthik)',
+    roleLabel: 'cashier',
+    email: 'karthik.cashier@gmail.com',
+    description: 'Billing counter only (#/app, Business 1 only)',
+  },
+  {
+    label: 'Expired Store Admin (Selvam)',
+    roleLabel: 'admin (expired)',
+    email: 'maduraitraders@gmail.com',
+    description: 'Expired licence: view/export allowed, new bills blocked',
+  },
+  {
+    label: 'Unknown Gmail (Test Guard)',
+    roleLabel: 'unassigned',
+    email: 'stranger.unknown@gmail.com',
+    description: 'Must see "No active licence found" screen',
+  },
+];
+
+export function shouldShowPrototypeLogins(env: {
+  DEV?: boolean;
+  VITE_ENABLE_PROTOTYPE_LOGINS?: string;
+} = {}): boolean {
+  return Boolean(env.DEV) || env.VITE_ENABLE_PROTOTYPE_LOGINS === 'true';
+}
+
+export function getDefaultHashForRole(role: PlatformRole): HashRoute {
+  if (role === 'super_admin') return '#/console';
+  if (role === 'owner') return '#/owner';
+  return '#/app';
+}
+
+export function parseHashRoute(hash: string): HashRoute | null {
+  const cleaned = hash.trim().toLowerCase();
+  if (cleaned === '#/console' || cleaned.startsWith('#/console/')) return '#/console';
+  if (cleaned === '#/owner' || cleaned.startsWith('#/owner/')) return '#/owner';
+  if (cleaned === '#/app' || cleaned.startsWith('#/app/')) return '#/app';
+  return null;
+}
+
+export function getOwnerStoresForEmail(
+  email: string,
+  state: PlatformState,
+): StoreRecord[] {
+  const norm = normalizeEmail(email);
+  if (!norm) return [];
+  const directMatches = state.stores.filter(
+    (s) => !s.isInternalCompanyStore && normalizeEmail(s.ownerEmail) === norm,
+  );
+  if (directMatches.length === 0) return [];
+  const groupId = directMatches[0].ownerGroupId;
+  return state.stores.filter(
+    (s) =>
+      !s.isInternalCompanyStore &&
+      (normalizeEmail(s.ownerEmail) === norm || (groupId && s.ownerGroupId === groupId)),
+  );
+}
+
+/**
+ * Resolves a Google account email strictly against configured Super Admin emails,
+ * multi-store Owner groups (2+ stores), and active Store users.
+ *
+ * SECURITY: Unknown or unassigned emails NEVER fall back to any default/first account.
+ */
+export function resolveLoginForGoogleEmail(
+  email: string,
+  state: PlatformState,
+  options?: { displayName?: string; authSource?: 'google' | 'prototype' },
+): LoginResolution {
+  const norm = normalizeEmail(email || '');
+  const authSource = options?.authSource ?? 'google';
+
+  if (!norm || !norm.includes('@')) {
+    return {
+      authorized: false,
+      reason: 'NO_ACTIVE_LICENCE',
+      email: norm,
+      message: 'No active licence found. Contact KS Billing.',
+    };
+  }
+
+  // 1. Super Admin (1 or 2 linked Gmail IDs)
+  const isSuperAdmin = state.superAdminEmails.some((e) => normalizeEmail(e) === norm);
+  if (isSuperAdmin) {
+    const internalStore =
+      state.stores.find((s) => s.isInternalCompanyStore) ?? state.stores[0] ?? null;
+    return {
+      authorized: true,
+      session: {
+        email: norm,
+        displayName: options?.displayName?.trim() || 'KS Billing Super Admin',
+        role: 'super_admin',
+        authSource,
+        storeId: internalStore?.id ?? null,
+        allowedBusinessIds: internalStore
+          ? internalStore.businessUnits.map((b) => b.businessId)
+          : [],
+      },
+    };
+  }
+
+  // 2. Owner group with 2+ stores -> read-only Owner role (#/owner)
+  const ownerStores = getOwnerStoresForEmail(norm, state);
+  if (ownerStores.length >= 2) {
+    const ownerStoreIds = ownerStores.map((s) => s.id);
+    const allBizIds = ownerStores.flatMap((s) => s.businessUnits.map((b) => b.businessId));
+    return {
+      authorized: true,
+      session: {
+        email: norm,
+        displayName: options?.displayName?.trim() || ownerStores[0].ownerName || norm,
+        role: 'owner',
+        authSource,
+        storeId: ownerStores[0].id,
+        ownerGroupId: ownerStores[0].ownerGroupId,
+        ownerStoreIds,
+        allowedBusinessIds: allBizIds,
+      },
+    };
+  }
+
+  // 3. Explicit active Store User (Admin or Cashier)
+  for (const store of state.stores) {
+    if (store.isInternalCompanyStore) continue;
+    const matchedUser = store.users.find(
+      (u) => u.active && normalizeEmail(u.email) === norm,
+    );
+    if (matchedUser) {
+      return {
+        authorized: true,
+        session: {
+          email: norm,
+          displayName: options?.displayName?.trim() || matchedUser.name,
+          role: matchedUser.role,
+          authSource,
+          storeId: store.id,
+          storeUserId: matchedUser.id,
+          allowedBusinessIds: getAllowedBusinessIdsForUser(store, matchedUser),
+        },
+      };
+    }
+  }
+
+  // 4. Single-store owner (owns exactly 1 store and isn't disabled) -> Admin for their shop
+  if (ownerStores.length === 1) {
+    const singleStore = ownerStores[0];
+    return {
+      authorized: true,
+      session: {
+        email: norm,
+        displayName: options?.displayName?.trim() || singleStore.ownerName || norm,
+        role: 'admin',
+        authSource,
+        storeId: singleStore.id,
+        allowedBusinessIds: singleStore.businessUnits.map((b) => b.businessId),
+      },
+    };
+  }
+
+  // 5. Strict deny: NO fallback to any default store or owner
+  return {
+    authorized: false,
+    reason: 'NO_ACTIVE_LICENCE',
+    email: norm,
+    message: 'No active licence found. Contact KS Billing.',
+  };
+}
+
+export function canAccessHashRoute(
+  session: AuthSession | null,
+  route: HashRoute,
+  state: PlatformState,
+): boolean {
+  if (!session) return false;
+  if (route === '#/console') {
+    return session.role === 'super_admin';
+  }
+  if (route === '#/owner') {
+    if (session.role !== 'owner') return false;
+    const count = (session.ownerStoreIds ?? []).filter((id) =>
+      state.stores.some((s) => s.id === id && !s.isInternalCompanyStore),
+    ).length;
+    return count >= 2;
+  }
+  // #/app: admin, cashier, or super_admin (via Console | Billing toggle on internal store)
+  return (
+    session.role === 'admin' ||
+    session.role === 'cashier' ||
+    session.role === 'super_admin'
+  );
+}
+
+export class LocalAuthzProvider implements AuthzProvider {
+  resolveLoginForGoogleEmail(
+    email: string,
+    state: PlatformState,
+    options?: { displayName?: string; authSource?: 'google' | 'prototype' },
+  ): LoginResolution {
+    return resolveLoginForGoogleEmail(email, state, options);
+  }
+
+  canAccessRoute(
+    session: AuthSession | null,
+    route: HashRoute,
+    state: PlatformState,
+  ): boolean {
+    return canAccessHashRoute(session, route, state);
+  }
+
+  canPerformBillAction(
+    session: AuthSession | null,
+    action: 'create_bill' | 'cancel_reissue_bill' | 'view_reports' | 'edit_shop_settings',
+    store: StoreRecord | null,
+  ): { allowed: boolean; reason?: string } {
+    if (!session) {
+      return { allowed: false, reason: 'Not signed in.' };
+    }
+    if (session.role === 'owner') {
+      if (action === 'view_reports') return { allowed: true };
+      return { allowed: false, reason: 'Owner multi-store view is strictly read-only.' };
+    }
+    if (action === 'create_bill') {
+      if (store && !isLicenceUsableForNewBills(store.licence)) {
+        return {
+          allowed: false,
+          reason:
+            'Licence expired or suspended. Renew licence to save new bills. Existing data remains viewable and exportable.',
+        };
+      }
+      return { allowed: true };
+    }
+    if (action === 'cancel_reissue_bill') {
+      if (session.role !== 'admin' && session.role !== 'super_admin') {
+        return { allowed: false, reason: 'Only Admin can cancel and reissue a saved bill.' };
+      }
+      return { allowed: true };
+    }
+    if (action === 'view_reports' || action === 'edit_shop_settings') {
+      if (session.role === 'cashier') {
+        return { allowed: false, reason: 'Cashier access is restricted to the billing counter.' };
+      }
+      return { allowed: true };
+    }
+    return { allowed: false, reason: 'Unauthorized action.' };
+  }
+}
+
+export const authzProvider: AuthzProvider = new LocalAuthzProvider();

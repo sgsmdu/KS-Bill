@@ -2,23 +2,31 @@ import React from 'react';
 import {
   ArrowLeft,
   Building2,
-  Network,
+  LogOut,
   Package,
   Settings,
   ShieldCheck,
   Users,
 } from 'lucide-react';
 import { BusinessInvoiceConfig } from '../types/adminSettings';
-import { UserRole } from '../types/directory';
-import { ROLE_PERMISSIONS } from '../utils/directoryLogic';
+import { AddonId, PlatformRole } from '../types/platform';
+import {
+  ShopPlanBannerInfo,
+  ShopWorkspaceView,
+  getVisibleShopNavIds,
+} from '../utils/shopGating';
 
-export type WorkspaceView = 'billing' | 'products' | 'customers' | 'vendors' | 'hybrid' | 'admin';
+export type WorkspaceView = ShopWorkspaceView;
 
 interface WorkspaceShellProps {
   activeView: Exclude<WorkspaceView, 'billing' | 'admin'>;
-  userRole: UserRole;
-  onUserRoleChange: (role: UserRole) => void;
+  platformRole: PlatformRole;
+  actorEmail?: string;
+  enabledAddons: AddonId[];
+  planBanner?: ShopPlanBannerInfo;
   onNavigate: (view: WorkspaceView) => void;
+  onSwitchToConsole?: () => void;
+  onSignOut?: () => void;
   businesses?: BusinessInvoiceConfig[];
   activeBusinessId?: string;
   onSwitchBusiness?: (businessId: string) => void;
@@ -26,7 +34,7 @@ interface WorkspaceShellProps {
   children: React.ReactNode;
 }
 
-const NAV_ITEMS: {
+const ALL_NAV_ITEMS: {
   id: Exclude<WorkspaceView, 'billing'>;
   label: string;
   shortLabel: string;
@@ -55,15 +63,8 @@ const NAV_ITEMS: {
     icon: Building2,
   },
   {
-    id: 'hybrid',
-    label: 'Hybrid & Sync',
-    shortLabel: 'Sync',
-    testId: 'nav-hybrid',
-    icon: Network,
-  },
-  {
     id: 'admin',
-    label: 'Invoice & Device Settings',
+    label: 'Shop Settings',
     shortLabel: 'Settings',
     testId: 'nav-admin',
     icon: Settings,
@@ -72,15 +73,29 @@ const NAV_ITEMS: {
 
 export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
   activeView,
-  userRole,
-  onUserRoleChange,
+  platformRole,
+  enabledAddons,
+  planBanner,
   onNavigate,
+  onSwitchToConsole,
+  onSignOut,
   businesses,
   activeBusinessId,
   onSwitchBusiness,
   pendingItemsCount = 0,
   children,
 }) => {
+  const visibleIds = getVisibleShopNavIds(platformRole, enabledAddons);
+  const navItems = ALL_NAV_ITEMS.filter((item) => visibleIds.includes(item.id));
+
+  const badgeToneClass =
+    planBanner?.tone === 'rose'
+      ? 'bg-rose-50 text-rose-800 border-rose-200'
+      : planBanner?.tone === 'amber'
+        ? 'bg-amber-50 text-amber-900 border-amber-200'
+        : planBanner?.tone === 'blue'
+          ? 'bg-blue-50 text-blue-800 border-blue-200'
+          : 'bg-emerald-50 text-emerald-800 border-emerald-200';
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F7F9] text-slate-900 overflow-x-clip">
       <header className="sticky top-0 z-30 bg-white border-b border-slate-200">
@@ -115,7 +130,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
             aria-label="Management modules"
             className="hidden lg:flex items-center gap-0.5 xl:gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200/70"
           >
-            {NAV_ITEMS.map((item) => {
+            {navItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeView === item.id;
               return (
@@ -148,8 +163,40 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
             })}
           </nav>
 
-          {/* Right: Business Switcher + Active Role Selector */}
+          {/* Right: Super Admin Toggle + Plan Status + Business Switcher + Role + Sign out */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 min-w-0">
+            {platformRole === 'super_admin' && onSwitchToConsole && (
+              <div
+                data-testid="super-admin-mode-toggle"
+                className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 border border-slate-200 shrink-0"
+              >
+                <button
+                  type="button"
+                  data-testid="toggle-console-btn"
+                  onClick={onSwitchToConsole}
+                  className="h-7 px-2.5 rounded-md text-slate-600 hover:text-slate-900 text-xs font-semibold cursor-pointer"
+                >
+                  Console
+                </button>
+                <button
+                  type="button"
+                  data-testid="toggle-billing-active"
+                  className="h-7 px-2.5 rounded-md bg-slate-900 text-white text-xs font-bold cursor-default"
+                >
+                  Billing
+                </button>
+              </div>
+            )}
+
+            {planBanner && (
+              <span
+                data-testid="workspace-plan-badge"
+                className={`hidden md:inline-flex items-center h-8 px-2.5 rounded-lg border text-[11px] font-bold whitespace-nowrap ${badgeToneClass}`}
+              >
+                {planBanner.label}
+              </span>
+            )}
+
             {businesses && businesses.length > 0 && activeBusinessId && onSwitchBusiness && (
               <div className="flex items-center gap-1 h-8 sm:h-9 px-2 rounded-lg border border-blue-200 bg-blue-50/70 min-w-0">
                 <Building2 className="w-3.5 h-3.5 text-blue-700 shrink-0" aria-hidden="true" />
@@ -171,30 +218,30 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
 
             <div className="hidden sm:flex items-center gap-1.5 h-8 sm:h-9 px-2 sm:px-2.5 rounded-lg border border-slate-200 bg-slate-50">
               <ShieldCheck className="w-3.5 h-3.5 text-blue-700 shrink-0" aria-hidden="true" />
-              <label htmlFor="workspace-role-select" className="sr-only">
-                Active staff role
-              </label>
-              <select
-                id="workspace-role-select"
-                data-testid="role-selector"
-                value={userRole}
-                onChange={(e) => onUserRoleChange(e.target.value as UserRole)}
-                className="bg-transparent text-xs font-semibold text-slate-800 focus:outline-none cursor-pointer pr-1"
-              >
-                {(Object.keys(ROLE_PERMISSIONS) as UserRole[]).map((r) => (
-                  <option key={r} value={r}>
-                    {ROLE_PERMISSIONS[r].label}
-                  </option>
-                ))}
-              </select>
+              <span className="text-xs font-semibold text-slate-800 capitalize">
+                {platformRole.replace('_', ' ')}
+              </span>
             </div>
+
+            {onSignOut && (
+              <button
+                type="button"
+                onClick={onSignOut}
+                title="Sign out"
+                aria-label="Sign out"
+                className="h-8 sm:h-9 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden xl:inline">Sign out</span>
+              </button>
+            )}
           </div>
         </div>
 
         {/* Mobile / Tablet Module Bar */}
         <div className="lg:hidden border-t border-slate-100 bg-white px-2 py-1.5">
-          <div className="flex sm:grid sm:grid-cols-5 items-center gap-1.5 overflow-x-auto">
-            {NAV_ITEMS.map((item) => {
+          <div className="flex items-center gap-1.5 overflow-x-auto">
+            {navItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeView === item.id;
               return (

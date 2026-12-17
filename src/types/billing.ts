@@ -154,6 +154,9 @@ export interface CompletedBill {
   status?: CompletedBillStatus;
   cancelledAt?: string;
   cancellationReason?: string;
+  reissuedFromBillId?: string;
+  reissuedFromInvoiceNumber?: string;
+  reissuedToInvoiceNumber?: string;
   stockDeductedOn?: 'bill_save' | 'kot_confirm';
   negativeStockWarnings?: string[];
 }

@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Mic,
-  Network,
   ReceiptText,
   RotateCcw,
   ShoppingBag,
@@ -10,6 +9,12 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
+import {
+  authzProvider,
+  getDefaultHashForRole,
+  parseHashRoute,
+  shouldShowPrototypeLogins,
+} from './auth/authzProvider';
 import { BillingHeader, MobileModeSwitcher } from './components/BillingHeader';
 import { BillsDrawer } from './components/BillsDrawer';
 import { CartPanel } from './components/CartPanel';
@@ -19,26 +24,41 @@ import { MachineBillingView } from './components/MachineBillingView';
 import { NormalBillingView } from './components/NormalBillingView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ReceiptModal } from './components/ReceiptModal';
+import { ReissueBillModal } from './components/ReissueBillModal';
 import { ScanBillingView } from './components/ScanBillingView';
 import { StorageErrorModal } from './components/StorageErrorModal';
 import { TouchBillingView } from './components/TouchBillingView';
 import { WorkspaceShell, WorkspaceView } from './components/WorkspaceShell';
 import { AdminSettingsPanel } from './components/admin/AdminSettingsPanel';
+import { LoginScreen } from './components/auth/LoginScreen';
+import { CompanyConsole } from './components/console/CompanyConsole';
+import { OwnerDashboard } from './components/owner/OwnerDashboard';
 import { DirectoryModule } from './components/directory/DirectoryModule';
-import { HybridSyncWorkspace } from './components/hybrid/HybridSyncWorkspace';
 import { InventoryModule } from './components/inventory/InventoryModule';
 import { VoiceBillingModal } from './components/voice/VoiceBillingModal';
+import {
+  signInWithGoogle,
+  signOutFirebaseUser,
+  subscribeAuthUser,
+} from './lib/firebaseClient';
+import {
+  PROTOTYPE_SESSION_STORAGE_KEY,
+  appendBillAuditLog,
+  buildBusinessConfigsForStore,
+  loadBusinessDirectoryBucket,
+  loadPlatformState,
+  saveBusinessDirectoryBucket,
+  savePlatformState,
+} from './services/platformStore';
 import { AdminSettingsStore, AdminSettingsTab } from './types/adminSettings';
+import { PlatformState } from './types/platform';
 import {
   CASH_BILL_CUSTOMER,
   CATEGORIES,
   INITIAL_CUSTOMERS,
 } from './data/catalog';
 import {
-  createInitialAuditLogs,
   createInitialCustomerEstimates,
-  createInitialCustomerLedger,
-  createInitialCustomerRecords,
 } from './data/sampleModules';
 import { ksBillingRepository } from './repositories/localBillingRepository';
 import { StoragePersistenceError } from './repositories/types';
@@ -98,15 +118,17 @@ import {
   unlinkCustomerAndVendor,
 } from './utils/directoryLogic';
 import {
-  DesktopShortcutsMap,
   ShortcutActionId,
-  formatShortcutCombo,
   isDesktopKeyboardDevice,
-  isEditableElement,
-  loadDesktopShortcuts,
-  matchDesktopShortcutEvent,
-  saveDesktopShortcuts,
 } from './utils/desktopShortcuts';
+import {
+  canAccessShopView,
+  getAllowedBillingModesForStore,
+  getEffectiveFeatureFlagsForStore,
+  getShopPlanBannerInfo,
+  isInventoryReportsAllowed,
+  isVoiceBillingAllowed,
+} from './utils/shopGating';
 import {
   createInitialHybridState,
   deriveHybridStatus,
@@ -120,6 +142,7 @@ import {
   applyStockMovement,
   roundMoney,
 } from './utils/inventoryLogic';
+import { cancelAndReissueInvoiceAtomic } from './utils/cancelReissueLogic';
 import {
   InsufficientStockError,
   buildPhysicalStockCount,
@@ -161,6 +184,113 @@ function formatTodayDate(): string {
 }
 
 export default function App() {
+  // Platform Stores, Licences, Roles & Auth State
+  const [platformState, setPlatformState] = useState<PlatformState>(() => loadPlatformState());
+  const prototypeEnabled = shouldShowPrototypeLogins({
+    DEV: import.meta.env.DEV,
+    VITE_ENABLE_PROTOTYPE_LOGINS: import.meta.env.VITE_ENABLE_PROTOTYPE_LOGINS,
+  });
+
+  const [firebaseAuthEmail, setFirebaseAuthEmail] = useState<string | null>(null);
+  const [firebaseAuthName, setFirebaseAuthName] = useState<string | null>(null);
+  const [prototypeAuth, setPrototypeAuth] = useState<{
+    email: string;
+    displayName?: string;
+  } | null>(() => {
+    if (!prototypeEnabled || typeof window === 'undefined') return null;
+    try {
+      const raw = window.localStorage.getItem(PROTOTYPE_SESSION_STORAGE_KEY);
+      return raw ? (JSON.parse(raw) as { email: string; displayName?: string }) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [hashLocation, setHashLocation] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.hash : '',
+  );
+
+  useEffect(() => {
+    const unsub = subscribeAuthUser((u) => {
+      setFirebaseAuthEmail(u?.email ?? null);
+      setFirebaseAuthName(u?.displayName ?? null);
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onHashChange = () => setHashLocation(window.location.hash);
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  const updatePlatformState = useCallback((next: PlatformState) => {
+    setPlatformState(next);
+    savePlatformState(next);
+  }, []);
+
+  const activeLoginInput = useMemo(() => {
+    if (firebaseAuthEmail) {
+      return {
+        email: firebaseAuthEmail,
+        displayName: firebaseAuthName ?? undefined,
+        authSource: 'google' as const,
+      };
+    }
+    if (prototypeEnabled && prototypeAuth?.email) {
+      return {
+        email: prototypeAuth.email,
+        displayName: prototypeAuth.displayName,
+        authSource: 'prototype' as const,
+      };
+    }
+    return null;
+  }, [firebaseAuthEmail, firebaseAuthName, prototypeAuth, prototypeEnabled]);
+
+  const loginResolution = useMemo(() => {
+    if (!activeLoginInput) return null;
+    return authzProvider.resolveLoginForGoogleEmail(activeLoginInput.email, platformState, {
+      displayName: activeLoginInput.displayName,
+      authSource: activeLoginInput.authSource,
+    });
+  }, [activeLoginInput, platformState]);
+
+  const authSession = loginResolution?.authorized ? loginResolution.session : null;
+  const deniedResolution =
+    loginResolution && !loginResolution.authorized ? loginResolution : null;
+
+  const effectiveHashRoute = useMemo(() => {
+    if (!authSession) return null;
+    const requested = parseHashRoute(hashLocation);
+    const fallback = getDefaultHashForRole(authSession.role);
+    if (!requested) return fallback;
+    return authzProvider.canAccessRoute(authSession, requested, platformState)
+      ? requested
+      : fallback;
+  }, [authSession, hashLocation, platformState]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !effectiveHashRoute) return;
+    if (window.location.hash !== effectiveHashRoute) {
+      window.location.hash = effectiveHashRoute;
+      setHashLocation(effectiveHashRoute);
+    }
+  }, [effectiveHashRoute]);
+
+  const activeStore = useMemo(() => {
+    if (!authSession) return null;
+    if (authSession.role === 'super_admin') {
+      return (
+        platformState.stores.find((s) => s.isInternalCompanyStore) ??
+        platformState.stores[0] ??
+        null
+      );
+    }
+    return platformState.stores.find((s) => s.id === authSession.storeId) ?? null;
+  }, [authSession, platformState.stores]);
+
   // Default billing mode based on viewport width: Mobile & Tablet -> Touch, Desktop -> Normal
   const [mode, setMode] = useState<BillingMode>(() =>
     typeof window !== 'undefined' ? getDefaultBillingMode(window.innerWidth) : 'normal',
@@ -171,17 +301,47 @@ export default function App() {
     ksBillingRepository.getAdminSettings(),
   );
 
-  const activeBusinessConfig = useMemo(
-    () =>
-      adminSettings.businesses[adminSettings.activeBusinessId] ??
-      Object.values(adminSettings.businesses)[0],
-    [adminSettings],
-  );
-  const activeBusinessId = activeBusinessConfig.businessId;
+  const allowedBusinessIds = useMemo(() => {
+    if (!authSession || !activeStore) return Object.keys(adminSettings.businesses);
+    const storeBizIds = activeStore.businessUnits.map((b) => b.businessId);
+    const allowed = authSession.allowedBusinessIds.filter((id) => storeBizIds.includes(id));
+    return allowed.length > 0 ? allowed : storeBizIds;
+  }, [activeStore, adminSettings.businesses, authSession]);
+
   const businessList = useMemo(
-    () => Object.values(adminSettings.businesses),
-    [adminSettings.businesses],
+    () =>
+      allowedBusinessIds
+        .map((id) => adminSettings.businesses[id])
+        .filter((b): b is NonNullable<typeof b> => Boolean(b)),
+    [adminSettings.businesses, allowedBusinessIds],
   );
+
+  const activeBusinessConfig = useMemo(() => {
+    if (allowedBusinessIds.includes(adminSettings.activeBusinessId)) {
+      const matched = adminSettings.businesses[adminSettings.activeBusinessId];
+      if (matched) return matched;
+    }
+    return businessList[0] ?? Object.values(adminSettings.businesses)[0];
+  }, [adminSettings.activeBusinessId, adminSettings.businesses, allowedBusinessIds, businessList]);
+  const activeBusinessId = activeBusinessConfig.businessId;
+
+  const effectiveFeatureFlags = useMemo(
+    () => getEffectiveFeatureFlagsForStore(activeStore, activeBusinessConfig.featureFlags),
+    [activeBusinessConfig.featureFlags, activeStore],
+  );
+
+  const allowedBillingModes = useMemo(
+    () => getAllowedBillingModesForStore(activeStore),
+    [activeStore],
+  );
+
+  useEffect(() => {
+    if (!allowedBillingModes.includes(mode)) {
+      setMode(allowedBillingModes[0] ?? 'touch');
+    }
+  }, [allowedBillingModes, mode]);
+
+  const planBanner = useMemo(() => getShopPlanBannerInfo(activeStore), [activeStore]);
 
   // Module 1: Products, Stock Movements & Physical Stock Counts (strictly scoped by businessId via repository)
   const [managedProducts, setManagedProducts] = useState<ManagedProduct[]>(() =>
@@ -194,15 +354,15 @@ export default function App() {
     ksBillingRepository.listPhysicalCounts(activeBusinessConfig.businessId),
   );
 
-  // Module 2: Customer & Vendor Directory State (Vendors, Vendor Ledger, Purchase Bills & Offline OCR Queue strictly scoped by businessId via repository)
+  // Module 2: Customer & Vendor Directory State (strictly scoped per businessId so Name 1 never leaks to Name 2)
   const [customerRecords, setCustomerRecords] = useState<CustomerRecord[]>(
-    createInitialCustomerRecords,
+    () => loadBusinessDirectoryBucket(activeBusinessConfig.businessId).customers,
   );
   const [vendorRecords, setVendorRecords] = useState<VendorRecord[]>(() =>
     ksBillingRepository.listVendors(activeBusinessConfig.businessId),
   );
   const [customerLedger, setCustomerLedger] = useState<CustomerLedgerEntry[]>(
-    createInitialCustomerLedger,
+    () => loadBusinessDirectoryBucket(activeBusinessConfig.businessId).customerLedger,
   );
   const [customerEstimates] = useState<CustomerEstimate[]>(
     createInitialCustomerEstimates,
@@ -216,18 +376,15 @@ export default function App() {
   const [offlineOcrQueue, setOfflineOcrQueue] = useState<OfflineOcrQueueItem[]>(() =>
     ksBillingRepository.listOfflineOcrQueue(activeBusinessConfig.businessId),
   );
-  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(createInitialAuditLogs);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(
+    () => loadBusinessDirectoryBucket(activeBusinessConfig.businessId).auditLogs,
+  );
   const [pendingBarcodeForAdd, setPendingBarcodeForAdd] = useState<string | null>(null);
 
-  // RBAC role selector (preview Owner / Admin, Store Manager, Billing Staff permissions live)
-  const [userRole, setUserRole] = useState<UserRole>('admin');
+  // Derive staff permissions from authenticated session role
+  const userRole: UserRole = authSession?.role === 'cashier' ? 'cashier' : 'admin';
   const activePermissions = ROLE_PERMISSIONS[userRole];
-  const actorName =
-    userRole === 'admin'
-      ? 'Karthik S.'
-      : userRole === 'manager'
-        ? 'Anitha R.'
-        : 'Counter Staff';
+  const actorName = authSession?.displayName || activePermissions.label;
 
   // Active billing products ONLY show sellable active items (raw materials excluded; recipes carry canMakePortions)
   const activeBillingProducts: Product[] = useMemo(
@@ -273,32 +430,18 @@ export default function App() {
   const [storageError, setStorageError] = useState<StoragePersistenceError | null>(() =>
     ksBillingRepository.getLastStorageError(),
   );
-  const [adminInitialTab, setAdminInitialTab] = useState<AdminSettingsTab>('templates');
-  const [desktopShortcuts, setDesktopShortcuts] = useState<DesktopShortcutsMap>(() =>
-    loadDesktopShortcuts(),
-  );
-
-  const handleChangeDesktopShortcuts = useCallback((next: DesktopShortcutsMap) => {
-    setDesktopShortcuts(next);
-    saveDesktopShortcuts(next);
-  }, []);
-
-  const isMacPlatform = useMemo(
-    () =>
-      typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || ''),
-    [],
-  );
+  const [adminInitialTab, setAdminInitialTab] = useState<AdminSettingsTab>('printer');
 
   const desktopShortcutHints = useMemo<Partial<Record<ShortcutActionId, string>>>(() => {
     return {
-      focusSearch: formatShortcutCombo(desktopShortcuts.focusSearch, isMacPlatform),
-      openCustomer: formatShortcutCombo(desktopShortcuts.openCustomer, isMacPlatform),
-      holdBill: formatShortcutCombo(desktopShortcuts.holdBill, isMacPlatform),
-      openPayment: formatShortcutCombo(desktopShortcuts.openPayment, isMacPlatform),
-      openRecentHeld: formatShortcutCombo(desktopShortcuts.openRecentHeld, isMacPlatform),
-      cycleMode: formatShortcutCombo(desktopShortcuts.cycleMode, isMacPlatform),
+      focusSearch: 'Alt+S / /',
+      openCustomer: 'Alt+C',
+      holdBill: 'Alt+H',
+      openPayment: 'Alt+P',
+      openRecentHeld: 'Alt+R',
+      cycleMode: 'Alt+M',
     };
-  }, [desktopShortcuts, isMacPlatform]);
+  }, []);
 
   // Negative stock warning banner (shown visibly when restaurant/negative-stock-enabled sale pushes stock < 0)
   const [negativeStockBanner, setNegativeStockBanner] = useState<string[]>([]);
@@ -312,6 +455,7 @@ export default function App() {
   const [activeReceipt, setActiveReceipt] = useState<CompletedBill | null>(null);
   const [billsDrawerOpen, setBillsDrawerOpen] = useState(false);
   const [billsDrawerTab, setBillsDrawerTab] = useState<'held' | 'recent'>('held');
+  const [reissueTargetBill, setReissueTargetBill] = useState<CompletedBill | null>(null);
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -334,6 +478,10 @@ export default function App() {
     const vLedger = ksBillingRepository.listVendorLedger(targetBusinessId);
     const ocrQueue = ksBillingRepository.listOfflineOcrQueue(targetBusinessId);
     const counter = ksBillingRepository.getInvoiceCounter(targetBusinessId);
+    const dirBucket = loadBusinessDirectoryBucket(targetBusinessId);
+    setCustomerRecords(dirBucket.customers);
+    setCustomerLedger(dirBucket.customerLedger);
+    setAuditLogs(dirBucket.auditLogs);
     setManagedProducts(items);
     setStockMovements(movements);
     setRecentBills(invoices);
@@ -346,6 +494,37 @@ export default function App() {
     setInvoiceSeq(counter);
     setNegativeStockBanner([]);
   }, []);
+
+  // Keep adminSettings synchronized with activeStore's business units & fixed template
+  useEffect(() => {
+    if (!activeStore) return;
+    const syncedBusinesses = buildBusinessConfigsForStore(activeStore, adminSettings);
+    const targetBizId = allowedBusinessIds.includes(adminSettings.activeBusinessId)
+      ? adminSettings.activeBusinessId
+      : allowedBusinessIds[0];
+    if (
+      targetBizId &&
+      (targetBizId !== adminSettings.activeBusinessId ||
+        !adminSettings.businesses[targetBizId])
+    ) {
+      const nextStore: AdminSettingsStore = {
+        activeBusinessId: targetBizId,
+        businesses: syncedBusinesses,
+      };
+      ksBillingRepository.saveAdminSettings(nextStore);
+      setAdminSettings(nextStore);
+      loadBusinessScopedData(targetBizId);
+    }
+  }, [activeStore, adminSettings, allowedBusinessIds, loadBusinessScopedData]);
+
+  // Persist customerRecords, customerLedger, and auditLogs scoped per activeBusinessId
+  useEffect(() => {
+    saveBusinessDirectoryBucket(activeBusinessId, {
+      customers: customerRecords,
+      customerLedger,
+      auditLogs,
+    });
+  }, [activeBusinessId, auditLogs, customerLedger, customerRecords]);
 
   const reloadAllFromRepository = useCallback(() => {
     const nextAdmin = ksBillingRepository.getAdminSettings();
@@ -570,6 +749,10 @@ export default function App() {
   }, [showToast]);
 
   const handleHoldBill = useCallback(() => {
+    if (!planBanner.canCreateNewBills && cart.length > 0) {
+      showToast('Licence expired or suspended — renew to save new bills.');
+      return;
+    }
     if (cart.length === 0) {
       if (heldBills.length > 0) {
         setBillsDrawerTab('held');
@@ -609,6 +792,7 @@ export default function App() {
     billNote,
     cart,
     heldBills.length,
+    planBanner.canCreateNewBills,
     resetActiveBill,
     roundOffEnabled,
     selectedCustomer,
@@ -649,38 +833,44 @@ export default function App() {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (!isDesktopKeyboardDevice()) return;
-
-      const action = matchDesktopShortcutEvent({
-        event: e,
-        shortcuts: desktopShortcuts,
-        modalOpen: anyModalOpen,
-        isEditableTarget: isEditableElement(e.target),
-      });
-
-      if (!action) return;
-      e.preventDefault();
-
-      if (action === 'focusSearch') {
+      const isModifier = e.altKey || e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (!isModifier && e.key === '/' && !anyModalOpen && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
+        e.preventDefault();
+        if (allowedBillingModes.includes('normal')) {
+          setMode('normal');
+          window.setTimeout(() => {
+            normalSearchRef.current?.focus();
+            normalSearchRef.current?.select();
+          }, 30);
+        }
+        return;
+      }
+      if (!e.altKey || anyModalOpen) return;
+      if (key === 's' && allowedBillingModes.includes('normal')) {
+        e.preventDefault();
         setMode('normal');
-        window.setTimeout(() => {
-          const el = normalSearchRef.current;
-          if (el) {
-            el.focus();
-            el.select();
-          }
-        }, 30);
-      } else if (action === 'openCustomer') {
+        window.setTimeout(() => normalSearchRef.current?.focus(), 30);
+      } else if (key === 'c') {
+        e.preventDefault();
         setCustomerModalOpen(true);
-      } else if (action === 'holdBill') {
-        if (cart.length > 0) handleHoldBill();
-      } else if (action === 'openPayment') {
-        if (cart.length > 0) setCheckoutOpen(true);
-      } else if (action === 'openRecentHeld') {
+      } else if (key === 'h' && cart.length > 0) {
+        e.preventDefault();
+        handleHoldBill();
+      } else if (key === 'p' && cart.length > 0) {
+        e.preventDefault();
+        if (!planBanner.canCreateNewBills) {
+          showToast('Licence expired or suspended — renew to save new bills.');
+        } else {
+          setCheckoutOpen(true);
+        }
+      } else if (key === 'r') {
+        e.preventDefault();
         setBillsDrawerTab('recent');
         setBillsDrawerOpen(true);
-      } else if (action === 'cycleMode') {
-        const order: BillingMode[] = ['touch', 'machine', 'normal', 'scan'];
-        setMode((curr) => order[(order.indexOf(curr) + 1) % order.length]);
+      } else if (key === 'm' && allowedBillingModes.length > 1) {
+        e.preventDefault();
+        setMode((curr) => allowedBillingModes[(allowedBillingModes.indexOf(curr) + 1) % allowedBillingModes.length]);
       }
     };
 
@@ -689,13 +879,15 @@ export default function App() {
   }, [
     activeView,
     activeReceipt,
+    allowedBillingModes,
     billsDrawerOpen,
     cart.length,
     checkoutOpen,
     customerModalOpen,
-    desktopShortcuts,
     handleHoldBill,
     mobileCartOpen,
+    planBanner.canCreateNewBills,
+    showToast,
     storageError,
     voiceModalOpen,
   ]);
@@ -771,6 +963,13 @@ export default function App() {
   // Confirm Sales Invoice -> Atomic stock/recipe deduction via repository; Offline queues collision-proof bill safely
   const handleCompletePayment = useCallback(
     (paymentMethod: PaymentMethod, amountTendered: number) => {
+      if (!planBanner.canCreateNewBills) {
+        showToast(
+          'Licence expired or suspended — renew to save new bills. Existing data remains viewable and exportable.',
+        );
+        setCheckoutOpen(false);
+        return;
+      }
       const effectiveCustomer = selectedCustomer.name.trim()
         ? selectedCustomer
         : CASH_BILL_CUSTOMER;
@@ -918,7 +1117,7 @@ export default function App() {
                 credit: paidAmt,
                 paymentMode: paymentMethod,
                 status: 'Confirmed',
-                notes: `Settled at checkout (${paymentMethod})`,
+                notes: `Settled at checkout (${paymentMethod}) for ${invoiceNumber}`,
               }
             : null;
         setCustomerLedger((prev) =>
@@ -943,6 +1142,7 @@ export default function App() {
       invoiceNumber,
       managedProducts,
       mode,
+      planBanner.canCreateNewBills,
       recentBills,
       resetActiveBill,
       selectedCustomer,
@@ -984,6 +1184,74 @@ export default function App() {
       }
     },
     [activeBusinessId, actorName, showToast],
+  );
+
+  // Atomic Cancel + Reissue (Admin only; reason required; never reuses cancelled invoice number; logs before/after audit)
+  const handleConfirmReissueBill = useCallback(
+    (payload: {
+      originalBill: CompletedBill;
+      reason: string;
+      nextItems: CartItem[];
+      nextPaymentMethod: PaymentMethod;
+      nextAmountTendered: number;
+      nextNote: string;
+    }) => {
+      if (!authSession || !activeStore) return;
+      try {
+        const res = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+          const out = cancelAndReissueInvoiceAtomic({
+            session: authSession,
+            businessId: activeBusinessId,
+            storeId: activeStore.id,
+            originalBillId: payload.originalBill.id || payload.originalBill.invoiceNumber,
+            reason: payload.reason,
+            nextItems: payload.nextItems,
+            nextPaymentMethod: payload.nextPaymentMethod,
+            nextAmountTendered: payload.nextAmountTendered,
+            nextNote: payload.nextNote,
+            items: tx.getItems(),
+            movements: tx.getMovements(),
+            invoices: tx.getInvoices(),
+            currentInvoiceCounter: tx.getInvoiceCounter?.() ?? invoiceSeq,
+            featureFlags: effectiveFeatureFlags,
+            customerLedger,
+            syncStatus: hybridState.condition === 'LAN_ONLY' ? 'Pending Sync' : 'Synced',
+          });
+          tx.saveItems(out.items);
+          tx.saveMovements(out.movements);
+          tx.saveInvoices(out.invoices);
+          tx.saveInvoiceCounter?.(out.nextInvoiceCounter);
+          return out;
+        });
+
+        setManagedProducts(res.items);
+        setStockMovements(res.movements);
+        setRecentBills(res.invoices);
+        setInvoiceSeq(res.nextInvoiceCounter);
+        setCustomerLedger(res.customerLedger);
+        updatePlatformState(appendBillAuditLog(platformState, res.auditEntry));
+        setReissueTargetBill(null);
+        setBillsDrawerOpen(false);
+        setActiveReceipt(res.reissuedBill);
+        showToast(
+          `Cancelled ${res.cancelledBill.invoiceNumber} & reissued as ${res.reissuedBill.invoiceNumber}`,
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Unable to cancel and reissue bill');
+      }
+    },
+    [
+      activeBusinessId,
+      activeStore,
+      authSession,
+      customerLedger,
+      effectiveFeatureFlags,
+      hybridState.condition,
+      invoiceSeq,
+      platformState,
+      showToast,
+      updatePlatformState,
+    ],
   );
 
   // =========================================================================
@@ -1547,13 +1815,17 @@ export default function App() {
   );
 
   const handleVoiceOpenPayment = useCallback(() => {
+    if (!planBanner.canCreateNewBills) {
+      showToast('Licence expired or suspended — renew to save new bills.');
+      return;
+    }
     if (cart.length === 0) {
       showToast('Add items to the cart before opening payment');
       return;
     }
     setVoiceModalOpen(false);
     setCheckoutOpen(true);
-  }, [cart.length, showToast]);
+  }, [cart.length, planBanner.canCreateNewBills, showToast]);
 
   // =========================================================================
   // MODULE 1 HANDLERS: Products, CSV Import, Stock Movements, OCR Purchase
@@ -2343,33 +2615,184 @@ export default function App() {
       onRetry={() => ksBillingRepository.retryFailedPersistence()}
       onExportBackup={handleExportEmergencyBackup}
       onOpenStorageSettings={() => {
-        setAdminInitialTab('device');
+        setAdminInitialTab('printer');
         setActiveView('admin');
       }}
     />
   ) : null;
 
+  const handleGoogleLogin = useCallback(async () => {
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      const user = await signInWithGoogle();
+      setFirebaseAuthEmail(user.email);
+      setFirebaseAuthName(user.displayName);
+      setPrototypeAuth(null);
+      if (typeof window !== 'undefined') {
+        window.localStorage.removeItem(PROTOTYPE_SESSION_STORAGE_KEY);
+      }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Google sign-in failed.');
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
+
+  const handlePrototypeLogin = useCallback(
+    (email: string, displayName?: string) => {
+      if (!prototypeEnabled) return;
+      setAuthError(null);
+      const nextProto = { email: email.trim(), displayName };
+      setPrototypeAuth(nextProto);
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(PROTOTYPE_SESSION_STORAGE_KEY, JSON.stringify(nextProto));
+      }
+      const res = authzProvider.resolveLoginForGoogleEmail(email, platformState, {
+        displayName,
+        authSource: 'prototype',
+      });
+      if (res.authorized && typeof window !== 'undefined') {
+        const dest = getDefaultHashForRole(res.session.role);
+        window.location.hash = dest;
+        setHashLocation(dest);
+      }
+      setActiveView('billing');
+    },
+    [platformState, prototypeEnabled],
+  );
+
+  const handleSignOut = useCallback(async () => {
+    setPrototypeAuth(null);
+    setFirebaseAuthEmail(null);
+    setFirebaseAuthName(null);
+    setAuthError(null);
+    setActiveView('billing');
+    if (typeof window !== 'undefined') {
+      window.localStorage.removeItem(PROTOTYPE_SESSION_STORAGE_KEY);
+      window.location.hash = '';
+      setHashLocation('');
+    }
+    try {
+      await signOutFirebaseUser();
+    } catch {
+      // Ignore if Firebase auth is uninitialized in local prototype
+    }
+  }, []);
+
+  const navigateShopView = useCallback(
+    (nextView: WorkspaceView) => {
+      if (!authSession || !activeStore) return;
+      if (canAccessShopView(authSession.role, nextView, activeStore.enabledAddons)) {
+        setActiveView(nextView);
+      } else {
+        setActiveView('billing');
+        showToast('Access restricted for your role or store add-ons.');
+      }
+    },
+    [activeStore, authSession, showToast],
+  );
+
+  const safeShopView: WorkspaceView =
+    authSession &&
+    activeStore &&
+    canAccessShopView(authSession.role, activeView, activeStore.enabledAddons)
+      ? activeView
+      : 'billing';
+
+  const voiceAllowed = activeStore ? isVoiceBillingAllowed(activeStore.enabledAddons) : false;
+  const reportsAllowed =
+    authSession && activeStore
+      ? isInventoryReportsAllowed(authSession.role, activeStore.enabledAddons)
+      : false;
+
   // =========================================================================
-  // VIEW ROUTING (Preserves Billing state across all view switches)
+  // AUTH & ROLE ROUTE GUARDS (Zero flash of forbidden UI)
   // =========================================================================
-  if (activeView === 'admin') {
+  if (!authSession || deniedResolution) {
+    return (
+      <>
+        <LoginScreen
+          deniedResolution={deniedResolution}
+          authBusy={authBusy}
+          authError={authError}
+          onGoogleLogin={handleGoogleLogin}
+          onPrototypeLogin={handlePrototypeLogin}
+          onSignOut={handleSignOut}
+        />
+        {blockingStorageModal}
+      </>
+    );
+  }
+
+  if (effectiveHashRoute === '#/console') {
+    if (authSession.role !== 'super_admin') {
+      return null;
+    }
+    return (
+      <>
+        <CompanyConsole
+          session={authSession}
+          platformState={platformState}
+          adminSettings={adminSettings}
+          hybridState={hybridState}
+          onSetHybridCondition={handleSetHybridCondition}
+          onRunHybridSync={handleRunHybridSync}
+          onToggleDeviceAuth={handleToggleDeviceAuth}
+          onResolveConflict={handleResolveConflict}
+          onRunFailureScenario={handleRunFailureScenario}
+          onResetHybridDemo={handleResetHybridDemo}
+          onUpdatePlatformState={updatePlatformState}
+          onUpdateAdminSettings={handleSaveAdminSettings}
+          onSwitchToBilling={() => {
+            window.location.hash = '#/app';
+            setHashLocation('#/app');
+            setActiveView('billing');
+          }}
+          onPrototypeLogin={handlePrototypeLogin}
+          onSignOut={handleSignOut}
+        />
+        <OfflineIndicator />
+        {blockingStorageModal}
+      </>
+    );
+  }
+
+  if (effectiveHashRoute === '#/owner') {
+    if (authSession.role !== 'owner') {
+      return null;
+    }
+    const ownerStores = platformState.stores.filter((s) =>
+      (authSession.ownerStoreIds ?? []).includes(s.id),
+    );
+    return (
+      <>
+        <OwnerDashboard
+          session={authSession}
+          ownerStores={ownerStores}
+          onPrototypeLogin={prototypeEnabled ? handlePrototypeLogin : undefined}
+          onSignOut={handleSignOut}
+        />
+        <OfflineIndicator />
+        {blockingStorageModal}
+      </>
+    );
+  }
+
+  // =========================================================================
+  // SHOP APP VIEW ROUTING (#/app — Preserves Billing state across view switches)
+  // =========================================================================
+  if (safeShopView === 'admin') {
     return (
       <>
         <AdminSettingsPanel
-          store={adminSettings}
+          store={{ ...adminSettings, activeBusinessId }}
           onSaveStore={handleSaveAdminSettings}
           onBackToBilling={() => {
-            setAdminInitialTab('templates');
+            setAdminInitialTab('printer');
             setActiveView('billing');
           }}
-          hybridStatus={liveHybridStatus}
-          pendingSyncCount={pendingOfflineCount}
-          unresolvedConflictCount={unresolvedConflictCount}
-          onOpenHybridManager={() => setActiveView('hybrid')}
           initialTab={adminInitialTab}
-          onBackupImported={reloadAllFromRepository}
-          desktopShortcuts={desktopShortcuts}
-          onChangeDesktopShortcuts={handleChangeDesktopShortcuts}
         />
         <OfflineIndicator />
         {blockingStorageModal}
@@ -2378,27 +2801,37 @@ export default function App() {
   }
 
   if (
-    activeView === 'products' ||
-    activeView === 'customers' ||
-    activeView === 'vendors' ||
-    activeView === 'hybrid'
+    safeShopView === 'products' ||
+    safeShopView === 'customers' ||
+    safeShopView === 'vendors'
   ) {
     return (
       <>
         <WorkspaceShell
-          activeView={activeView}
-          userRole={userRole}
-          onUserRoleChange={setUserRole}
-          onNavigate={(view) => setActiveView(view)}
+          activeView={safeShopView}
+          platformRole={authSession.role}
+          actorEmail={authSession.email}
+          enabledAddons={activeStore?.enabledAddons ?? []}
+          planBanner={planBanner}
+          onNavigate={navigateShopView}
+          onSwitchToConsole={
+            authSession.role === 'super_admin'
+              ? () => {
+                  window.location.hash = '#/console';
+                  setHashLocation('#/console');
+                }
+              : undefined
+          }
+          onSignOut={handleSignOut}
           businesses={businessList}
           activeBusinessId={activeBusinessId}
           onSwitchBusiness={handleSwitchBusiness}
           pendingItemsCount={pendingItemsCount}
         >
-          {activeView === 'products' && (
+          {safeShopView === 'products' && (
             <InventoryModule
               businessId={activeBusinessId}
-              featureFlags={activeBusinessConfig.featureFlags}
+              featureFlags={effectiveFeatureFlags}
               products={managedProducts}
               movements={stockMovements}
               invoices={recentBills}
@@ -2411,6 +2844,8 @@ export default function App() {
               onClearPrefillBarcode={() => setPendingBarcodeForAdd(null)}
               permissions={activePermissions}
               actorName={actorName}
+              canViewReports={reportsAllowed}
+              canUsePurchaseOcr={Boolean(activeStore?.enabledAddons.includes('purchase_ocr'))}
               onSaveProduct={handleSaveProduct}
               onImportProducts={handleImportProducts}
               onToggleProductStatus={handleToggleProductStatus}
@@ -2428,7 +2863,7 @@ export default function App() {
             />
           )}
 
-          {activeView === 'customers' && (
+          {safeShopView === 'customers' && (
             <DirectoryModule
               key="customers-directory"
               role="customer"
@@ -2454,7 +2889,7 @@ export default function App() {
             />
           )}
 
-          {activeView === 'vendors' && (
+          {safeShopView === 'vendors' && (
             <DirectoryModule
               key="vendors-directory"
               role="vendor"
@@ -2477,19 +2912,6 @@ export default function App() {
               onOpenOppositeProfile={handleOpenOppositeProfile}
               onRecordPayment={handleRecordPayment}
               onUpdateNotes={handleUpdateNotes}
-            />
-          )}
-
-          {activeView === 'hybrid' && (
-            <HybridSyncWorkspace
-              hybridState={hybridState}
-              permissions={activePermissions}
-              onSetCondition={handleSetHybridCondition}
-              onRunSync={handleRunHybridSync}
-              onToggleDeviceAuth={handleToggleDeviceAuth}
-              onResolveConflict={handleResolveConflict}
-              onRunFailureScenario={handleRunFailureScenario}
-              onResetHybridDemo={handleResetHybridDemo}
             />
           )}
         </WorkspaceShell>
@@ -2518,20 +2940,47 @@ export default function App() {
           ? 'bg-blue-50 border-blue-200 text-blue-900'
           : 'bg-white border-slate-200 text-slate-800';
 
+  const handleAttemptOpenCheckout = () => {
+    if (!planBanner.canCreateNewBills) {
+      showToast(
+        `Licence ${planBanner.status} — Renew to save new bills. Old bills & reports remain viewable and exportable.`,
+      );
+      return;
+    }
+    setCheckoutOpen(true);
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F7F9] text-slate-900">
       <BillingHeader
         mode={mode}
         onModeChange={(nextMode) => setMode(nextMode)}
+        allowedModes={allowedBillingModes}
+        platformRole={authSession.role}
+        enabledAddons={activeStore?.enabledAddons ?? []}
+        planBanner={planBanner}
+        onSwitchToConsole={
+          authSession.role === 'super_admin'
+            ? () => {
+                window.location.hash = '#/console';
+                setHashLocation('#/console');
+              }
+            : undefined
+        }
+        onSignOut={handleSignOut}
+        prototypeEmail={authSession.email}
+        onPrototypeLogin={prototypeEnabled ? handlePrototypeLogin : undefined}
         customer={selectedCustomer}
         onOpenCustomerModal={() => setCustomerModalOpen(true)}
         heldCount={heldBills.length}
         recentCount={recentBills.length}
         onHoldCurrentBill={handleHoldBill}
         onOpenBillsDrawer={handleOpenBillsDrawer}
-        onOpenAdminSettings={() => setActiveView('admin')}
-        onOpenWorkspace={(view) => setActiveView(view)}
-        onOpenVoiceBilling={() => setVoiceModalOpen(true)}
+        onOpenAdminSettings={() => navigateShopView('admin')}
+        onOpenWorkspace={navigateShopView}
+        onOpenVoiceBilling={() => {
+          if (voiceAllowed) setVoiceModalOpen(true);
+        }}
         businesses={businessList}
         activeBusinessId={activeBusinessId}
         onSwitchBusiness={handleSwitchBusiness}
@@ -2541,7 +2990,35 @@ export default function App() {
 
       {/* Main Responsive Billing Workspace */}
       <main className="flex-1 max-w-[1600px] w-full mx-auto px-2 sm:px-5 py-2 sm:py-3.5 pb-16 lg:pb-4">
-        <MobileModeSwitcher mode={mode} onModeChange={(nextMode) => setMode(nextMode)} />
+        <MobileModeSwitcher
+          mode={mode}
+          onModeChange={(nextMode) => setMode(nextMode)}
+          allowedModes={allowedBillingModes}
+        />
+
+        {!planBanner.canCreateNewBills && (
+          <div
+            role="alert"
+            data-testid="expired-licence-banner"
+            className="mb-2.5 px-3.5 py-2.5 rounded-xl border border-rose-300 bg-rose-50 text-rose-950 flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" aria-hidden="true" />
+              <span>
+                <strong>Licence {planBanner.status}:</strong> Saving new bills is blocked for{' '}
+                <strong>{activeStore?.companyName}</strong> (affects all business names). Existing
+                bills, receipts, stock, and reports remain viewable and exportable.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleOpenBillsDrawer('recent')}
+              className="h-7 px-2.5 rounded-lg border border-rose-300 bg-white hover:bg-rose-100 text-rose-900 font-bold cursor-pointer"
+            >
+              View &amp; Export Recent Bills
+            </button>
+          </div>
+        )}
 
         {negativeStockBanner.length > 0 && (
           <div
@@ -2569,22 +3046,18 @@ export default function App() {
           </div>
         )}
 
-        {/* Compact Non-Sticky Hybrid Status & Voice Quick Strip */}
+        {/* Compact Non-Sticky Hybrid Status & Voice Quick Strip (read-only status in shop app) */}
         <div
           className={`mb-2.5 px-2.5 sm:px-3 py-1.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${hybridBannerTone}`}
         >
-          <button
-            type="button"
+          <div
             data-testid="billing-hybrid-status-btn"
-            onClick={() => setActiveView('hybrid')}
-            className="flex items-center gap-2 min-w-0 text-left hover:opacity-85 cursor-pointer"
+            className="flex items-center gap-2 min-w-0 text-left"
           >
             {liveHybridStatus === 'CONFLICT NEEDS REVIEW' ? (
               <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0" aria-hidden="true" />
             ) : liveHybridStatus === 'OFFLINE' || liveHybridStatus === 'PENDING SYNC' ? (
               <WifiOff className="w-3.5 h-3.5 text-amber-700 shrink-0" aria-hidden="true" />
-            ) : liveHybridStatus === 'LOCAL SERVER CONNECTED' ? (
-              <Network className="w-3.5 h-3.5 text-blue-700 shrink-0" aria-hidden="true" />
             ) : (
               <Wifi className="w-3.5 h-3.5 text-emerald-600 shrink-0" aria-hidden="true" />
             )}
@@ -2600,25 +3073,27 @@ export default function App() {
                 : hybridState.condition === 'LAN_ONLY'
                   ? `Main PC LAN server active · Cloud sync queued (${hybridState.cloudSyncPendingCount})`
                   : unresolvedConflictCount > 0
-                    ? `${unresolvedConflictCount} sync conflict(s) require Admin review`
+                    ? `${unresolvedConflictCount} sync conflict(s) require Console review`
                     : `Main PC Server (${currentHybridDevice?.deviceCode ?? 'POS2'}) · Live shared stock`}
             </span>
-          </button>
-
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              data-testid="billing-voice-cta"
-              onClick={() => setVoiceModalOpen(true)}
-              className="h-7 px-2.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-            >
-              <Mic className="w-3 h-3" aria-hidden="true" />
-              <span>Voice Billing</span>
-              <span className="hidden md:inline text-blue-100 font-normal">
-                · Tamil / EN / Tanglish
-              </span>
-            </button>
           </div>
+
+          {voiceAllowed && (
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-testid="billing-voice-cta"
+                onClick={() => setVoiceModalOpen(true)}
+                className="h-7 px-2.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Mic className="w-3 h-3" aria-hidden="true" />
+                <span>Voice Billing</span>
+                <span className="hidden md:inline text-blue-100 font-normal">
+                  · Tamil / EN / Tanglish
+                </span>
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
@@ -2644,11 +3119,11 @@ export default function App() {
                 cart={cart}
                 taxEnabled={taxEnabled}
                 outOfStockBehavior={
-                  activeBusinessConfig.featureFlags.outOfStockBehavior ??
-                  (activeBusinessConfig.featureFlags.allowNegativeStock ? 'warn' : 'block')
+                  effectiveFeatureFlags.outOfStockBehavior ??
+                  (effectiveFeatureFlags.allowNegativeStock ? 'warn' : 'block')
                 }
                 instantExactAdd={Boolean(
-                  activeBusinessConfig.featureFlags.normalBillingInstantExactAdd,
+                  effectiveFeatureFlags.normalBillingInstantExactAdd,
                 )}
                 searchShortcutHint={desktopShortcutHints.focusSearch}
                 onAddProduct={handleAddProduct}
@@ -2676,8 +3151,12 @@ export default function App() {
                 products={activeBillingProducts}
                 onAddProduct={handleAddProduct}
                 onAddUnknownBarcodeProduct={(barcode) => {
-                  setPendingBarcodeForAdd(barcode);
-                  setActiveView('products');
+                  if (canAccessShopView(authSession.role, 'products', activeStore?.enabledAddons ?? [])) {
+                    setPendingBarcodeForAdd(barcode);
+                    setActiveView('products');
+                  } else {
+                    showToast('Product management is not enabled for your role/store.');
+                  }
                 }}
               />
             )}
@@ -2703,7 +3182,7 @@ export default function App() {
               onOpenCustomerModal={() => setCustomerModalOpen(true)}
               onClearCart={handleClearCart}
               onHoldBill={handleHoldBill}
-              onOpenCheckout={() => setCheckoutOpen(true)}
+              onOpenCheckout={handleAttemptOpenCheckout}
               shortcutHints={desktopShortcutHints}
             />
           </div>
@@ -2749,7 +3228,7 @@ export default function App() {
             <button
               type="button"
               disabled={cart.length === 0}
-              onClick={() => setCheckoutOpen(true)}
+              onClick={handleAttemptOpenCheckout}
               className="h-9 px-3.5 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer"
             >
               <ReceiptText className="w-3.5 h-3.5" aria-hidden="true" />
@@ -2786,7 +3265,7 @@ export default function App() {
               onOpenCustomerModal={() => setCustomerModalOpen(true)}
               onClearCart={handleClearCart}
               onHoldBill={handleHoldBill}
-              onOpenCheckout={() => setCheckoutOpen(true)}
+              onOpenCheckout={handleAttemptOpenCheckout}
               onCloseMobileSheet={() => setMobileCartOpen(false)}
             />
           </div>
@@ -2864,32 +3343,52 @@ export default function App() {
           setBillsDrawerOpen(false);
           setActiveReceipt(bill);
         }}
-        onCancelOrReturnBill={handleCancelOrReturnBill}
+        onCancelOrReturnBill={
+          authSession.role === 'admin' || authSession.role === 'super_admin'
+            ? handleCancelOrReturnBill
+            : undefined
+        }
+        onReissueBill={
+          authSession.role === 'admin' || authSession.role === 'super_admin'
+            ? (bill) => {
+                setBillsDrawerOpen(false);
+                setReissueTargetBill(bill);
+              }
+            : undefined
+        }
         onClose={() => setBillsDrawerOpen(false)}
       />
 
-      <VoiceBillingModal
-        isOpen={voiceModalOpen}
-        businessId={activeBusinessId}
-        products={activeBillingProducts}
-        customers={billingCustomers}
-        cart={cart}
-        summary={summary}
-        hybridCondition={hybridState.condition}
-        voiceGeminiFallbackEnabled={activeBusinessConfig.featureFlags.voiceGeminiFallbackEnabled}
-        webSpeechMicEnabled={Boolean(activeBusinessConfig.featureFlags.webSpeechMicEnabled)}
-        onAddItemsToCart={handleVoiceAddItems}
-        onSetCartItemQty={(productId, qty) => handleUpdateQty(productId, qty)}
-        onRemoveCartItem={(productId) => handleRemoveItem(productId)}
-        onRemoveLastCartItem={handleVoiceRemoveLastItem}
-        onSelectCustomer={handleVoiceSelectCustomer}
-        onHoldBill={() => {
-          setVoiceModalOpen(false);
-          handleHoldBill();
-        }}
-        onOpenPaymentScreen={handleVoiceOpenPayment}
-        onClose={() => setVoiceModalOpen(false)}
+      <ReissueBillModal
+        bill={reissueTargetBill}
+        onClose={() => setReissueTargetBill(null)}
+        onConfirmReissue={handleConfirmReissueBill}
       />
+
+      {voiceAllowed && (
+        <VoiceBillingModal
+          isOpen={voiceModalOpen}
+          businessId={activeBusinessId}
+          products={activeBillingProducts}
+          customers={billingCustomers}
+          cart={cart}
+          summary={summary}
+          hybridCondition={hybridState.condition}
+          voiceGeminiFallbackEnabled={effectiveFeatureFlags.voiceGeminiFallbackEnabled}
+          webSpeechMicEnabled={Boolean(effectiveFeatureFlags.webSpeechMicEnabled)}
+          onAddItemsToCart={handleVoiceAddItems}
+          onSetCartItemQty={(productId, qty) => handleUpdateQty(productId, qty)}
+          onRemoveCartItem={(productId) => handleRemoveItem(productId)}
+          onRemoveLastCartItem={handleVoiceRemoveLastItem}
+          onSelectCustomer={handleVoiceSelectCustomer}
+          onHoldBill={() => {
+            setVoiceModalOpen(false);
+            handleHoldBill();
+          }}
+          onOpenPaymentScreen={handleVoiceOpenPayment}
+          onClose={() => setVoiceModalOpen(false)}
+        />
+      )}
 
       {blockingStorageModal}
     </div>

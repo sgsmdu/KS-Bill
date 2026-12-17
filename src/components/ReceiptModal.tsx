@@ -132,6 +132,9 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
             <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
             <h2 id="receipt-modal-title" className="text-xs sm:text-sm font-bold truncate">
               Bill Completed · {bill.invoiceNumber}
+              {bill.reissuedFromInvoiceNumber
+                ? ` · Reissued from #${bill.reissuedFromInvoiceNumber}`
+                : ''}
             </h2>
           </div>
 

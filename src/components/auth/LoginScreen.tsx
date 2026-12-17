@@ -1,0 +1,258 @@
+import React, { useState } from 'react';
+import {
+  AlertTriangle,
+  KeyRound,
+  LogIn,
+  LogOut,
+  ShieldCheck,
+  Store,
+} from 'lucide-react';
+import {
+  PROTOTYPE_LOGIN_ACCOUNTS,
+  shouldShowPrototypeLogins,
+} from '../../auth/authzProvider';
+import { AuthSession, LoginResolution } from '../../types/platform';
+
+interface PrototypeLoginSwitcherProps {
+  currentEmail?: string | null;
+  onSelectEmail: (email: string, displayName?: string) => void;
+  compact?: boolean;
+}
+
+export const PrototypeLoginSwitcher: React.FC<PrototypeLoginSwitcherProps> = ({
+  currentEmail,
+  onSelectEmail,
+  compact = false,
+}) => {
+  const enabled = shouldShowPrototypeLogins({
+    DEV: import.meta.env.DEV,
+    VITE_ENABLE_PROTOTYPE_LOGINS: import.meta.env.VITE_ENABLE_PROTOTYPE_LOGINS,
+  });
+  if (!enabled) return null;
+
+  if (compact) {
+    return (
+      <div
+        data-testid="prototype-login-switcher"
+        className="flex items-center gap-1.5 h-8 px-2 rounded-lg border border-amber-300 bg-amber-50/90"
+      >
+        <KeyRound className="w-3.5 h-3.5 text-amber-700 shrink-0" aria-hidden="true" />
+        <label htmlFor="prototype-login-select" className="sr-only">
+          Prototype login switcher
+        </label>
+        <select
+          id="prototype-login-select"
+          data-testid="prototype-login-select"
+          value={currentEmail ?? ''}
+          onChange={(e) => {
+            if (e.target.value) {
+              const found = PROTOTYPE_LOGIN_ACCOUNTS.find((a) => a.email === e.target.value);
+              onSelectEmail(e.target.value, found?.label);
+            }
+          }}
+          className="bg-transparent text-[11px] font-semibold text-amber-950 focus:outline-none cursor-pointer max-w-[165px] truncate"
+        >
+          {PROTOTYPE_LOGIN_ACCOUNTS.map((acc) => (
+            <option key={acc.email} value={acc.email}>
+              {acc.label}
+            </option>
+          ))}
+        </select>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-testid="prototype-login-switcher"
+      className="rounded-xl border border-amber-200 bg-amber-50/80 p-4 space-y-2.5"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
+          <KeyRound className="w-4 h-4 text-amber-700" aria-hidden="true" />
+          <span>Prototype Quick Logins (DEV / Testing Only)</span>
+        </div>
+        <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-amber-200/70 text-amber-950">
+          Prototype
+        </span>
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        {PROTOTYPE_LOGIN_ACCOUNTS.map((acc) => (
+          <button
+            key={acc.email}
+            type="button"
+            data-testid={`proto-login-${acc.roleLabel.replace(/[^a-z0-9]/gi, '_')}`}
+            onClick={() => onSelectEmail(acc.email, acc.label)}
+            className="text-left p-2.5 rounded-lg border border-amber-200/80 bg-white hover:border-blue-400 hover:bg-blue-50/40 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-900">{acc.label}</span>
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">
+                {acc.roleLabel}
+              </span>
+            </div>
+            <div className="text-[11px] font-mono text-blue-700 mt-0.5 truncate">{acc.email}</div>
+            <div className="text-[10.5px] text-slate-500 mt-0.5">{acc.description}</div>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+interface LoginScreenProps {
+  deniedResolution: Extract<LoginResolution, { authorized: false }> | null;
+  authBusy: boolean;
+  authError: string | null;
+  onGoogleLogin: () => void;
+  onPrototypeLogin: (email: string, displayName?: string) => void;
+  onSignOut: () => void;
+}
+
+export const LoginScreen: React.FC<LoginScreenProps> = ({
+  deniedResolution,
+  authBusy,
+  authError,
+  onGoogleLogin,
+  onPrototypeLogin,
+  onSignOut,
+}) => {
+  const [manualEmail, setManualEmail] = useState('');
+  const showPrototype = shouldShowPrototypeLogins({
+    DEV: import.meta.env.DEV,
+    VITE_ENABLE_PROTOTYPE_LOGINS: import.meta.env.VITE_ENABLE_PROTOTYPE_LOGINS,
+  });
+
+  if (deniedResolution) {
+    return (
+      <div
+        data-testid="no-active-licence-screen"
+        className="min-h-screen bg-[#F6F7F9] flex items-center justify-center p-4"
+      >
+        <div className="w-full max-w-md bg-white border border-rose-200 rounded-2xl shadow-lg p-6 space-y-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-5 h-5" aria-hidden="true" />
+            </div>
+            <div>
+              <h1 className="text-base font-bold text-slate-900">
+                No active licence found. Contact KS Billing
+              </h1>
+              <p className="text-xs text-slate-600 mt-1">
+                Signed-in Google account{' '}
+                <span className="font-mono font-semibold text-slate-900">
+                  {deniedResolution.email || '(no email)'}
+                </span>{' '}
+                is not linked to any active store licence or KS Billing role.
+              </p>
+            </div>
+          </div>
+
+          <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs text-slate-600">
+            Ask the KS Billing team to add your Gmail ID under your store&apos;s users or create a
+            store licence in the Company Console.
+          </div>
+
+          <button
+            type="button"
+            data-testid="no-licence-signout-btn"
+            onClick={onSignOut}
+            className="w-full h-10 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <LogOut className="w-4 h-4" aria-hidden="true" />
+            <span>Sign out</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-testid="login-screen"
+      className="min-h-screen bg-[#F6F7F9] flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden">
+        <div className="p-6 sm:p-8 border-b border-slate-100 bg-slate-900 text-white flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center font-extrabold text-sm">
+              KS
+            </div>
+            <div>
+              <h1 className="text-lg font-extrabold tracking-tight">KS Billing Platform</h1>
+              <p className="text-xs text-slate-300">
+                Company Console · Multi-Store Owner Reports · Shop Billing POS
+              </p>
+            </div>
+          </div>
+          <Store className="w-7 h-7 text-slate-400 hidden sm:block" aria-hidden="true" />
+        </div>
+
+        <div className="p-6 sm:p-8 space-y-5">
+          {authError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800"
+            >
+              {authError}
+            </div>
+          )}
+
+          <div className="space-y-2">
+            <button
+              type="button"
+              data-testid="google-signin-btn"
+              disabled={authBusy}
+              onClick={onGoogleLogin}
+              className="w-full h-11 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            >
+              <LogIn className="w-4 h-4" aria-hidden="true" />
+              <span>{authBusy ? 'Signing in with Google...' : 'Sign in with Google'}</span>
+            </button>
+            <p className="text-[11px] text-slate-500 text-center flex items-center justify-center gap-1.5">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+              <span>
+                Strict role verification: unassigned Gmail IDs receive no store access.
+              </span>
+            </p>
+          </div>
+
+          {showPrototype && (
+            <>
+              <PrototypeLoginSwitcher onSelectEmail={onPrototypeLogin} />
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (manualEmail.trim()) onPrototypeLogin(manualEmail.trim());
+                }}
+                className="flex items-center gap-2 pt-1"
+              >
+                <input
+                  type="email"
+                  data-testid="prototype-email-input"
+                  value={manualEmail}
+                  onChange={(e) => setManualEmail(e.target.value)}
+                  placeholder="Test any Gmail ID (e.g. newshop@gmail.com)"
+                  className="flex-1 h-9 px-3 rounded-lg border border-slate-300 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  data-testid="prototype-email-submit"
+                  className="h-9 px-3.5 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-800 cursor-pointer"
+                >
+                  Test Login
+                </button>
+              </form>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export interface SignedInBadgeProps {
+  session: AuthSession;
+  onSignOut: () => void;
+}

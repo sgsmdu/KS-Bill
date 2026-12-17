@@ -1,15 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import {
-  AlertTriangle,
   ArrowLeft,
-  Building2,
   Check,
   Download,
   Eye,
-  FileText,
-  Keyboard,
   MessageCircle,
-  MonitorSmartphone,
   Printer,
   Save,
   Share2,
@@ -23,80 +18,57 @@ import {
   InvoiceFormat,
   InvoiceLanguage,
 } from '../../types/adminSettings';
-import { HybridSyncStatus } from '../../types/hybrid';
 import {
   createSamplePreviewInvoice,
   detectDeviceCapabilities,
   getFormatLabel,
-  resetBusinessTemplates,
 } from '../../utils/adminSettings';
 import {
   downloadPdfBlob,
   generateInvoicePdf,
   shareOrDownloadInvoicePdf,
 } from '../../utils/invoicePdf';
-import { BusinessPresetSettingsPage } from './BusinessPresetSettingsPage';
-import { DeviceSettingsPage } from './DeviceSettingsPage';
+import { SHOP_SETTINGS_TABS } from '../../utils/shopGating';
 import { InvoiceDocumentPreview } from './InvoiceDocumentPreview';
-import { InvoiceTemplateSettings } from './InvoiceTemplateSettings';
 import { PdfDocumentSettingsPage } from './PdfDocumentSettingsPage';
 import { PrinterSettingsPage } from './PrinterSettingsPage';
-import { ShortcutsSettingsPage } from './ShortcutsSettingsPage';
 import { WhatsAppSettingsPage } from './WhatsAppSettingsPage';
-import {
-  DesktopShortcutsMap,
-  getDefaultDesktopShortcuts,
-} from '../../utils/desktopShortcuts';
 
 interface AdminSettingsPanelProps {
   store: AdminSettingsStore;
   onSaveStore: (nextStore: AdminSettingsStore) => void;
   onBackToBilling: () => void;
-  hybridStatus?: HybridSyncStatus;
-  pendingSyncCount?: number;
-  unresolvedConflictCount?: number;
-  onOpenHybridManager?: () => void;
   initialTab?: AdminSettingsTab;
-  onBackupImported?: () => void;
-  desktopShortcuts?: DesktopShortcutsMap;
-  onChangeDesktopShortcuts?: (next: DesktopShortcutsMap) => void;
 }
 
-const NAV_ITEMS: {
-  id: AdminSettingsTab;
+const ALL_SHOP_NAV_ITEMS: {
+  id: Extract<AdminSettingsTab, 'printer' | 'whatsapp' | 'pdf'>;
   label: string;
   shortLabel: string;
   icon: React.ComponentType<{ className?: string }>;
-  desktopOnly?: boolean;
 }[] = [
-  { id: 'presets', label: 'Business Setup & Presets', shortLabel: 'Presets', icon: Building2 },
-  { id: 'templates', label: 'Invoice Template Settings', shortLabel: 'Templates', icon: FileText },
   { id: 'printer', label: 'Printer Settings', shortLabel: 'Printer', icon: Printer },
-  { id: 'whatsapp', label: 'WhatsApp Sharing Settings', shortLabel: 'WhatsApp', icon: MessageCircle },
-  { id: 'pdf', label: 'PDF & Document Settings', shortLabel: 'PDF & Docs', icon: Download },
-  { id: 'device', label: 'Device & Storage', shortLabel: 'Device', icon: MonitorSmartphone },
-  { id: 'shortcuts', label: 'Shortcuts', shortLabel: 'Shortcuts', icon: Keyboard, desktopOnly: true },
+  { id: 'whatsapp', label: 'WhatsApp Settings', shortLabel: 'WhatsApp', icon: MessageCircle },
+  { id: 'pdf', label: 'PDF & Docs', shortLabel: 'PDF & Docs', icon: Download },
 ];
+
+const NAV_ITEMS = ALL_SHOP_NAV_ITEMS.filter((item) => SHOP_SETTINGS_TABS.includes(item.id));
 
 export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
   store,
   onSaveStore,
   onBackToBilling,
-  hybridStatus,
-  pendingSyncCount = 0,
-  unresolvedConflictCount = 0,
-  onOpenHybridManager,
   initialTab,
-  onBackupImported,
-  desktopShortcuts,
-  onChangeDesktopShortcuts,
 }) => {
   const [draftStore, setDraftStore] = useState<AdminSettingsStore>(() =>
     JSON.parse(JSON.stringify(store)) as AdminSettingsStore,
   );
-  const [activeTab, setActiveTab] = useState<AdminSettingsTab>(initialTab ?? 'templates');
+  const safeInitialTab: Extract<AdminSettingsTab, 'printer' | 'whatsapp' | 'pdf'> =
+    initialTab === 'whatsapp' || initialTab === 'pdf' ? initialTab : 'printer';
+  const [activeTab, setActiveTab] = useState<
+    Extract<AdminSettingsTab, 'printer' | 'whatsapp' | 'pdf'>
+  >(safeInitialTab);
   const [mobilePane, setMobilePane] = useState<'settings' | 'preview'>('settings');
-  const [resetScope, setResetScope] = useState<InvoiceFormat | 'all' | null>(null);
   const [previewModalOpen, setPreviewModalOpen] = useState(false);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -145,17 +117,9 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
     });
   };
 
-  const handleSelectBusiness = (businessId: string) => {
-    const nextBiz = draftStore.businesses[businessId];
-    if (!nextBiz) return;
-    setDraftStore((prev) => ({ ...prev, activeBusinessId: businessId }));
-    setPreviewFormat(nextBiz.defaultFormat);
-    setPreviewLanguage(nextBiz.defaultLanguage);
-  };
-
   const handleSave = () => {
     onSaveStore(draftStore);
-    flashNotice(`Saved Invoice & Device Settings for ${activeConfig.businessName}.`);
+    flashNotice(`Saved Shop Settings for ${activeConfig.businessName}.`);
   };
 
   const handleCancel = () => {
@@ -166,15 +130,6 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
       Object.values(restored.businesses)[0];
     setPreviewLanguage(restoredBiz.defaultLanguage);
     flashNotice('Discarded unsaved changes.');
-  };
-
-  const handleConfirmReset = () => {
-    if (!resetScope) return;
-    updateActiveBusiness((prev) => resetBusinessTemplates(prev, resetScope));
-    const scopeLabel =
-      resetScope === 'all' ? 'all templates' : `${getFormatLabel(resetScope)} template`;
-    setResetScope(null);
-    flashNotice(`Reset ${scopeLabel} to defaults. Click Save Changes to persist.`);
   };
 
   const handleDownloadPdf = async (format: InvoiceFormat, language: InvoiceLanguage) => {
@@ -226,8 +181,6 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
     window.print();
   };
 
-  const businessList = Object.values(draftStore.businesses);
-
   return (
     <div
       data-testid="admin-settings-panel"
@@ -249,16 +202,16 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
 
             <div className="min-w-0">
               <h1 className="text-sm sm:text-base font-bold text-slate-900 truncate">
-                Invoice &amp; Device Settings
+                Shop Settings
               </h1>
               <div className="hidden sm:flex items-center gap-2 text-[11px] text-slate-500">
-                <span>Admin Panel</span>
+                <span>{activeConfig.businessName}</span>
                 <span>·</span>
                 <span
                   data-testid="admin-active-template-badge"
                   className="font-semibold text-emerald-700"
                 >
-                  Active: {getFormatLabel(activeConfig.defaultFormat)} (
+                  Console-locked Template: {getFormatLabel(activeConfig.defaultFormat)} (
                   {activeConfig.defaultLanguage === 'ta' ? 'தமிழ்' : 'English'})
                 </span>
               </div>
@@ -266,24 +219,6 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
-            {/* Business Switcher */}
-            <div className="flex items-center gap-1.5 h-8 sm:h-9 px-2 rounded-lg border border-slate-200 bg-slate-50">
-              <Building2 className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
-              <select
-                aria-label="Select business profile"
-                data-testid="admin-business-select"
-                value={draftStore.activeBusinessId}
-                onChange={(e) => handleSelectBusiness(e.target.value)}
-                className="bg-transparent text-xs font-semibold text-slate-800 focus:outline-none max-w-[155px] sm:max-w-[200px]"
-              >
-                {businessList.map((biz) => (
-                  <option key={biz.businessId} value={biz.businessId}>
-                    {biz.businessName}
-                  </option>
-                ))}
-              </select>
-            </div>
-
             <button
               type="button"
               data-testid="admin-cancel-btn"
@@ -327,9 +262,7 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
                     data-testid={`admin-nav-${item.id}`}
                     aria-current={active ? 'page' : undefined}
                     onClick={() => setActiveTab(item.id)}
-                    className={`h-8 px-3 rounded-lg text-xs font-semibold items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
-                      item.desktopOnly ? 'hidden lg:flex' : 'flex'
-                    } ${
+                    className={`h-8 px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
                       active
                         ? 'bg-slate-900 text-white shadow-xs'
                         : 'text-slate-600 hover:bg-white hover:text-slate-900'
@@ -406,33 +339,6 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
               mobilePane === 'preview' ? 'hidden lg:block' : 'block'
             }`}
           >
-            {activeTab === 'presets' && (
-              <BusinessPresetSettingsPage
-                business={activeConfig}
-                onUpdateFeatureFlags={(patch) =>
-                  updateActiveBusiness((prev) => ({
-                    ...prev,
-                    featureFlags: {
-                      ...prev.featureFlags,
-                      ...patch,
-                    },
-                  }))
-                }
-              />
-            )}
-
-            {activeTab === 'templates' && (
-              <InvoiceTemplateSettings
-                config={activeConfig}
-                previewFormat={previewFormat}
-                previewLanguage={previewLanguage}
-                onPreviewFormatChange={setPreviewFormat}
-                onPreviewLanguageChange={setPreviewLanguage}
-                onUpdateConfig={updateActiveBusiness}
-                onRequestReset={(scope) => setResetScope(scope)}
-              />
-            )}
-
             {activeTab === 'printer' && (
               <PrinterSettingsPage
                 config={activeConfig}
@@ -469,29 +375,6 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
                 onDownloadPdf={handleDownloadPdf}
                 onSharePdf={handleSharePdf}
                 isExportingPdf={isExportingPdf}
-              />
-            )}
-
-            {activeTab === 'device' && (
-              <DeviceSettingsPage
-                config={activeConfig}
-                capabilities={capabilities}
-                onUpdateConfig={updateActiveBusiness}
-                hybridStatus={hybridStatus}
-                pendingSyncCount={pendingSyncCount}
-                unresolvedConflictCount={unresolvedConflictCount}
-                onOpenHybridManager={onOpenHybridManager}
-                onBackupImported={onBackupImported}
-              />
-            )}
-
-            {activeTab === 'shortcuts' && (
-              <ShortcutsSettingsPage
-                shortcuts={desktopShortcuts ?? getDefaultDesktopShortcuts()}
-                onChangeShortcuts={(next) => {
-                  onChangeDesktopShortcuts?.(next);
-                  flashNotice('Saved desktop keyboard shortcuts for this device.');
-                }}
               />
             )}
           </section>
@@ -605,54 +488,6 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
           </aside>
         </div>
       </main>
-
-      {/* Reset Template Confirmation Dialog */}
-      {resetScope && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="reset-confirm-title"
-          data-testid="reset-confirm-modal"
-          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
-        >
-          <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-sm shadow-xl p-5 space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="w-9 h-9 rounded-lg bg-red-50 text-red-600 flex items-center justify-center shrink-0">
-                <AlertTriangle className="w-5 h-5" aria-hidden="true" />
-              </div>
-              <div>
-                <h2 id="reset-confirm-title" className="text-sm font-bold text-slate-900">
-                  Reset {resetScope === 'all' ? 'All Templates' : getFormatLabel(resetScope)}?
-                </h2>
-                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                  This will restore header, body, and footer fields for{' '}
-                  <strong>{activeConfig.businessName}</strong> back to factory defaults. Other
-                  business profiles will not be affected.
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2">
-              <button
-                type="button"
-                data-testid="reset-cancel-btn"
-                onClick={() => setResetScope(null)}
-                className="h-9 px-3.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                data-testid="reset-confirm-btn"
-                onClick={handleConfirmReset}
-                className="h-9 px-4 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold cursor-pointer"
-              >
-                Confirm Reset
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Pre-Share / Full Invoice Print Preview Modal */}
       {previewModalOpen && (

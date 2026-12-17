@@ -16,6 +16,7 @@ interface BillsDrawerProps {
     mode: 'Cancelled' | 'Returned',
     reason: string,
   ) => void;
+  onReissueBill?: (bill: CompletedBill) => void;
   onClose: () => void;
 }
 
@@ -28,6 +29,7 @@ export const BillsDrawer: React.FC<BillsDrawerProps> = ({
   onResumeHeld,
   onViewReceipt,
   onCancelOrReturnBill,
+  onReissueBill,
   onClose,
 }) => {
   const [confirmingKey, setConfirmingKey] = useState<string | null>(null);
@@ -178,6 +180,16 @@ export const BillsDrawer: React.FC<BillsDrawerProps> = ({
                         <div className="text-[11px] text-slate-500 font-mono mt-0.5">
                           {bill.invoiceNumber} · {bill.paymentMethod} · {bill.summary.totalQty} Qty
                         </div>
+                        {bill.reissuedFromInvoiceNumber && (
+                          <div className="text-[10.5px] font-semibold text-blue-700 mt-0.5">
+                            Reissued from #{bill.reissuedFromInvoiceNumber}
+                          </div>
+                        )}
+                        {bill.reissuedToInvoiceNumber && (
+                          <div className="text-[10.5px] font-semibold text-rose-700 mt-0.5">
+                            Cancelled &amp; reissued as #{bill.reissuedToInvoiceNumber}
+                          </div>
+                        )}
                       </button>
 
                       <div className="flex items-center gap-2 shrink-0">
@@ -202,33 +214,48 @@ export const BillsDrawer: React.FC<BillsDrawerProps> = ({
                       </div>
                     )}
 
-                    {onCancelOrReturnBill && !isReversed && !isConfirming && (
-                      <div className="flex items-center gap-1.5 pt-0.5">
-                        <button
-                          type="button"
-                          data-testid={`btn-cancel-bill-${bill.invoiceNumber}`}
-                          onClick={() => {
-                            setConfirmingKey(billKey);
-                            setConfirmMode('Cancelled');
-                            setReason('');
-                          }}
-                          className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 hover:bg-rose-100 px-2 py-1 text-[11px] font-semibold text-rose-700 cursor-pointer"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          <span>Cancel Bill (Reverse Stock)</span>
-                        </button>
-                        <button
-                          type="button"
-                          data-testid={`btn-return-bill-${bill.invoiceNumber}`}
-                          onClick={() => {
-                            setConfirmingKey(billKey);
-                            setConfirmMode('Returned');
-                            setReason('');
-                          }}
-                          className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 hover:bg-amber-100 px-2 py-1 text-[11px] font-semibold text-amber-900 cursor-pointer"
-                        >
-                          <span>Return</span>
-                        </button>
+                    {(onReissueBill || onCancelOrReturnBill) && !isReversed && !isConfirming && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        {onReissueBill && (
+                          <button
+                            type="button"
+                            data-testid={`btn-reissue-bill-${bill.invoiceNumber}`}
+                            onClick={() => onReissueBill(bill)}
+                            className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 hover:bg-blue-100 px-2 py-1 text-[11px] font-semibold text-blue-800 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Cancel &amp; Reissue</span>
+                          </button>
+                        )}
+                        {onCancelOrReturnBill && (
+                          <>
+                            <button
+                              type="button"
+                              data-testid={`btn-cancel-bill-${bill.invoiceNumber}`}
+                              onClick={() => {
+                                setConfirmingKey(billKey);
+                                setConfirmMode('Cancelled');
+                                setReason('');
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 hover:bg-rose-100 px-2 py-1 text-[11px] font-semibold text-rose-700 cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>Cancel Bill (Reverse Stock)</span>
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`btn-return-bill-${bill.invoiceNumber}`}
+                              onClick={() => {
+                                setConfirmingKey(billKey);
+                                setConfirmMode('Returned');
+                                setReason('');
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 hover:bg-amber-100 px-2 py-1 text-[11px] font-semibold text-amber-900 cursor-pointer"
+                            >
+                              <span>Return</span>
+                            </button>
+                          </>
+                        )}
                       </div>
                     )}
 

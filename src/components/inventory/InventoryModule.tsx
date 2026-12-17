@@ -125,6 +125,8 @@ interface InventoryModuleProps {
   }) => void;
   onSaveToOfflineOcrQueue: (item: OfflineOcrQueueItem) => void;
   onRemoveFromOfflineOcrQueue: (queueId: string) => void;
+  canViewReports?: boolean;
+  canUsePurchaseOcr?: boolean;
 }
 
 const SAMPLE_CSV = `Name,SellingPrice,PurchasePrice,Stock,Unit,Barcode,Category
@@ -159,6 +161,8 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
   onResolvePendingItem,
   onSaveToOfflineOcrQueue,
   onRemoveFromOfflineOcrQueue,
+  canViewReports = true,
+  canUsePurchaseOcr = true,
 }) => {
   const [subTab, setSubTab] = useState<
     | 'overview'
@@ -593,41 +597,45 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
             <Package className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
             <span>Items / பொருட்கள்</span>
           </button>
-          <button
-            type="button"
-            data-testid="inv-tab-purchase-bills"
-            onClick={() => setSubTab('purchase_bills')}
-            className={`px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
-              subTab === 'purchase_bills'
-                ? 'bg-white text-blue-700 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <FileText className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>Purchase Bills / கொள்முதல்</span>
-            <span className="font-mono text-[10px] text-slate-500">({purchaseBills.length})</span>
-          </button>
-          <button
-            type="button"
-            data-testid="inv-tab-pending-items"
-            onClick={() => setSubTab('pending_items')}
-            className={`px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
-              subTab === 'pending_items'
-                ? 'bg-white text-blue-700 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <ClipboardList className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>Pending Items / நிலுவை</span>
-            {pendingItemsCount > 0 && (
-              <span
-                data-testid="inv-pending-items-badge"
-                className="min-w-[18px] h-[18px] px-1 rounded bg-amber-500 text-white font-mono text-[10px] font-bold inline-flex items-center justify-center"
+          {canUsePurchaseOcr && (
+            <>
+              <button
+                type="button"
+                data-testid="inv-tab-purchase-bills"
+                onClick={() => setSubTab('purchase_bills')}
+                className={`px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                  subTab === 'purchase_bills'
+                    ? 'bg-white text-blue-700 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
               >
-                {pendingItemsCount}
-              </span>
-            )}
-          </button>
+                <FileText className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Purchase Bills / கொள்முதல்</span>
+                <span className="font-mono text-[10px] text-slate-500">({purchaseBills.length})</span>
+              </button>
+              <button
+                type="button"
+                data-testid="inv-tab-pending-items"
+                onClick={() => setSubTab('pending_items')}
+                className={`px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                  subTab === 'pending_items'
+                    ? 'bg-white text-blue-700 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ClipboardList className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Pending Items / நிலுவை</span>
+                {pendingItemsCount > 0 && (
+                  <span
+                    data-testid="inv-pending-items-badge"
+                    className="min-w-[18px] h-[18px] px-1 rounded bg-amber-500 text-white font-mono text-[10px] font-bold inline-flex items-center justify-center"
+                  >
+                    {pendingItemsCount}
+                  </span>
+                )}
+              </button>
+            </>
+          )}
           <button
             type="button"
             data-testid="inv-tab-simple-stock"
@@ -654,19 +662,21 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
             <ClipboardCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
             <span>Physical Count / கணக்கீடு</span>
           </button>
-          <button
-            type="button"
-            data-testid="inv-tab-reports"
-            onClick={() => setSubTab('reports')}
-            className={`px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
-              subTab === 'reports'
-                ? 'bg-white text-blue-700 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <BarChart3 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>Reports / அறிக்கைகள்</span>
-          </button>
+          {canViewReports && (
+            <button
+              type="button"
+              data-testid="inv-tab-reports"
+              onClick={() => setSubTab('reports')}
+              className={`px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                subTab === 'reports'
+                  ? 'bg-white text-blue-700 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <BarChart3 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Reports / அறிக்கைகள்</span>
+            </button>
+          )}
           <button
             type="button"
             data-testid="inv-tab-movement-history"
@@ -1312,7 +1322,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
       )}
 
       {/* TAB 4: REPORTS */}
-      {subTab === 'reports' && (
+      {subTab === 'reports' && canViewReports && (
         <InventoryReportsView
           businessId={businessId}
           items={products}

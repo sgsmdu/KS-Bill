@@ -5,8 +5,8 @@ import {
   Clock,
   Grid2x2,
   LayoutGrid,
+  LogOut,
   Mic,
-  Network,
   Package,
   PauseCircle,
   ScanBarcode,
@@ -18,14 +18,28 @@ import {
 } from 'lucide-react';
 import { BusinessInvoiceConfig } from '../types/adminSettings';
 import { BillingMode, Customer } from '../types/billing';
+import { AddonId, PlatformRole } from '../types/platform';
+import { ShortcutActionId } from '../utils/desktopShortcuts';
+import {
+  ShopPlanBannerInfo,
+  getVisibleShopNavIds,
+  isVoiceBillingAllowed,
+} from '../utils/shopGating';
+import { PrototypeLoginSwitcher } from './auth/LoginScreen';
 import { PWAInstallButton } from './PWAInstallButton';
 import { WorkspaceView } from './WorkspaceShell';
-
-import { ShortcutActionId } from '../utils/desktopShortcuts';
 
 interface BillingHeaderProps {
   mode: BillingMode;
   onModeChange: (mode: BillingMode) => void;
+  allowedModes?: BillingMode[];
+  platformRole?: PlatformRole;
+  enabledAddons?: AddonId[];
+  planBanner?: ShopPlanBannerInfo;
+  onSwitchToConsole?: () => void;
+  onSignOut?: () => void;
+  prototypeEmail?: string | null;
+  onPrototypeLogin?: (email: string, displayName?: string) => void;
   customer: Customer;
   onOpenCustomerModal: () => void;
   heldCount: number;
@@ -54,6 +68,14 @@ const LONG_PRESS_MS = 450;
 export const BillingHeader: React.FC<BillingHeaderProps> = ({
   mode,
   onModeChange,
+  allowedModes,
+  platformRole = 'admin',
+  enabledAddons = ['inventory_stock', 'purchase_ocr', 'customers_directory', 'vendors_directory', 'voice_billing', 'reports_analytics'],
+  planBanner,
+  onSwitchToConsole,
+  onSignOut,
+  prototypeEmail,
+  onPrototypeLogin,
   customer,
   onOpenCustomerModal,
   heldCount,
@@ -73,6 +95,22 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
   const longPressFiredRef = useRef<boolean>(false);
   const [modulesOpen, setModulesOpen] = useState(false);
   const modulesRef = useRef<HTMLDivElement | null>(null);
+
+  const visibleModes = allowedModes && allowedModes.length > 0
+    ? MODES.filter((m) => allowedModes.includes(m.id))
+    : MODES;
+  const visibleNavIds = getVisibleShopNavIds(platformRole, enabledAddons);
+  const voiceAllowed = isVoiceBillingAllowed(enabledAddons);
+  const isCashier = platformRole === 'cashier';
+
+  const planBadgeClass =
+    planBanner?.tone === 'rose'
+      ? 'bg-rose-50 text-rose-800 border-rose-200'
+      : planBanner?.tone === 'amber'
+        ? 'bg-amber-50 text-amber-900 border-amber-200'
+        : planBanner?.tone === 'blue'
+          ? 'bg-blue-50 text-blue-800 border-blue-200'
+          : 'bg-emerald-50 text-emerald-800 border-emerald-200';
 
   useEffect(() => {
     if (!modulesOpen) return;
@@ -142,7 +180,7 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
           aria-label="Billing modes"
           className="hidden lg:flex items-center gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200/70"
         >
-          {MODES.map((m) => {
+          {visibleModes.map((m) => {
             const Icon = m.icon;
             const active = mode === m.id;
             return (
@@ -169,19 +207,53 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
           })}
         </nav>
 
-        {/* Right Controls: Voice Mic, Customer, Hold, Recent, Modules, Admin */}
+        {/* Right Controls: Plan Status, Toggle, Voice Mic, Customer, Hold, Recent, Modules, Settings */}
         <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 min-w-0">
-          <button
-            type="button"
-            data-testid="header-voice-btn"
-            onClick={onOpenVoiceBilling}
-            title="Voice Billing (Tamil · English · Tanglish)"
-            aria-label="Open Voice Billing microphone"
-            className="flex items-center justify-center gap-1 h-8 w-8 sm:h-9 sm:w-auto sm:px-2.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
-          >
-            <Mic className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span className="hidden sm:inline">Voice</span>
-          </button>
+          {platformRole === 'super_admin' && onSwitchToConsole && (
+            <div
+              data-testid="super-admin-mode-toggle"
+              className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 border border-slate-200 shrink-0"
+            >
+              <button
+                type="button"
+                data-testid="toggle-console-btn"
+                onClick={onSwitchToConsole}
+                className="h-7 px-2.5 rounded-md text-slate-600 hover:text-slate-900 text-xs font-semibold cursor-pointer"
+              >
+                Console
+              </button>
+              <button
+                type="button"
+                data-testid="toggle-billing-active"
+                className="h-7 px-2.5 rounded-md bg-slate-900 text-white text-xs font-bold cursor-default"
+              >
+                Billing
+              </button>
+            </div>
+          )}
+
+          {planBanner && (
+            <span
+              data-testid="header-plan-status-badge"
+              className={`hidden xl:inline-flex items-center h-8 px-2.5 rounded-lg border text-[11px] font-bold whitespace-nowrap ${planBadgeClass}`}
+            >
+              {planBanner.label}
+            </span>
+          )}
+
+          {voiceAllowed && (
+            <button
+              type="button"
+              data-testid="header-voice-btn"
+              onClick={onOpenVoiceBilling}
+              title="Voice Billing (Tamil · English · Tanglish)"
+              aria-label="Open Voice Billing microphone"
+              className="flex items-center justify-center gap-1 h-8 w-8 sm:h-9 sm:w-auto sm:px-2.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
+            >
+              <Mic className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="hidden sm:inline">Voice</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -247,183 +319,218 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
             </span>
           </button>
 
-          {/* Modules Dropdown */}
-          <div className="relative" ref={modulesRef}>
-            <button
-              type="button"
-              data-testid="header-modules-btn"
-              onClick={() => setModulesOpen((o) => !o)}
-              aria-expanded={modulesOpen}
-              aria-haspopup="menu"
-              title="Manage Products, Customers, Vendors & Hybrid Sync"
-              aria-label="Open management modules menu"
-              className={`flex items-center justify-center gap-1 h-8 w-8 sm:h-9 sm:w-auto sm:px-2.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600 ${
-                modulesOpen
-                  ? 'border-blue-600 bg-blue-50 text-blue-700'
-                  : 'border-slate-200 bg-white hover:bg-slate-100 text-slate-700'
-              }`}
-            >
-              <LayoutGrid className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span className="hidden xl:inline">Modules</span>
-              {pendingItemsCount > 0 && (
-                <span
-                  data-testid="header-modules-pending-badge"
-                  title={`${pendingItemsCount} pending inventory item(s)`}
-                  className="min-w-[16px] h-[16px] px-1 rounded bg-amber-500 text-white font-mono text-[10px] font-bold inline-flex items-center justify-center"
-                >
-                  {pendingItemsCount}
-                </span>
-              )}
-              <ChevronDown className="hidden sm:inline w-3 h-3 text-slate-400 shrink-0" aria-hidden="true" />
-            </button>
-
-            {modulesOpen && (
-              <div
-                role="menu"
-                aria-label="KS Billing modules"
-                className="absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white shadow-xl py-1.5 z-50"
+          {/* Cashier with multiple businesses gets business switcher only; Admin gets Modules + Settings */}
+          {isCashier ? (
+            businesses && businesses.length > 1 && activeBusinessId && onSwitchBusiness ? (
+              <select
+                aria-label="Active business"
+                data-testid="billing-business-select"
+                value={activeBusinessId}
+                onChange={(e) => onSwitchBusiness(e.target.value)}
+                className="h-8 sm:h-9 px-2 rounded-lg border border-blue-200 bg-blue-50/70 text-xs font-bold text-blue-950 focus:outline-none max-w-[140px]"
               >
-                {businesses && businesses.length > 0 && activeBusinessId && onSwitchBusiness && (
-                  <div className="px-3 py-2 border-b border-slate-100 bg-slate-50/80">
-                    <label
-                      htmlFor="billing-menu-business-select"
-                      className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1"
+                {businesses.map((biz) => (
+                  <option key={biz.businessId} value={biz.businessId}>
+                    {biz.businessName}
+                  </option>
+                ))}
+              </select>
+            ) : null
+          ) : (
+            <>
+              {/* Modules Dropdown */}
+              <div className="relative" ref={modulesRef}>
+                <button
+                  type="button"
+                  data-testid="header-modules-btn"
+                  onClick={() => setModulesOpen((o) => !o)}
+                  aria-expanded={modulesOpen}
+                  aria-haspopup="menu"
+                  title="Manage Products, Customers & Vendors"
+                  aria-label="Open management modules menu"
+                  className={`flex items-center justify-center gap-1 h-8 w-8 sm:h-9 sm:w-auto sm:px-2.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600 ${
+                    modulesOpen
+                      ? 'border-blue-600 bg-blue-50 text-blue-700'
+                      : 'border-slate-200 bg-white hover:bg-slate-100 text-slate-700'
+                  }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span className="hidden xl:inline">Modules</span>
+                  {visibleNavIds.includes('products') && pendingItemsCount > 0 && (
+                    <span
+                      data-testid="header-modules-pending-badge"
+                      title={`${pendingItemsCount} pending inventory item(s)`}
+                      className="min-w-[16px] h-[16px] px-1 rounded bg-amber-500 text-white font-mono text-[10px] font-bold inline-flex items-center justify-center"
                     >
-                      Active Business / வணிகம்
-                    </label>
-                    <select
-                      id="billing-menu-business-select"
-                      data-testid="billing-business-select"
-                      value={activeBusinessId}
-                      onChange={(e) => {
-                        onSwitchBusiness(e.target.value);
+                      {pendingItemsCount}
+                    </span>
+                  )}
+                  <ChevronDown className="hidden sm:inline w-3 h-3 text-slate-400 shrink-0" aria-hidden="true" />
+                </button>
+
+                {modulesOpen && (
+                  <div
+                    role="menu"
+                    aria-label="KS Billing modules"
+                    className="absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white shadow-xl py-1.5 z-50"
+                  >
+                    {businesses && businesses.length > 0 && activeBusinessId && onSwitchBusiness && (
+                      <div className="px-3 py-2 border-b border-slate-100 bg-slate-50/80">
+                        <label
+                          htmlFor="billing-menu-business-select"
+                          className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1"
+                        >
+                          Active Business / வணிகம்
+                        </label>
+                        <select
+                          id="billing-menu-business-select"
+                          data-testid="billing-business-select"
+                          value={activeBusinessId}
+                          onChange={(e) => {
+                            onSwitchBusiness(e.target.value);
+                            setModulesOpen(false);
+                          }}
+                          className="w-full h-8 px-2 rounded-lg border border-blue-200 bg-white text-xs font-bold text-slate-900 focus:border-blue-600 focus:outline-none"
+                        >
+                          {businesses.map((biz) => (
+                            <option key={biz.businessId} value={biz.businessId}>
+                              {biz.businessName}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                    <div className="px-3 py-1.5 border-b border-slate-100">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        Business Modules
+                      </div>
+                    </div>
+                    {visibleNavIds.includes('products') && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-products"
+                        onClick={() => {
+                          setModulesOpen(false);
+                          onOpenWorkspace('products');
+                        }}
+                        className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <Package className="w-4 h-4 text-blue-700 shrink-0" aria-hidden="true" />
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-slate-900">
+                              Products &amp; Inventory
+                            </span>
+                            {pendingItemsCount > 0 && (
+                              <span
+                                data-testid="menu-products-pending-badge"
+                                className="min-w-[18px] h-[18px] px-1 rounded bg-amber-500 text-white font-mono text-[10px] font-bold inline-flex items-center justify-center shrink-0"
+                              >
+                                {pendingItemsCount}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            Purchase Bills, Pending Items, OCR, Stock
+                          </div>
+                        </div>
+                      </button>
+                    )}
+                    {visibleNavIds.includes('customers') && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-customers"
+                        onClick={() => {
+                          setModulesOpen(false);
+                          onOpenWorkspace('customers');
+                        }}
+                        className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <Users className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
+                        <div>
+                          <div className="text-xs font-semibold text-slate-900">Customer Directory</div>
+                          <div className="text-[11px] text-slate-500">Profiles, Sales &amp; Customer Ledger</div>
+                        </div>
+                      </button>
+                    )}
+                    {visibleNavIds.includes('vendors') && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-vendors"
+                        onClick={() => {
+                          setModulesOpen(false);
+                          onOpenWorkspace('vendors');
+                        }}
+                        className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <Building2 className="w-4 h-4 text-indigo-700 shrink-0" aria-hidden="true" />
+                        <div>
+                          <div className="text-xs font-semibold text-slate-900">Vendor Directory</div>
+                          <div className="text-[11px] text-slate-500">Suppliers, Purchases &amp; Payable</div>
+                        </div>
+                      </button>
+                    )}
+                    <div className="my-1 border-t border-slate-100" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="menu-admin"
+                      onClick={() => {
                         setModulesOpen(false);
+                        onOpenAdminSettings();
                       }}
-                      className="w-full h-8 px-2 rounded-lg border border-blue-200 bg-white text-xs font-bold text-slate-900 focus:border-blue-600 focus:outline-none"
+                      className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
                     >
-                      {businesses.map((biz) => (
-                        <option key={biz.businessId} value={biz.businessId}>
-                          {biz.businessName}
-                        </option>
-                      ))}
-                    </select>
+                      <Settings className="w-4 h-4 text-slate-600 shrink-0" aria-hidden="true" />
+                      <div>
+                        <div className="text-xs font-semibold text-slate-900">Shop Settings</div>
+                        <div className="text-[11px] text-slate-500">Printers, WhatsApp, PDF &amp; Docs</div>
+                      </div>
+                    </button>
                   </div>
                 )}
-                <div className="px-3 py-1.5 border-b border-slate-100">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                    Business Modules
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid="menu-products"
-                  onClick={() => {
-                    setModulesOpen(false);
-                    onOpenWorkspace('products');
-                  }}
-                  className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
-                >
-                  <Package className="w-4 h-4 text-blue-700 shrink-0" aria-hidden="true" />
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-slate-900">
-                        Products &amp; Inventory
-                      </span>
-                      {pendingItemsCount > 0 && (
-                        <span
-                          data-testid="menu-products-pending-badge"
-                          className="min-w-[18px] h-[18px] px-1 rounded bg-amber-500 text-white font-mono text-[10px] font-bold inline-flex items-center justify-center shrink-0"
-                        >
-                          {pendingItemsCount}
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-[11px] text-slate-500">
-                      Purchase Bills, Pending Items, OCR, Stock
-                    </div>
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid="menu-customers"
-                  onClick={() => {
-                    setModulesOpen(false);
-                    onOpenWorkspace('customers');
-                  }}
-                  className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
-                >
-                  <Users className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
-                  <div>
-                    <div className="text-xs font-semibold text-slate-900">Customer Directory</div>
-                    <div className="text-[11px] text-slate-500">Profiles, Sales &amp; Customer Ledger</div>
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid="menu-vendors"
-                  onClick={() => {
-                    setModulesOpen(false);
-                    onOpenWorkspace('vendors');
-                  }}
-                  className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
-                >
-                  <Building2 className="w-4 h-4 text-indigo-700 shrink-0" aria-hidden="true" />
-                  <div>
-                    <div className="text-xs font-semibold text-slate-900">Vendor Directory</div>
-                    <div className="text-[11px] text-slate-500">Suppliers, Purchases &amp; Payable</div>
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid="menu-hybrid"
-                  onClick={() => {
-                    setModulesOpen(false);
-                    onOpenWorkspace('hybrid');
-                  }}
-                  className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
-                >
-                  <Network className="w-4 h-4 text-amber-700 shrink-0" aria-hidden="true" />
-                  <div>
-                    <div className="text-xs font-semibold text-slate-900">Hybrid &amp; Device Sync</div>
-                    <div className="text-[11px] text-slate-500">LAN Server, Offline Queue &amp; Conflicts</div>
-                  </div>
-                </button>
-                <div className="my-1 border-t border-slate-100" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid="menu-admin"
-                  onClick={() => {
-                    setModulesOpen(false);
-                    onOpenAdminSettings();
-                  }}
-                  className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
-                >
-                  <Settings className="w-4 h-4 text-slate-600 shrink-0" aria-hidden="true" />
-                  <div>
-                    <div className="text-xs font-semibold text-slate-900">Invoice &amp; Device Settings</div>
-                    <div className="text-[11px] text-slate-500">Templates, Printers, WhatsApp, PDF</div>
-                  </div>
-                </button>
               </div>
-            )}
-          </div>
 
-          <button
-            type="button"
-            data-testid="header-admin-btn"
-            onClick={onOpenAdminSettings}
-            title="Admin Panel — Invoice & Device Settings"
-            aria-label="Open Admin Panel — Invoice and Device Settings"
-            className="flex items-center justify-center gap-1 h-8 w-8 sm:h-9 sm:w-auto sm:px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
-          >
-            <Settings className="w-3.5 h-3.5 text-slate-600 shrink-0" aria-hidden="true" />
-            <span className="hidden xl:inline">Admin</span>
-          </button>
+              <button
+                type="button"
+                data-testid="header-admin-btn"
+                onClick={onOpenAdminSettings}
+                title="Shop Settings — Printers, WhatsApp, PDF"
+                aria-label="Open Shop Settings"
+                className="flex items-center justify-center gap-1 h-8 w-8 sm:h-9 sm:w-auto sm:px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
+              >
+                <Settings className="w-3.5 h-3.5 text-slate-600 shrink-0" aria-hidden="true" />
+                <span className="hidden xl:inline">Settings</span>
+              </button>
+            </>
+          )}
+
+          {onPrototypeLogin && (
+            <div className="hidden 2xl:block">
+              <PrototypeLoginSwitcher
+                currentEmail={prototypeEmail}
+                onSelectEmail={onPrototypeLogin}
+                compact
+              />
+            </div>
+          )}
+
+          {onSignOut && (
+            <button
+              type="button"
+              data-testid="header-signout-btn"
+              onClick={onSignOut}
+              title="Sign out"
+              aria-label="Sign out"
+              className="flex items-center justify-center gap-1 h-8 w-8 sm:h-9 sm:w-auto sm:px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5 text-slate-600 shrink-0" aria-hidden="true" />
+              <span className="hidden xl:inline">Sign out</span>
+            </button>
+          )}
 
           <PWAInstallButton />
         </div>
@@ -435,13 +542,22 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
 export const MobileModeSwitcher: React.FC<{
   mode: BillingMode;
   onModeChange: (mode: BillingMode) => void;
-}> = ({ mode, onModeChange }) => (
-  <nav
-    aria-label="Mobile billing modes"
-    className="lg:hidden bg-white border border-slate-200 rounded-xl p-1 mb-2"
-  >
-    <div className="grid grid-cols-4 gap-1">
-      {MODES.map((m) => {
+  allowedModes?: BillingMode[];
+}> = ({ mode, onModeChange, allowedModes }) => {
+  const visibleModes =
+    allowedModes && allowedModes.length > 0
+      ? MODES.filter((m) => allowedModes.includes(m.id))
+      : MODES;
+  return (
+    <nav
+      aria-label="Mobile billing modes"
+      className="lg:hidden bg-white border border-slate-200 rounded-xl p-1 mb-2"
+    >
+      <div
+        className="grid gap-1"
+        style={{ gridTemplateColumns: `repeat(${visibleModes.length}, minmax(0, 1fr))` }}
+      >
+        {visibleModes.map((m) => {
         const Icon = m.icon;
         const active = mode === m.id;
         return (
@@ -461,6 +577,7 @@ export const MobileModeSwitcher: React.FC<{
           </button>
         );
       })}
-    </div>
-  </nav>
-);
+      </div>
+    </nav>
+  );
+};
