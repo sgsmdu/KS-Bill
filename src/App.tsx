@@ -36,7 +36,19 @@ import { CompanyConsole } from './components/console/CompanyConsole';
 import { OwnerDashboard } from './components/owner/OwnerDashboard';
 import { DirectoryModule } from './components/directory/DirectoryModule';
 import { InventoryModule } from './components/inventory/InventoryModule';
+import { MoneyFlowModule } from './components/moneyFlow/MoneyFlowModule';
+import { PartnerModule } from './components/partner/PartnerModule';
 import { VoiceBillingModal } from './components/voice/VoiceBillingModal';
+import {
+  loadMoneyFlowBucket,
+  saveMoneyFlowBucket,
+} from './services/moneyFlowStore';
+import {
+  loadPartnerBucket,
+  savePartnerBucket,
+} from './services/partnerStore';
+import { MoneyFlowBusinessBucket } from './types/moneyFlow';
+import { PartnerBusinessBucket } from './types/partner';
 import {
   signInWithGoogle,
   signOutFirebaseUser,
@@ -122,6 +134,10 @@ import {
   ShortcutActionId,
   isDesktopKeyboardDevice,
 } from './utils/desktopShortcuts';
+import {
+  getEffectiveModulePermissions,
+  isStoreAddOnWritable,
+} from './utils/addOnLogic';
 import {
   canAccessShopView,
   getAllowedBillingModesForStore,
@@ -308,12 +324,26 @@ export default function App() {
     }
   }, [effectiveHashRoute]);
 
+  const effectiveShopRole = useMemo(() => {
+    if (!authSession) return 'admin' as const;
+    if (authSession.role === 'owner' && authSession.linkedShopAccess) {
+      return authSession.linkedShopAccess.role;
+    }
+    return authSession.role;
+  }, [authSession]);
+
   const activeStore = useMemo(() => {
     if (!authSession) return null;
     if (authSession.role === 'super_admin') {
       return (
         platformState.stores.find((s) => s.isInternalCompanyStore) ??
         platformState.stores[0] ??
+        null
+      );
+    }
+    if (authSession.role === 'owner' && authSession.linkedShopAccess) {
+      return (
+        platformState.stores.find((s) => s.id === authSession.linkedShopAccess?.storeId) ??
         null
       );
     }
@@ -333,7 +363,11 @@ export default function App() {
   const allowedBusinessIds = useMemo(() => {
     if (!authSession || !activeStore) return Object.keys(adminSettings.businesses);
     const storeBizIds = activeStore.businessUnits.map((b) => b.businessId);
-    const allowed = authSession.allowedBusinessIds.filter((id) => storeBizIds.includes(id));
+    const sessionBizIds =
+      authSession.role === 'owner' && authSession.linkedShopAccess
+        ? authSession.linkedShopAccess.allowedBusinessIds
+        : authSession.allowedBusinessIds;
+    const allowed = sessionBizIds.filter((id) => storeBizIds.includes(id));
     return allowed.length > 0 ? allowed : storeBizIds;
   }, [activeStore, adminSettings.businesses, authSession]);
 
@@ -408,12 +442,60 @@ export default function App() {
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(
     () => loadBusinessDirectoryBucket(activeBusinessConfig.businessId).auditLogs,
   );
+  const [moneyFlowBucket, setMoneyFlowBucket] = useState<MoneyFlowBusinessBucket>(
+    () => loadMoneyFlowBucket(activeBusinessConfig.businessId),
+  );
+  const [partnerBucket, setPartnerBucket] = useState<PartnerBusinessBucket>(
+    () => loadPartnerBucket(activeBusinessConfig.businessId),
+  );
   const [pendingBarcodeForAdd, setPendingBarcodeForAdd] = useState<string | null>(null);
 
-  // Derive staff permissions from authenticated session role
-  const userRole: UserRole = authSession?.role === 'cashier' ? 'cashier' : 'admin';
+  // Derive staff permissions from authenticated session role + add-on/base licence writability
+  const userRole: UserRole = effectiveShopRole === 'cashier' ? 'cashier' : 'admin';
   const activePermissions = ROLE_PERMISSIONS[userRole];
   const actorName = authSession?.displayName || activePermissions.label;
+
+  const inventoryAddOnStatus = useMemo(
+    () => isStoreAddOnWritable(activeStore, 'inventory_stock'),
+    [activeStore],
+  );
+  const purchaseOcrAddOnStatus = useMemo(
+    () => isStoreAddOnWritable(activeStore, 'purchase_ocr'),
+    [activeStore],
+  );
+  const customersAddOnStatus = useMemo(
+    () => isStoreAddOnWritable(activeStore, 'customers_directory'),
+    [activeStore],
+  );
+  const vendorsAddOnStatus = useMemo(
+    () => isStoreAddOnWritable(activeStore, 'vendors_directory'),
+    [activeStore],
+  );
+  const voiceAddOnStatus = useMemo(
+    () => isStoreAddOnWritable(activeStore, 'voice_billing'),
+    [activeStore],
+  );
+  const moneyFlowAddOnStatus = useMemo(
+    () => isStoreAddOnWritable(activeStore, 'money_flow'),
+    [activeStore],
+  );
+  const partnerAddOnStatus = useMemo(
+    () => isStoreAddOnWritable(activeStore, 'partner_money_flow'),
+    [activeStore],
+  );
+
+  const inventoryPermissions = useMemo(
+    () => getEffectiveModulePermissions(activePermissions, activeStore, 'inventory_stock'),
+    [activePermissions, activeStore],
+  );
+  const customerDirectoryPermissions = useMemo(
+    () => getEffectiveModulePermissions(activePermissions, activeStore, 'customers_directory'),
+    [activePermissions, activeStore],
+  );
+  const vendorDirectoryPermissions = useMemo(
+    () => getEffectiveModulePermissions(activePermissions, activeStore, 'vendors_directory'),
+    [activePermissions, activeStore],
+  );
 
   // Active billing products ONLY show sellable active items (raw materials excluded; recipes carry canMakePortions)
   const activeBillingProducts: Product[] = useMemo(
@@ -508,9 +590,13 @@ export default function App() {
     const ocrQueue = ksBillingRepository.listOfflineOcrQueue(targetBusinessId);
     const counter = ksBillingRepository.getInvoiceCounter(targetBusinessId);
     const dirBucket = loadBusinessDirectoryBucket(targetBusinessId);
+    const mfBucket = loadMoneyFlowBucket(targetBusinessId);
+    const ptnBucket = loadPartnerBucket(targetBusinessId);
     setCustomerRecords(dirBucket.customers);
     setCustomerLedger(dirBucket.customerLedger);
     setAuditLogs(dirBucket.auditLogs);
+    setMoneyFlowBucket(mfBucket);
+    setPartnerBucket(ptnBucket);
     setManagedProducts(items);
     setStockMovements(movements);
     setRecentBills(invoices);
@@ -671,6 +757,32 @@ export default function App() {
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
   }, []);
+
+  const handleUpdateMoneyFlowBucket = useCallback(
+    (next: MoneyFlowBusinessBucket, msg?: string) => {
+      saveMoneyFlowBucket(activeBusinessId, next);
+      setMoneyFlowBucket(next);
+      if (msg) showToast(msg);
+    },
+    [activeBusinessId, showToast],
+  );
+
+  const handleUpdatePartnerBuckets = useCallback(
+    (
+      nextPartner: PartnerBusinessBucket,
+      nextMoneyFlow?: MoneyFlowBusinessBucket,
+      msg?: string,
+    ) => {
+      savePartnerBucket(activeBusinessId, nextPartner);
+      setPartnerBucket(nextPartner);
+      if (nextMoneyFlow) {
+        saveMoneyFlowBucket(activeBusinessId, nextMoneyFlow);
+        setMoneyFlowBucket(nextMoneyFlow);
+      }
+      if (msg) showToast(msg);
+    },
+    [activeBusinessId, showToast],
+  );
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -2743,27 +2855,27 @@ export default function App() {
   const navigateShopView = useCallback(
     (nextView: WorkspaceView) => {
       if (!authSession || !activeStore) return;
-      if (canAccessShopView(authSession.role, nextView, activeStore.enabledAddons)) {
+      if (canAccessShopView(effectiveShopRole, nextView, activeStore.enabledAddons)) {
         setActiveView(nextView);
       } else {
         setActiveView('billing');
         showToast('Access restricted for your role or store add-ons.');
       }
     },
-    [activeStore, authSession, showToast],
+    [activeStore, authSession, effectiveShopRole, showToast],
   );
 
   const safeShopView: WorkspaceView =
     authSession &&
     activeStore &&
-    canAccessShopView(authSession.role, activeView, activeStore.enabledAddons)
+    canAccessShopView(effectiveShopRole, activeView, activeStore.enabledAddons)
       ? activeView
       : 'billing';
 
   const voiceAllowed = activeStore ? isVoiceBillingAllowed(activeStore.enabledAddons) : false;
   const reportsAllowed =
     authSession && activeStore
-      ? isInventoryReportsAllowed(authSession.role, activeStore.enabledAddons)
+      ? isInventoryReportsAllowed(effectiveShopRole, activeStore.enabledAddons)
       : false;
 
   // =========================================================================
@@ -2831,6 +2943,15 @@ export default function App() {
         <OwnerDashboard
           session={authSession}
           ownerStores={ownerStores}
+          onSwitchToShop={
+            authSession.linkedShopAccess
+              ? () => {
+                  window.location.hash = '#/app';
+                  setHashLocation('#/app');
+                  setActiveView('billing');
+                }
+              : undefined
+          }
           onPrototypeLogin={prototypeEnabled ? handlePrototypeLogin : undefined}
           onSignOut={handleSignOut}
         />
@@ -2864,13 +2985,15 @@ export default function App() {
   if (
     safeShopView === 'products' ||
     safeShopView === 'customers' ||
-    safeShopView === 'vendors'
+    safeShopView === 'vendors' ||
+    safeShopView === 'money_flow' ||
+    safeShopView === 'partner'
   ) {
     return (
       <>
         <WorkspaceShell
           activeView={safeShopView}
-          platformRole={authSession.role}
+          platformRole={effectiveShopRole}
           authSource={authSession.authSource}
           actorEmail={authSession.email}
           enabledAddons={activeStore?.enabledAddons ?? []}
@@ -2884,12 +3007,33 @@ export default function App() {
                 }
               : undefined
           }
+          onSwitchToOwnerView={
+            authSession.role === 'owner' && authSession.linkedShopAccess
+              ? () => {
+                  window.location.hash = '#/owner';
+                  setHashLocation('#/owner');
+                }
+              : undefined
+          }
           onSignOut={handleSignOut}
           businesses={businessList}
           activeBusinessId={activeBusinessId}
           onSwitchBusiness={handleSwitchBusiness}
           pendingItemsCount={pendingItemsCount}
         >
+          {safeShopView === 'products' && !inventoryAddOnStatus.writable && (
+            <div
+              data-testid="addon-readonly-banner"
+              className="mb-3 px-4 py-2.5 rounded-xl border border-amber-300 bg-amber-50 text-amber-950 text-xs font-semibold flex items-center gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700" />
+              <span>
+                Read-only mode: {inventoryAddOnStatus.reason} Existing items and reports remain
+                viewable &amp; exportable; new entries are disabled.
+              </span>
+            </div>
+          )}
+
           {safeShopView === 'products' && (
             <InventoryModule
               businessId={activeBusinessId}
@@ -2904,10 +3048,10 @@ export default function App() {
               offlineOcrQueue={offlineOcrQueue}
               initialPrefillBarcode={pendingBarcodeForAdd}
               onClearPrefillBarcode={() => setPendingBarcodeForAdd(null)}
-              permissions={activePermissions}
+              permissions={inventoryPermissions}
               actorName={actorName}
               canViewReports={reportsAllowed}
-              canUsePurchaseOcr={Boolean(activeStore?.enabledAddons.includes('purchase_ocr'))}
+              canUsePurchaseOcr={purchaseOcrAddOnStatus.writable}
               onSaveProduct={handleSaveProduct}
               onImportProducts={handleImportProducts}
               onToggleProductStatus={handleToggleProductStatus}
@@ -2925,6 +3069,19 @@ export default function App() {
             />
           )}
 
+          {safeShopView === 'customers' && !customersAddOnStatus.writable && (
+            <div
+              data-testid="addon-readonly-banner"
+              className="mb-3 px-4 py-2.5 rounded-xl border border-amber-300 bg-amber-50 text-amber-950 text-xs font-semibold flex items-center gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700" />
+              <span>
+                Read-only mode: {customersAddOnStatus.reason} Existing customers and ledgers remain
+                viewable &amp; exportable; new entries are disabled.
+              </span>
+            </div>
+          )}
+
           {safeShopView === 'customers' && (
             <DirectoryModule
               key="customers-directory"
@@ -2936,7 +3093,7 @@ export default function App() {
               vendorLedger={vendorLedger}
               purchaseBills={directoryPurchaseBills}
               auditLogs={auditLogs}
-              permissions={activePermissions}
+              permissions={customerDirectoryPermissions}
               actorName={actorName}
               initialSelectedId={profileJump?.role === 'customer' ? profileJump.id : null}
               onClearInitialSelected={() => setProfileJump(null)}
@@ -2951,6 +3108,19 @@ export default function App() {
             />
           )}
 
+          {safeShopView === 'vendors' && !vendorsAddOnStatus.writable && (
+            <div
+              data-testid="addon-readonly-banner"
+              className="mb-3 px-4 py-2.5 rounded-xl border border-amber-300 bg-amber-50 text-amber-950 text-xs font-semibold flex items-center gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700" />
+              <span>
+                Read-only mode: {vendorsAddOnStatus.reason} Existing vendors and ledgers remain
+                viewable &amp; exportable; new entries are disabled.
+              </span>
+            </div>
+          )}
+
           {safeShopView === 'vendors' && (
             <DirectoryModule
               key="vendors-directory"
@@ -2962,7 +3132,7 @@ export default function App() {
               vendorLedger={vendorLedger}
               purchaseBills={directoryPurchaseBills}
               auditLogs={auditLogs}
-              permissions={activePermissions}
+              permissions={vendorDirectoryPermissions}
               actorName={actorName}
               initialSelectedId={profileJump?.role === 'vendor' ? profileJump.id : null}
               onClearInitialSelected={() => setProfileJump(null)}
@@ -2974,6 +3144,44 @@ export default function App() {
               onOpenOppositeProfile={handleOpenOppositeProfile}
               onRecordPayment={handleRecordPayment}
               onUpdateNotes={handleUpdateNotes}
+            />
+          )}
+
+          {safeShopView === 'money_flow' && (
+            <MoneyFlowModule
+              businessId={activeBusinessId}
+              businessName={activeBusinessConfig.businessName}
+              isWithGst={
+                activeStore?.businessUnits.find((b) => b.businessId === activeBusinessId)
+                  ?.gstType === 'with_gst'
+              }
+              bucket={moneyFlowBucket}
+              invoices={recentBills}
+              purchaseBills={purchaseBills}
+              customerLedger={customerLedger}
+              writable={moneyFlowAddOnStatus.writable}
+              readOnlyReason={moneyFlowAddOnStatus.reason}
+              actorName={actorName}
+              onUpdateBucket={handleUpdateMoneyFlowBucket}
+            />
+          )}
+
+          {safeShopView === 'partner' && (
+            <PartnerModule
+              businessId={activeBusinessId}
+              businessName={activeBusinessConfig.businessName}
+              isWithGst={
+                activeStore?.businessUnits.find((b) => b.businessId === activeBusinessId)
+                  ?.gstType === 'with_gst'
+              }
+              partnerBucket={partnerBucket}
+              moneyFlowBucket={moneyFlowBucket}
+              invoices={recentBills}
+              items={managedProducts}
+              writable={partnerAddOnStatus.writable}
+              readOnlyReason={partnerAddOnStatus.reason}
+              actorName={actorName}
+              onUpdateBuckets={handleUpdatePartnerBuckets}
             />
           )}
         </WorkspaceShell>
@@ -3018,7 +3226,7 @@ export default function App() {
         mode={mode}
         onModeChange={(nextMode) => setMode(nextMode)}
         allowedModes={allowedBillingModes}
-        platformRole={authSession.role}
+        platformRole={effectiveShopRole}
         authSource={authSession.authSource}
         enabledAddons={activeStore?.enabledAddons ?? []}
         planBanner={planBanner}
@@ -3027,6 +3235,14 @@ export default function App() {
             ? () => {
                 window.location.hash = '#/console';
                 setHashLocation('#/console');
+              }
+            : undefined
+        }
+        onSwitchToOwnerView={
+          authSession.role === 'owner' && authSession.linkedShopAccess
+            ? () => {
+                window.location.hash = '#/owner';
+                setHashLocation('#/owner');
               }
             : undefined
         }
@@ -3042,7 +3258,12 @@ export default function App() {
         onOpenAdminSettings={() => navigateShopView('admin')}
         onOpenWorkspace={navigateShopView}
         onOpenVoiceBilling={() => {
-          if (voiceAllowed) setVoiceModalOpen(true);
+          if (!voiceAllowed) return;
+          if (!voiceAddOnStatus.writable) {
+            showToast(voiceAddOnStatus.reason || 'Voice billing add-on is read-only / expired.');
+            return;
+          }
+          setVoiceModalOpen(true);
         }}
         businesses={businessList}
         activeBusinessId={activeBusinessId}
@@ -3407,12 +3628,12 @@ export default function App() {
           setActiveReceipt(bill);
         }}
         onCancelOrReturnBill={
-          authSession.role === 'admin' || authSession.role === 'super_admin'
+          effectiveShopRole === 'admin' || effectiveShopRole === 'super_admin'
             ? handleCancelOrReturnBill
             : undefined
         }
         onReissueBill={
-          authSession.role === 'admin' || authSession.role === 'super_admin'
+          effectiveShopRole === 'admin' || effectiveShopRole === 'super_admin'
             ? (bill) => {
                 setBillsDrawerOpen(false);
                 setReissueTargetBill(bill);
@@ -3428,7 +3649,7 @@ export default function App() {
         onConfirmReissue={handleConfirmReissueBill}
       />
 
-      {voiceAllowed && (
+      {voiceAllowed && voiceAddOnStatus.writable && (
         <VoiceBillingModal
           isOpen={voiceModalOpen}
           businessId={activeBusinessId}

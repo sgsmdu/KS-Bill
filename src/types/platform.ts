@@ -22,6 +22,8 @@ export type AddonId =
   | 'recipes_portions'
   | 'reports_analytics'
   | 'extra_users'
+  | 'money_flow'
+  | 'partner_money_flow'
   | 'eway_bill'
   | 'loyalty_crm'
   | 'ecommerce_sync'
@@ -35,7 +37,29 @@ export interface AddonCatalogItem {
   description: string;
   category: 'Core Module' | 'POS & AI' | 'Team' | 'Upcoming';
   status: AddonCatalogStatus;
-  priceMonthlyInr?: number;
+}
+
+export type DerivedAddOnStatus = 'Active' | 'Expiring' | 'Expired';
+
+export interface StoreAddOnHistoryEntry {
+  id: string;
+  addOnId: AddonId;
+  action: 'enabled' | 'renewed' | 'auto_bundled' | 'disabled';
+  amountInr: number;
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+  changedBy: string;
+  changedAt: string; // ISO string
+  note?: string;
+}
+
+export interface StoreAddOnRecord {
+  addOnId: AddonId;
+  amountInr: number;
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+  status: DerivedAddOnStatus;
+  history: StoreAddOnHistoryEntry[];
 }
 
 export interface LicenceHistoryEntry {
@@ -101,6 +125,7 @@ export interface StoreRecord {
   isInternalCompanyStore?: boolean;
   businessUnits: StoreBusinessUnit[]; // 1 or 2 business names (With/Without GST)
   enabledAddons: AddonId[];
+  addOns: StoreAddOnRecord[];
   allowedBillingModes: BillingMode[];
   templateSelection: StoreTemplateSelection;
   users: StoreUser[];
@@ -114,13 +139,24 @@ export interface SaleRecord {
   id: string;
   storeId: string;
   companyName: string;
-  planMode: LicenceMode;
+  itemKind?: 'licence' | 'addon';
+  addOnId?: AddonId;
+  planMode: LicenceMode | 'addon';
   amountInr: number;
   status: 'Paid' | 'Pending';
   paymentMode: 'UPI' | 'Bank Transfer' | 'Card' | 'Cash' | 'Complimentary' | 'Trial';
   date: string; // YYYY-MM-DD
   reference: string;
   note?: string;
+}
+
+export interface OwnerGroup {
+  id: string;
+  name: string;
+  ownerEmails: string[]; // 1 or 2 owner Gmail IDs
+  storeIds: string[];
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface TrialUsedRegistry {
@@ -164,6 +200,7 @@ export interface BillAuditEntry {
 
 export interface PlatformState {
   superAdminEmails: string[]; // 1 or 2 linked Gmail IDs
+  ownerGroups: OwnerGroup[];
   stores: StoreRecord[];
   sales: SaleRecord[];
   trialUsed: TrialUsedRegistry;
@@ -171,6 +208,13 @@ export interface PlatformState {
 }
 
 export type AuthSessionSource = 'google' | 'test_email' | 'prototype';
+
+export interface LinkedShopAccess {
+  storeId: string;
+  role: 'admin' | 'cashier';
+  allowedBusinessIds: string[];
+  storeUserId?: string;
+}
 
 export interface AuthSession {
   email: string;
@@ -182,6 +226,7 @@ export interface AuthSession {
   ownerStoreIds?: string[];
   allowedBusinessIds: string[]; // businessIds accessible to this user
   storeUserId?: string;
+  linkedShopAccess?: LinkedShopAccess;
 }
 
 export type LoginResolution =

@@ -1,10 +1,12 @@
 import {
   AddonCatalogItem,
   AddonId,
+  OwnerGroup,
   PlatformState,
   SaleRecord,
   StoreRecord,
 } from '../types/platform';
+import { buildDefaultStoreAddOns } from '../utils/addOnLogic';
 import {
   addDaysToDateStr,
   addYearsToDateStr,
@@ -20,7 +22,6 @@ export const ADDONS_CATALOG: AddonCatalogItem[] = [
     description: 'Item catalog, stock adjustments, low-stock alerts, and physical stock counts.',
     category: 'Core Module',
     status: 'completed',
-    priceMonthlyInr: 0,
   },
   {
     id: 'purchase_ocr',
@@ -28,7 +29,6 @@ export const ADDONS_CATALOG: AddonCatalogItem[] = [
     description: 'Vendor purchase entry, camera/PDF OCR extraction, and pending item setup.',
     category: 'Core Module',
     status: 'completed',
-    priceMonthlyInr: 199,
   },
   {
     id: 'customers_directory',
@@ -36,7 +36,6 @@ export const ADDONS_CATALOG: AddonCatalogItem[] = [
     description: 'Customer profiles, credit limits, and outstanding payment tracking.',
     category: 'Core Module',
     status: 'completed',
-    priceMonthlyInr: 0,
   },
   {
     id: 'vendors_directory',
@@ -44,7 +43,6 @@ export const ADDONS_CATALOG: AddonCatalogItem[] = [
     description: 'Supplier directory, purchase payables, and vendor bill settlements.',
     category: 'Core Module',
     status: 'completed',
-    priceMonthlyInr: 0,
   },
   {
     id: 'voice_billing',
@@ -52,7 +50,6 @@ export const ADDONS_CATALOG: AddonCatalogItem[] = [
     description: 'Hands-free multilingual speech cart entry with confirmation chips.',
     category: 'POS & AI',
     status: 'completed',
-    priceMonthlyInr: 149,
   },
   {
     id: 'recipes_portions',
@@ -60,7 +57,6 @@ export const ADDONS_CATALOG: AddonCatalogItem[] = [
     description: 'Kitchen ingredient tracking, wastage %, Half/Full variants, and dish costing.',
     category: 'Core Module',
     status: 'completed',
-    priceMonthlyInr: 249,
   },
   {
     id: 'reports_analytics',
@@ -68,7 +64,6 @@ export const ADDONS_CATALOG: AddonCatalogItem[] = [
     description: 'Stock valuation, ingredient consumption, and profitability breakdowns.',
     category: 'Core Module',
     status: 'completed',
-    priceMonthlyInr: 99,
   },
   {
     id: 'extra_users',
@@ -76,7 +71,20 @@ export const ADDONS_CATALOG: AddonCatalogItem[] = [
     description: 'Paid add-on to add extra managers or counter cashiers up to the store limit.',
     category: 'Team',
     status: 'completed',
-    priceMonthlyInr: 199,
+  },
+  {
+    id: 'money_flow',
+    name: 'Money Flow',
+    description: 'Cash & Bank accounts, derived sales/purchase flows, Day Book, nested expenses & reports.',
+    category: 'Core Module',
+    status: 'completed',
+  },
+  {
+    id: 'partner_money_flow',
+    name: 'Partner + Money Flow',
+    description: 'Partner capital, share % ratios, ledger auto-posted to Money Flow & profit sharing.',
+    category: 'Core Module',
+    status: 'completed',
   },
   {
     id: 'eway_bill',
@@ -164,6 +172,12 @@ export function createInitialPlatformState(referenceDate: Date = new Date()): Pl
       },
     ],
     enabledAddons: [...COMPLETED_ADDON_IDS],
+    addOns: buildDefaultStoreAddOns(
+      COMPLETED_ADDON_IDS,
+      daysAgo30,
+      addYearsToDateStr(today, 5),
+      'ksbilling.owner@gmail.com',
+    ),
     allowedBillingModes: ['touch', 'machine', 'normal', 'scan'],
     templateSelection: {
       format: 'a4',
@@ -224,7 +238,25 @@ export function createInitialPlatformState(referenceDate: Date = new Date()): Pl
       'voice_billing',
       'reports_analytics',
       'extra_users',
+      'money_flow',
+      'partner_money_flow',
     ],
+    addOns: buildDefaultStoreAddOns(
+      [
+        'inventory_stock',
+        'purchase_ocr',
+        'customers_directory',
+        'vendors_directory',
+        'voice_billing',
+        'reports_analytics',
+        'extra_users',
+        'money_flow',
+        'partner_money_flow',
+      ],
+      daysAgo30,
+      addYearsToDateStr(daysAgo30, 1),
+      'ksbilling.owner@gmail.com',
+    ),
     allowedBillingModes: ['touch', 'machine', 'normal', 'scan'],
     templateSelection: {
       format: 'thermal80',
@@ -298,7 +330,23 @@ export function createInitialPlatformState(referenceDate: Date = new Date()): Pl
       'voice_billing',
       'recipes_portions',
       'reports_analytics',
+      'money_flow',
     ],
+    addOns: buildDefaultStoreAddOns(
+      [
+        'inventory_stock',
+        'purchase_ocr',
+        'customers_directory',
+        'vendors_directory',
+        'voice_billing',
+        'recipes_portions',
+        'reports_analytics',
+        'money_flow',
+      ],
+      daysAgo347,
+      addDaysToDateStr(today, 18),
+      'ksbilling.owner@gmail.com',
+    ),
     allowedBillingModes: ['touch', 'normal'],
     templateSelection: {
       format: 'thermal80',
@@ -362,6 +410,12 @@ export function createInitialPlatformState(referenceDate: Date = new Date()): Pl
       },
     ],
     enabledAddons: [...DEFAULT_STORE_ADDONS],
+    addOns: buildDefaultStoreAddOns(
+      DEFAULT_STORE_ADDONS,
+      today,
+      addDaysToDateStr(today, 7),
+      'ksbilling.owner@gmail.com',
+    ),
     allowedBillingModes: ['touch', 'machine', 'normal', 'scan'],
     templateSelection: {
       format: 'thermal58',
@@ -440,6 +494,18 @@ export function createInitialPlatformState(referenceDate: Date = new Date()): Pl
       'vendors_directory',
       'reports_analytics',
     ],
+    addOns: buildDefaultStoreAddOns(
+      [
+        'inventory_stock',
+        'purchase_ocr',
+        'customers_directory',
+        'vendors_directory',
+        'reports_analytics',
+      ],
+      daysAgo370,
+      daysAgo5,
+      'ksbilling.owner@gmail.com',
+    ),
     allowedBillingModes: ['normal', 'scan'],
     templateSelection: {
       format: 'a4',
@@ -496,8 +562,36 @@ export function createInitialPlatformState(referenceDate: Date = new Date()): Pl
   let trialUsed = { emails: [] as string[], phones: [] as string[] };
   trialUsed = recordTrialUsed(trialUsed, kovaiStore.ownerEmail, kovaiStore.ownerPhone);
 
+  const ownerGroups: OwnerGroup[] = [
+    {
+      id: 'owner-murugan',
+      name: 'Sri Murugan Group',
+      ownerEmails: ['murugan.owner@gmail.com'],
+      storeIds: [muruganEntStore.id, muruganKitchenStore.id],
+      createdAt: daysAgo347,
+      updatedAt: today,
+    },
+    {
+      id: 'owner-kovai',
+      name: 'Kovai Tech Group',
+      ownerEmails: ['kovaitech@gmail.com'],
+      storeIds: [kovaiStore.id],
+      createdAt: today,
+      updatedAt: today,
+    },
+    {
+      id: 'owner-madurai',
+      name: 'Madurai Traders Group',
+      ownerEmails: ['maduraitraders@gmail.com'],
+      storeIds: [maduraiStore.id],
+      createdAt: daysAgo370,
+      updatedAt: daysAgo5,
+    },
+  ];
+
   return {
     superAdminEmails: ['spidergridsolutions@gmail.com', 'ksbilling.owner@gmail.com'],
+    ownerGroups,
     stores: [
       internalStore,
       muruganEntStore,

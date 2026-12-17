@@ -16,6 +16,7 @@ import {
   BillAuditEntry,
   BusinessAccessScope,
   LicenceMode,
+  OwnerGroup,
   PlatformState,
   SaleRecord,
   StoreBusinessUnit,
@@ -23,8 +24,16 @@ import {
   StoreTemplateSelection,
   StoreUser,
 } from '../types/platform';
+import {
+  AddOnDurationPreset,
+  buildDefaultStoreAddOns,
+  disableStoreAddOn,
+  enableOrRenewStoreAddOn,
+  syncStoreAddOnStatuses,
+} from '../utils/addOnLogic';
 import { createBusinessConfig } from '../utils/adminSettings';
 import {
+  addDaysToDateStr,
   applyLicenceChange,
   buildLicenceAndHistoryEntry,
   canAssignStoreUser,
@@ -68,11 +77,57 @@ export function loadPlatformState(storage?: StorageLike): PlatformState {
         : defaults.superAdminEmails;
     const hasInternal = parsed.stores.some((s) => s.isInternalCompanyStore);
     const internalFallback = defaults.stores.find((s) => s.isInternalCompanyStore);
-    const stores = hasInternal || !internalFallback
+    const rawStores = hasInternal || !internalFallback
       ? parsed.stores
       : [internalFallback, ...parsed.stores];
+    const today = toIsoDateOnly(new Date());
+    const stores: StoreRecord[] = rawStores.map((s) => {
+      const addOns = Array.isArray(s.addOns)
+        ? syncStoreAddOnStatuses(s.addOns)
+        : buildDefaultStoreAddOns(
+            s.enabledAddons ?? [],
+            s.licence?.startDate || today,
+            s.licence?.endDate || addDaysToDateStr(today, 30),
+            'system',
+          );
+      return {
+        ...s,
+        addOns,
+      };
+    });
+
+    let ownerGroups: OwnerGroup[] = Array.isArray(parsed.ownerGroups)
+      ? parsed.ownerGroups
+      : [];
+    if (ownerGroups.length === 0) {
+      const map = new Map<string, OwnerGroup>();
+      for (const st of stores) {
+        if (st.isInternalCompanyStore) continue;
+        const gId = st.ownerGroupId || `owner-${st.id}`;
+        const existing = map.get(gId);
+        const normEmail = normalizeEmail(st.ownerEmail);
+        if (existing) {
+          if (!existing.storeIds.includes(st.id)) existing.storeIds.push(st.id);
+          if (normEmail && !existing.ownerEmails.includes(normEmail) && existing.ownerEmails.length < 2) {
+            existing.ownerEmails.push(normEmail);
+          }
+        } else {
+          map.set(gId, {
+            id: gId,
+            name: `${st.companyName} Group`,
+            ownerEmails: normEmail ? [normEmail] : [],
+            storeIds: [st.id],
+            createdAt: st.createdAt || today,
+            updatedAt: today,
+          });
+        }
+      }
+      ownerGroups = Array.from(map.values());
+    }
+
     return {
       superAdminEmails: superAdminEmails.length > 0 ? superAdminEmails : defaults.superAdminEmails,
+      ownerGroups,
       stores,
       sales: Array.isArray(parsed.sales) ? parsed.sales : defaults.sales,
       trialUsed: parsed.trialUsed ?? defaults.trialUsed,
@@ -247,6 +302,7 @@ export interface NewShopWizardInput {
     businessAccess: BusinessAccessScope;
   }[];
   extraUserLimit?: number;
+  existingOwnerGroupId?: string;
   createdByEmail: string;
 }
 
@@ -275,11 +331,11 @@ export function createStoreFromWizard(
 
   const sanitizedAddons = input.enabledAddons.filter(isAddonCompleted);
   const storeId = `store-${generateUuid().slice(0, 8)}`;
-  const existingOwnerStore = state.stores.find(
-    (s) => !s.isInternalCompanyStore && normalizeEmail(s.ownerEmail) === ownerEmail,
-  );
+  const targetExistingGroup = input.existingOwnerGroupId
+    ? state.ownerGroups.find((g) => g.id === input.existingOwnerGroupId)
+    : state.ownerGroups.find((g) => g.ownerEmails.some((e) => normalizeEmail(e) === ownerEmail));
   const ownerGroupId =
-    existingOwnerStore?.ownerGroupId || `owner-${ownerEmail.replace(/[^a-z0-9]/g, '-')}`;
+    targetExistingGroup?.id || `owner-${ownerEmail.replace(/[^a-z0-9]/g, '-')}-${generateUuid().slice(0, 4)}`;
 
   const businessUnits: StoreBusinessUnit[] = input.businessUnits.slice(0, 2).map((u, idx) => ({
     slot: (idx === 0 ? 1 : 2) as 1 | 2,
@@ -302,6 +358,9 @@ export function createStoreFromWizard(
     note: 'Created via New Shop Wizard',
   });
 
+  const addOnStart = licBuilt.nextFields.startDate;
+  const addOnEnd = licBuilt.nextFields.endDate || addDaysToDateStr(addOnStart, 365);
+
   const baseUsers: StoreUser[] = [];
   const tempStoreForSeats: StoreRecord = {
     id: storeId,
@@ -315,6 +374,7 @@ export function createStoreFromWizard(
     presetType: input.presetType,
     businessUnits,
     enabledAddons: sanitizedAddons,
+    addOns: buildDefaultStoreAddOns(sanitizedAddons, addOnStart, addOnEnd, input.createdByEmail),
     allowedBillingModes: input.allowedBillingModes,
     templateSelection: input.templateSelection,
     users: baseUsers,
@@ -346,8 +406,9 @@ export function createStoreFromWizard(
     tempStoreForSeats.users.push({ ...cand, isExtraAddon: check.isExtraAddon });
   }
 
-  // Ensure owner email can sign in as admin if no explicit user used ownerEmail
+  // Ensure standalone single-store owner can sign in as admin if no explicit admin user was added
   if (
+    !input.existingOwnerGroupId &&
     !tempStoreForSeats.users.some((u) => normalizeEmail(u.email) === ownerEmail) &&
     tempStoreForSeats.users.filter((u) => u.role === 'admin' && u.active).length === 0
   ) {
@@ -373,6 +434,7 @@ export function createStoreFromWizard(
           id: `sale-${generateUuid().slice(0, 8)}`,
           storeId,
           companyName,
+          itemKind: 'licence',
           planMode: input.planMode,
           amountInr: licBuilt.nextFields.amountInr,
           status: 'Paid',
@@ -383,10 +445,34 @@ export function createStoreFromWizard(
         }
       : null;
 
+  const todayStr = toIsoDateOnly(new Date());
+  const nextOwnerGroups: OwnerGroup[] = targetExistingGroup
+    ? state.ownerGroups.map((g) =>
+        g.id === targetExistingGroup.id
+          ? {
+              ...g,
+              storeIds: g.storeIds.includes(storeId) ? g.storeIds : [...g.storeIds, storeId],
+              updatedAt: todayStr,
+            }
+          : g,
+      )
+    : [
+        ...state.ownerGroups,
+        {
+          id: ownerGroupId,
+          name: `${companyName} Group`,
+          ownerEmails: [ownerEmail],
+          storeIds: [storeId],
+          createdAt: todayStr,
+          updatedAt: todayStr,
+        },
+      ];
+
   return {
     createdStore: tempStoreForSeats,
     nextState: {
       ...state,
+      ownerGroups: nextOwnerGroups,
       stores: [...state.stores, tempStoreForSeats],
       sales: saleRecord ? [saleRecord, ...state.sales] : state.sales,
       trialUsed: nextTrialUsed,
@@ -472,5 +558,213 @@ export function appendBillAuditLog(
   return {
     ...state,
     billAuditLogs: [entry, ...state.billAuditLogs],
+  };
+}
+
+export function applyStoreAddOnInState(
+  state: PlatformState,
+  params: {
+    storeId: string;
+    addOnId: AddonId;
+    amountInr: number;
+    startDate: string;
+    preset: AddOnDurationPreset;
+    customEndDate?: string;
+    changedBy: string;
+    paymentMode?: SaleRecord['paymentMode'];
+    reference?: string;
+    note?: string;
+    referenceDate?: Date | string;
+  },
+): PlatformState {
+  const target = state.stores.find((s) => s.id === params.storeId);
+  if (!target) throw new Error(`Store not found: ${params.storeId}`);
+
+  const { nextStore, historyEntry } = enableOrRenewStoreAddOn(target, {
+    addOnId: params.addOnId,
+    amountInr: params.amountInr,
+    startDate: params.startDate,
+    preset: params.preset,
+    customEndDate: params.customEndDate,
+    changedBy: params.changedBy,
+    note: params.note,
+    referenceDate: params.referenceDate,
+  });
+
+  const saleLineItem: SaleRecord = {
+    id: `sale-addon-${generateUuid().slice(0, 8)}`,
+    storeId: target.id,
+    companyName: target.companyName,
+    itemKind: 'addon',
+    addOnId: params.addOnId,
+    planMode: 'addon',
+    amountInr: historyEntry.amountInr,
+    status: 'Paid',
+    paymentMode: historyEntry.amountInr === 0 ? 'Complimentary' : (params.paymentMode ?? 'UPI'),
+    date: params.startDate,
+    reference: (params.reference || '').trim() || `ADDON-${historyEntry.id.slice(0, 6).toUpperCase()}`,
+    note: `Add-on ${params.addOnId} (${historyEntry.action}: ${historyEntry.startDate} to ${historyEntry.endDate})`,
+  };
+
+  return {
+    ...state,
+    stores: state.stores.map((s) => (s.id === target.id ? nextStore : s)),
+    sales: [saleLineItem, ...state.sales],
+  };
+}
+
+export function removeStoreAddOnInState(
+  state: PlatformState,
+  storeId: string,
+  addOnId: AddonId,
+): PlatformState {
+  return {
+    ...state,
+    stores: state.stores.map((s) =>
+      s.id === storeId ? disableStoreAddOn(s, addOnId) : s,
+    ),
+  };
+}
+
+function normalizeOwnerEmailsList(emails: string[]): string[] {
+  const dedup = Array.from(
+    new Set(emails.map(normalizeEmail).filter((e) => e && e.includes('@'))),
+  );
+  if (dedup.length === 0) {
+    throw new Error('At least 1 valid owner Gmail ID is required.');
+  }
+  if (dedup.length > 2) {
+    throw new Error('An owner group supports 1 or 2 owner Gmail IDs.');
+  }
+  return dedup;
+}
+
+export function createOwnerGroupInState(
+  state: PlatformState,
+  input: {
+    name: string;
+    ownerEmails: string[];
+    storeIds?: string[];
+  },
+): { nextState: PlatformState; createdGroup: OwnerGroup } {
+  const name = input.name.trim();
+  if (!name) throw new Error('Owner group name is required.');
+  const ownerEmails = normalizeOwnerEmailsList(input.ownerEmails);
+  const storeIds = Array.from(new Set(input.storeIds ?? []));
+  const today = toIsoDateOnly(new Date());
+
+  const createdGroup: OwnerGroup = {
+    id: `owner-grp-${generateUuid().slice(0, 8)}`,
+    name,
+    ownerEmails,
+    storeIds,
+    createdAt: today,
+    updatedAt: today,
+  };
+
+  // Remove any assigned stores from previous groups so each store belongs to at most 1 group
+  const cleanedGroups = state.ownerGroups.map((g) => ({
+    ...g,
+    storeIds: g.storeIds.filter((id) => !storeIds.includes(id)),
+  }));
+
+  const nextStores = state.stores.map((s) =>
+    storeIds.includes(s.id) ? { ...s, ownerGroupId: createdGroup.id, updatedAt: today } : s,
+  );
+
+  return {
+    createdGroup,
+    nextState: {
+      ...state,
+      ownerGroups: [...cleanedGroups, createdGroup],
+      stores: nextStores,
+    },
+  };
+}
+
+export function updateOwnerGroupEmailsInState(
+  state: PlatformState,
+  groupId: string,
+  ownerEmails: string[],
+  name?: string,
+): PlatformState {
+  const cleaned = normalizeOwnerEmailsList(ownerEmails);
+  const today = toIsoDateOnly(new Date());
+  return {
+    ...state,
+    ownerGroups: state.ownerGroups.map((g) =>
+      g.id === groupId
+        ? {
+            ...g,
+            name: name?.trim() || g.name,
+            ownerEmails: cleaned,
+            updatedAt: today,
+          }
+        : g,
+    ),
+  };
+}
+
+export function addOrMoveStoreToOwnerGroupInState(
+  state: PlatformState,
+  storeId: string,
+  targetGroupId: string,
+): PlatformState {
+  const targetGroup = state.ownerGroups.find((g) => g.id === targetGroupId);
+  const targetStore = state.stores.find((s) => s.id === storeId && !s.isInternalCompanyStore);
+  if (!targetGroup || !targetStore) {
+    throw new Error('Selected store or owner group was not found.');
+  }
+  const today = toIsoDateOnly(new Date());
+  return {
+    ...state,
+    ownerGroups: state.ownerGroups.map((g) => {
+      if (g.id === targetGroupId) {
+        return {
+          ...g,
+          storeIds: g.storeIds.includes(storeId) ? g.storeIds : [...g.storeIds, storeId],
+          updatedAt: today,
+        };
+      }
+      if (g.storeIds.includes(storeId)) {
+        return {
+          ...g,
+          storeIds: g.storeIds.filter((id) => id !== storeId),
+          updatedAt: today,
+        };
+      }
+      return g;
+    }),
+    stores: state.stores.map((s) =>
+      s.id === storeId ? { ...s, ownerGroupId: targetGroupId, updatedAt: today } : s,
+    ),
+  };
+}
+
+/**
+ * Unlinks a branch store from an owner group while keeping 100% of the store's data intact.
+ */
+export function unlinkStoreFromOwnerGroupInState(
+  state: PlatformState,
+  groupId: string,
+  storeId: string,
+): PlatformState {
+  const today = toIsoDateOnly(new Date());
+  return {
+    ...state,
+    ownerGroups: state.ownerGroups.map((g) =>
+      g.id === groupId
+        ? {
+            ...g,
+            storeIds: g.storeIds.filter((id) => id !== storeId),
+            updatedAt: today,
+          }
+        : g,
+    ),
+    stores: state.stores.map((s) =>
+      s.id === storeId && s.ownerGroupId === groupId
+        ? { ...s, ownerGroupId: `standalone-${s.id}`, updatedAt: today }
+        : s,
+    ),
   };
 }

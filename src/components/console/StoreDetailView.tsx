@@ -4,6 +4,7 @@ import {
   Check,
   KeyRound,
   MonitorSmartphone,
+  PackageCheck,
   PauseCircle,
   PlayCircle,
   Plus,
@@ -33,9 +34,16 @@ import {
   BusinessAccessScope,
   LicenceMode,
   PlatformState,
+  SaleRecord,
   StoreRecord,
   StoreUser,
 } from '../../types/platform';
+import {
+  AddOnDurationPreset,
+  computeAddOnEndDate,
+  computeAddOnRenewalBaseDate,
+  deriveAddOnStatus,
+} from '../../utils/addOnLogic';
 import { ROLE_PERMISSIONS } from '../../utils/directoryLogic';
 import { detectDeviceCapabilities } from '../../utils/adminSettings';
 import { deriveHybridStatus } from '../../utils/hybridLogic';
@@ -51,8 +59,10 @@ import {
   toIsoDateOnly,
 } from '../../utils/licenceLogic';
 import {
+  applyStoreAddOnInState,
   buildBusinessConfigsForStore,
   changeStoreLicenceInState,
+  removeStoreAddOnInState,
 } from '../../services/platformStore';
 import { generateUuid } from '../../utils/money';
 import { DeviceSettingsPage } from '../admin/DeviceSettingsPage';
@@ -81,7 +91,7 @@ interface StoreDetailViewProps {
   onNotify: (msg: string) => void;
 }
 
-type StoreDetailTab = 'general' | 'template' | 'users' | 'licence' | 'devices_sync';
+type StoreDetailTab = 'general' | 'addons' | 'template' | 'users' | 'licence' | 'devices_sync';
 
 export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
   store,
@@ -134,6 +144,16 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
   const [licRef, setLicRef] = useState<string>('');
   const [licNote, setLicNote] = useState<string>('');
   const [licError, setLicError] = useState<string | null>(null);
+
+  // Per-Store Add-on Enable / Renew Form
+  const [editingAddOnId, setEditingAddOnId] = useState<AddonId | null>(null);
+  const [addonAmount, setAddonAmount] = useState<string>('0');
+  const [addonStartDate, setAddonStartDate] = useState<string>(today);
+  const [addonPreset, setAddonPreset] = useState<AddOnDurationPreset>('+30d');
+  const [addonCustomEnd, setAddonCustomEnd] = useState<string>(addDaysToDateStr(today, 30));
+  const [addonPayMode, setAddonPayMode] = useState<SaleRecord['paymentMode']>('UPI');
+  const [addonRef, setAddonRef] = useState<string>('');
+  const [addonError, setAddonError] = useState<string | null>(null);
 
   const capabilities = useMemo(() => detectDeviceCapabilities(), []);
   const liveHybridStatus = useMemo(() => deriveHybridStatus(hybridState), [hybridState]);
@@ -327,7 +347,8 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
       <div className="flex flex-wrap gap-1.5 bg-white border border-slate-200 rounded-xl p-1.5">
         {(
           [
-            { id: 'general', label: 'Profile, Add-ons & Modes', icon: Store },
+            { id: 'general', label: 'Profile & Modes', icon: Store },
+            { id: 'addons', label: `Add-ons (${store.addOns.length})`, icon: PackageCheck },
             { id: 'template', label: 'Store Invoice Template (1 per store)', icon: ShieldCheck },
             { id: 'users', label: `Users & Roles (${draft.users.filter((u) => u.active).length})`, icon: Users },
             { id: 'licence', label: 'Licence & History', icon: KeyRound },
@@ -545,60 +566,380 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
               ))}
             </section>
 
-            <section className="lg:col-span-8 bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
-              <h3 className="text-sm font-bold text-slate-900">
-                Feature Flags &amp; Add-ons (Completed only · Build on process disabled)
-              </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {ADDONS_CATALOG.map((addon) => {
-                  const isBuild = addon.status === 'build_on_process';
-                  const checked = !isBuild && draft.enabledAddons.includes(addon.id);
+            <section className="lg:col-span-8 bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Active Store Add-ons ({store.addOns.length})
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Per-store add-ons track manual INR amounts, validity dates, history, and Sales
+                    &amp; Renewals line items.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTab('addons')}
+                  className="h-8 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold cursor-pointer"
+                >
+                  Manage Add-ons
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {store.addOns.map((a) => {
+                  const cat = ADDONS_CATALOG.find((c) => c.id === a.addOnId);
+                  const st = deriveAddOnStatus(a.endDate);
                   return (
-                    <label
-                      key={addon.id}
-                      data-testid={`store-addon-${addon.id}`}
-                      className={`flex items-start gap-2 p-2.5 rounded-lg border ${
-                        isBuild
-                          ? 'border-slate-200 bg-slate-50 opacity-60 cursor-not-allowed'
-                          : 'border-slate-200 hover:bg-slate-50 cursor-pointer'
+                    <span
+                      key={a.addOnId}
+                      className={`px-2 py-1 rounded-lg border text-[11px] font-semibold ${
+                        st === 'Expired'
+                          ? 'border-rose-200 bg-rose-50 text-rose-800'
+                          : st === 'Expiring'
+                            ? 'border-amber-200 bg-amber-50 text-amber-900'
+                            : 'border-emerald-200 bg-emerald-50 text-emerald-800'
                       }`}
                     >
-                      <input
-                        type="checkbox"
-                        disabled={isBuild}
-                        checked={checked}
-                        onChange={() => {
-                          if (isBuild) return;
-                          setDraft((prev) => ({
-                            ...prev,
-                            enabledAddons: prev.enabledAddons.includes(addon.id)
-                              ? prev.enabledAddons.filter((x) => x !== addon.id)
-                              : [...prev.enabledAddons, addon.id],
-                          }));
-                        }}
-                        className="mt-0.5"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="font-semibold text-slate-900">{addon.name}</span>
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
-                              isBuild
-                                ? 'bg-amber-100 text-amber-800'
-                                : 'bg-emerald-100 text-emerald-800'
-                            }`}
-                          >
-                            {isBuild ? 'Build on process' : 'Completed'}
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-slate-500">{addon.description}</div>
-                      </div>
-                    </label>
+                      {cat?.name ?? a.addOnId} · {st} (exp {a.endDate})
+                    </span>
                   );
                 })}
               </div>
             </section>
           </div>
+        </div>
+      )}
+
+      {tab === 'addons' && (
+        <div data-testid="store-addons-panel" className="space-y-4 text-xs">
+          <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">
+                Per-Store Add-ons (Manual Amount · +30 days / +1 year / Custom Date)
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                Enabling or renewing writes a history row and records a line item in Sales &amp;
+                Renewals. Expired add-ons turn their module Read-Only without deleting data.
+                Partner + Money Flow auto-enables and extends Money Flow.
+              </p>
+            </div>
+
+            {addonError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800 font-semibold"
+              >
+                {addonError}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {ADDONS_CATALOG.map((cat) => {
+                const isBuild = cat.status === 'build_on_process';
+                const current = store.addOns.find((a) => a.addOnId === cat.id);
+                const derivedStatus = current ? deriveAddOnStatus(current.endDate) : null;
+                const dLeft = current ? computeDaysLeft(current.endDate) : null;
+                const isEditingThis = editingAddOnId === cat.id;
+
+                return (
+                  <div
+                    key={cat.id}
+                    data-testid={`store-addon-${cat.id}`}
+                    className={`rounded-xl border p-3.5 space-y-2.5 ${
+                      isBuild
+                        ? 'border-slate-200 bg-slate-50 opacity-70'
+                        : current
+                          ? 'border-blue-200 bg-white'
+                          : 'border-slate-200 bg-white'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="font-bold text-slate-900">{cat.name}</div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">{cat.description}</div>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                          isBuild
+                            ? 'bg-amber-100 text-amber-900'
+                            : derivedStatus === 'Expired'
+                              ? 'bg-rose-100 text-rose-800'
+                              : derivedStatus === 'Expiring'
+                                ? 'bg-amber-100 text-amber-900'
+                                : derivedStatus === 'Active'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {isBuild
+                          ? 'Build on process'
+                          : derivedStatus
+                            ? `${derivedStatus}${dLeft !== null ? ` (${dLeft}d)` : ''}`
+                            : 'Not enabled'}
+                      </span>
+                    </div>
+
+                    {current && (
+                      <div className="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                        <span>
+                          {current.startDate} → {current.endDate}
+                        </span>
+                        <span className="font-bold text-slate-900">
+                          ₹{current.amountInr.toLocaleString('en-IN')}
+                        </span>
+                      </div>
+                    )}
+
+                    {!isBuild && !isEditingThis && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          data-testid={`addon-open-form-${cat.id}`}
+                          onClick={() => {
+                            setAddonError(null);
+                            setEditingAddOnId(cat.id);
+                            setAddonAmount(String(current?.amountInr ?? 0));
+                            setAddonStartDate(today);
+                            setAddonPreset('+30d');
+                            const base = current
+                              ? computeAddOnRenewalBaseDate(current.endDate, today)
+                              : today;
+                            setAddonCustomEnd(addDaysToDateStr(base, 30));
+                            setAddonRef('');
+                          }}
+                          className="h-8 px-3 rounded-lg bg-blue-700 hover:bg-blue-800 text-white font-bold cursor-pointer"
+                        >
+                          {current ? 'Renew / Extend' : 'Enable Add-on'}
+                        </button>
+                        {current && (
+                          <button
+                            type="button"
+                            data-testid={`addon-disable-${cat.id}`}
+                            onClick={() => {
+                              const next = removeStoreAddOnInState(
+                                platformState,
+                                store.id,
+                                cat.id,
+                              );
+                              onUpdatePlatformState(next);
+                              const updated = next.stores.find((s) => s.id === store.id);
+                              if (updated) {
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  addOns: updated.addOns,
+                                  enabledAddons: updated.enabledAddons,
+                                }));
+                              }
+                              onNotify(`Disabled ${cat.name} for ${store.companyName}.`);
+                            }}
+                            className="h-8 px-2.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 font-semibold cursor-pointer"
+                          >
+                            Disable
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {!isBuild && isEditingThis && (
+                      <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-3 space-y-2.5">
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block font-semibold text-slate-700 mb-1">
+                              Amount (INR) *
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              data-testid={`addon-amount-input-${cat.id}`}
+                              value={addonAmount}
+                              onChange={(e) => setAddonAmount(e.target.value)}
+                              className="w-full h-8 px-2.5 rounded-lg border border-slate-300 bg-white font-mono"
+                            />
+                          </div>
+                          <div>
+                            <label className="block font-semibold text-slate-700 mb-1">
+                              Start Date
+                            </label>
+                            <input
+                              type="date"
+                              data-testid={`addon-start-input-${cat.id}`}
+                              value={addonStartDate}
+                              onChange={(e) => setAddonStartDate(e.target.value)}
+                              className="w-full h-8 px-2.5 rounded-lg border border-slate-300 bg-white"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <div className="font-semibold text-slate-700">
+                            End Date ({current ? 'extends from active end date' : 'from start date'})
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {(
+                              [
+                                { id: '+30d', label: '+30 days' },
+                                { id: '+1y', label: '+1 year' },
+                                { id: 'custom', label: 'Custom date' },
+                              ] as { id: AddOnDurationPreset; label: string }[]
+                            ).map((btn) => (
+                              <button
+                                key={btn.id}
+                                type="button"
+                                data-testid={`addon-preset-${cat.id}-${btn.id}`}
+                                onClick={() => {
+                                  setAddonPreset(btn.id);
+                                  if (btn.id !== 'custom') {
+                                    const base = current
+                                      ? computeAddOnRenewalBaseDate(current.endDate, today)
+                                      : addonStartDate;
+                                    setAddonCustomEnd(computeAddOnEndDate(base, btn.id));
+                                  }
+                                }}
+                                className={`h-7 px-2.5 rounded-md border font-semibold cursor-pointer ${
+                                  addonPreset === btn.id
+                                    ? 'border-blue-600 bg-blue-700 text-white'
+                                    : 'border-slate-300 bg-white text-slate-700'
+                                }`}
+                              >
+                                {btn.label}
+                              </button>
+                            ))}
+                          </div>
+                          {addonPreset === 'custom' && (
+                            <input
+                              type="date"
+                              data-testid={`addon-custom-end-${cat.id}`}
+                              value={addonCustomEnd}
+                              onChange={(e) => setAddonCustomEnd(e.target.value)}
+                              className="w-full h-8 px-2.5 rounded-lg border border-slate-300 bg-white"
+                            />
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <select
+                            value={addonPayMode}
+                            onChange={(e) =>
+                              setAddonPayMode(e.target.value as SaleRecord['paymentMode'])
+                            }
+                            className="h-8 px-2 rounded-lg border border-slate-300 bg-white"
+                          >
+                            <option value="UPI">UPI</option>
+                            <option value="Bank Transfer">Bank Transfer</option>
+                            <option value="Card">Card</option>
+                            <option value="Cash">Cash</option>
+                          </select>
+                          <input
+                            type="text"
+                            value={addonRef}
+                            onChange={(e) => setAddonRef(e.target.value)}
+                            placeholder="Payment Reference"
+                            className="h-8 px-2.5 rounded-lg border border-slate-300 bg-white"
+                          />
+                        </div>
+
+                        <div className="flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditingAddOnId(null)}
+                            className="h-8 px-3 rounded-lg border border-slate-300 bg-white font-semibold cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`addon-save-btn-${cat.id}`}
+                            onClick={() => {
+                              setAddonError(null);
+                              try {
+                                const amt = parseFloat(addonAmount);
+                                const next = applyStoreAddOnInState(platformState, {
+                                  storeId: store.id,
+                                  addOnId: cat.id,
+                                  amountInr: Number.isFinite(amt) ? amt : -1,
+                                  startDate: addonStartDate,
+                                  preset: addonPreset,
+                                  customEndDate:
+                                    addonPreset === 'custom' ? addonCustomEnd : undefined,
+                                  changedBy: actorEmail,
+                                  paymentMode: addonPayMode,
+                                  reference: addonRef,
+                                });
+                                onUpdatePlatformState(next);
+                                const updated = next.stores.find((s) => s.id === store.id);
+                                if (updated) {
+                                  setDraft((prev) => ({
+                                    ...prev,
+                                    addOns: updated.addOns,
+                                    enabledAddons: updated.enabledAddons,
+                                  }));
+                                }
+                                setEditingAddOnId(null);
+                                onNotify(
+                                  `${current ? 'Renewed' : 'Enabled'} ${cat.name} and recorded Sales & Renewals line item.`,
+                                );
+                              } catch (err) {
+                                setAddonError(
+                                  err instanceof Error ? err.message : 'Could not save add-on.',
+                                );
+                              }
+                            }}
+                            className="h-8 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold cursor-pointer"
+                          >
+                            Save &amp; Record Sale
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Per-Store Add-on History */}
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 font-bold text-sm text-slate-900">
+              Add-on History ({store.addOns.flatMap((a) => a.history).length})
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold text-slate-500">
+                    <th className="py-2 px-4">Add-on</th>
+                    <th className="py-2 px-3">Action</th>
+                    <th className="py-2 px-3 text-right">Amount</th>
+                    <th className="py-2 px-3">Period</th>
+                    <th className="py-2 px-3">By</th>
+                    <th className="py-2 px-4">At</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {store.addOns
+                    .flatMap((a) => a.history)
+                    .sort((a, b) => b.changedAt.localeCompare(a.changedAt))
+                    .map((h) => (
+                      <tr key={h.id}>
+                        <td className="py-2 px-4 font-semibold">
+                          {ADDONS_CATALOG.find((c) => c.id === h.addOnId)?.name ?? h.addOnId}
+                        </td>
+                        <td className="py-2 px-3 capitalize">{h.action.replace('_', ' ')}</td>
+                        <td className="py-2 px-3 text-right font-mono font-bold">
+                          ₹{h.amountInr.toLocaleString('en-IN')}
+                        </td>
+                        <td className="py-2 px-3 font-mono">
+                          {h.startDate} → {h.endDate}
+                        </td>
+                        <td className="py-2 px-3">{h.changedBy}</td>
+                        <td className="py-2 px-4 font-mono text-slate-500">
+                          {h.changedAt.slice(0, 16).replace('T', ' ')}
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
         </div>
       )}
 

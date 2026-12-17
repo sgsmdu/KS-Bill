@@ -4,9 +4,11 @@ import {
   Building2,
   LogOut,
   Package,
+  PieChart,
   Settings,
   ShieldCheck,
   Users,
+  Wallet,
 } from 'lucide-react';
 import { BusinessInvoiceConfig } from '../types/adminSettings';
 import { AddonId, AuthSessionSource, PlatformRole } from '../types/platform';
@@ -27,6 +29,7 @@ interface WorkspaceShellProps {
   planBanner?: ShopPlanBannerInfo;
   onNavigate: (view: WorkspaceView) => void;
   onSwitchToConsole?: () => void;
+  onSwitchToOwnerView?: () => void;
   onSignOut?: () => void;
   businesses?: BusinessInvoiceConfig[];
   activeBusinessId?: string;
@@ -64,6 +67,20 @@ const ALL_NAV_ITEMS: {
     icon: Building2,
   },
   {
+    id: 'money_flow',
+    label: 'Money Flow',
+    shortLabel: 'Money Flow',
+    testId: 'nav-money-flow',
+    icon: Wallet,
+  },
+  {
+    id: 'partner',
+    label: 'Partners & Profit',
+    shortLabel: 'Partners',
+    testId: 'nav-partner',
+    icon: PieChart,
+  },
+  {
     id: 'admin',
     label: 'Shop Settings',
     shortLabel: 'Settings',
@@ -80,6 +97,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
   planBanner,
   onNavigate,
   onSwitchToConsole,
+  onSwitchToOwnerView,
   onSignOut,
   businesses,
   activeBusinessId,
@@ -186,6 +204,29 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   className="h-7 px-2.5 rounded-md bg-slate-900 text-white text-xs font-bold cursor-default"
                 >
                   Billing
+                </button>
+              </div>
+            )}
+
+            {onSwitchToOwnerView && (
+              <div
+                data-testid="owner-role-switcher"
+                className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 border border-slate-200 shrink-0"
+              >
+                <button
+                  type="button"
+                  data-testid="toggle-owner-view-btn"
+                  onClick={onSwitchToOwnerView}
+                  className="h-7 px-2.5 rounded-md text-slate-600 hover:text-slate-900 text-xs font-semibold cursor-pointer"
+                >
+                  Owner view
+                </button>
+                <button
+                  type="button"
+                  data-testid="toggle-shop-view-active"
+                  className="h-7 px-2.5 rounded-md bg-slate-900 text-white text-xs font-bold cursor-default"
+                >
+                  Shop
                 </button>
               </div>
             )}

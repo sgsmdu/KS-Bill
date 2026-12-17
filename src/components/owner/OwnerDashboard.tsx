@@ -6,10 +6,14 @@ import {
   Lock,
   LogOut,
   Package,
+  PieChart,
   ReceiptText,
   Store,
+  Wallet,
 } from 'lucide-react';
 import { ksBillingRepository } from '../../repositories/localBillingRepository';
+import { loadMoneyFlowBucket } from '../../services/moneyFlowStore';
+import { loadPartnerBucket } from '../../services/partnerStore';
 import { AuthSession, StoreRecord } from '../../types/platform';
 import { formatCurrency } from '../../utils/billing';
 import { buildOwnerMultiStoreSummary } from '../../utils/ownerReports';
@@ -18,6 +22,7 @@ import { PrototypeLoginSwitcher } from '../auth/LoginScreen';
 interface OwnerDashboardProps {
   session: AuthSession;
   ownerStores: StoreRecord[];
+  onSwitchToShop?: () => void;
   onPrototypeLogin?: (email: string, displayName?: string) => void;
   onSignOut: () => void;
 }
@@ -25,6 +30,7 @@ interface OwnerDashboardProps {
 export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   session,
   ownerStores,
+  onSwitchToShop,
   onPrototypeLogin,
   onSignOut,
 }) => {
@@ -33,6 +39,9 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       buildOwnerMultiStoreSummary(ownerStores, {
         getInvoices: (bizId) => ksBillingRepository.listInvoices(bizId),
         getItems: (bizId) => ksBillingRepository.listItems(bizId),
+        getPurchaseBills: (bizId) => ksBillingRepository.listPurchaseBills(bizId),
+        getMoneyFlowBucket: (bizId) => loadMoneyFlowBucket(bizId),
+        getPartnerBucket: (bizId) => loadPartnerBucket(bizId),
       }),
     [ownerStores],
   );
@@ -40,7 +49,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   const [selectedBusinessId, setSelectedBusinessId] = useState<string>(
     () => summary.allBusinessReports[0]?.businessId ?? '',
   );
-  const [drillTab, setDrillTab] = useState<'bills' | 'stock'>('bills');
+  const [drillTab, setDrillTab] = useState<'bills' | 'stock' | 'money_flow' | 'partner'>('bills');
 
   const selectedBiz =
     summary.allBusinessReports.find((b) => b.businessId === selectedBusinessId) ??
@@ -75,6 +84,28 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {onSwitchToShop && (
+              <div
+                data-testid="owner-role-switcher"
+                className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 border border-slate-200 shrink-0"
+              >
+                <button
+                  type="button"
+                  data-testid="toggle-owner-view-active"
+                  className="h-7 px-2.5 rounded-md bg-slate-900 text-white text-xs font-bold cursor-default"
+                >
+                  Owner view
+                </button>
+                <button
+                  type="button"
+                  data-testid="toggle-shop-view-btn"
+                  onClick={onSwitchToShop}
+                  className="h-7 px-2.5 rounded-md text-slate-600 hover:text-slate-900 text-xs font-semibold cursor-pointer"
+                >
+                  Shop
+                </button>
+              </div>
+            )}
             {session.authSource === 'test_email' && (
               <span
                 data-testid="test-session-badge"
@@ -266,6 +297,29 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                           {formatCurrency(biz.monthlySalesInr)} · Stock{' '}
                           {formatCurrency(biz.stockValueInr)}
                         </div>
+                        {biz.moneyFlow && (
+                          <div
+                            data-testid={`owner-money-flow-${biz.businessId}`}
+                            className="text-[11px] text-teal-800 font-mono font-semibold mt-0.5"
+                          >
+                            Money Flow: Cash {formatCurrency(biz.moneyFlow.cashBalance)} · Bank{' '}
+                            {formatCurrency(biz.moneyFlow.bankBalance)} · Today In{' '}
+                            +{formatCurrency(biz.moneyFlow.todayInflow)} / Out{' '}
+                            -{formatCurrency(biz.moneyFlow.todayOutflow)} · Mo Exp{' '}
+                            {formatCurrency(biz.moneyFlow.monthlyExpense)}
+                          </div>
+                        )}
+                        {biz.partnerTrack && (
+                          <div
+                            data-testid={`owner-partner-track-${biz.businessId}`}
+                            className="text-[11px] text-indigo-800 font-mono font-semibold mt-0.5"
+                          >
+                            Partners: {biz.partnerTrack.activePartnerCount} · Capital{' '}
+                            {formatCurrency(biz.partnerTrack.totalCapital)} · Net Profit (
+                            {biz.partnerTrack.currentMonthKey}){' '}
+                            {formatCurrency(biz.partnerTrack.currentMonthNetProfit)}
+                          </div>
+                        )}
                       </div>
                       <button
                         type="button"
@@ -391,10 +445,180 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   <Package className="w-3.5 h-3.5" />
                   <span>Stock ({selectedBiz.items.length})</span>
                 </button>
+                <button
+                  type="button"
+                  data-testid="owner-drill-money-flow"
+                  onClick={() => setDrillTab('money_flow')}
+                  className={`h-7 px-3 rounded-md font-semibold flex items-center gap-1 cursor-pointer ${
+                    drillTab === 'money_flow'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  <Wallet className="w-3.5 h-3.5" />
+                  <span>Money Flow</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="owner-drill-partner"
+                  onClick={() => setDrillTab('partner')}
+                  className={`h-7 px-3 rounded-md font-semibold flex items-center gap-1 cursor-pointer ${
+                    drillTab === 'partner'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  <PieChart className="w-3.5 h-3.5" />
+                  <span>Partner Track</span>
+                </button>
               </div>
             </div>
 
-            {drillTab === 'bills' ? (
+            {drillTab === 'partner' ? (
+              <div data-testid="owner-partner-panel" className="p-4 space-y-3">
+                {!selectedBiz.partnerTrack ? (
+                  <div className="py-6 text-center text-slate-500">
+                    Partner + Money Flow add-on is not enabled for {selectedBiz.storeName}.
+                  </div>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                        <div className="text-[11px] text-slate-500">Active Partners</div>
+                        <div className="font-mono font-extrabold text-sm text-slate-900 mt-0.5">
+                          {selectedBiz.partnerTrack.activePartnerCount}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                        <div className="text-[11px] text-slate-500">Total Capital</div>
+                        <div className="font-mono font-extrabold text-sm text-indigo-700 mt-0.5">
+                          {formatCurrency(selectedBiz.partnerTrack.totalCapital)}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                        <div className="text-[11px] text-slate-500">Capital In (Total)</div>
+                        <div className="font-mono font-extrabold text-sm text-emerald-700 mt-0.5">
+                          +{formatCurrency(selectedBiz.partnerTrack.totalCapitalIn)}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                        <div className="text-[11px] text-slate-500">
+                          Payouts / Salary / Share Paid
+                        </div>
+                        <div className="font-mono font-extrabold text-sm text-rose-700 mt-0.5">
+                          -
+                          {formatCurrency(
+                            selectedBiz.partnerTrack.totalWithdrawalsAndDrawings +
+                              selectedBiz.partnerTrack.totalSalaryAndSharePaid,
+                          )}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-indigo-200 bg-indigo-50/60 p-3">
+                        <div className="text-[11px] text-indigo-800">
+                          Net Profit ({selectedBiz.partnerTrack.currentMonthKey})
+                        </div>
+                        <div className="font-mono font-extrabold text-sm text-indigo-950 mt-0.5">
+                          {formatCurrency(selectedBiz.partnerTrack.currentMonthNetProfit)}
+                        </div>
+                      </div>
+                    </div>
+                    {selectedBiz.partnerTrack.statementLines.length > 0 && (
+                      <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-500">
+                              <th className="py-2 px-3">Partner</th>
+                              <th className="py-2 px-3 text-right">Share %</th>
+                              <th className="py-2 px-3 text-right">Capital</th>
+                              <th className="py-2 px-3 text-right">Salary Due</th>
+                              <th className="py-2 px-3 text-right">Share Due</th>
+                              <th className="py-2 px-3 text-right">Payable</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {selectedBiz.partnerTrack.statementLines.map((line) => (
+                              <tr key={line.partnerId}>
+                                <td className="py-2 px-3 font-semibold text-slate-900">
+                                  {line.partnerName}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono">
+                                  {line.sharePercent.toFixed(1)}%
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono">
+                                  {formatCurrency(line.capitalContributed)}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono">
+                                  {formatCurrency(line.salaryDue)}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono text-emerald-700">
+                                  {formatCurrency(line.shareDue)}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono font-bold">
+                                  {formatCurrency(line.balancePayable)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            ) : drillTab === 'money_flow' ? (
+              <div data-testid="owner-money-flow-panel" className="p-4">
+                {!selectedBiz.moneyFlow ? (
+                  <div className="py-6 text-center text-slate-500">
+                    Money Flow add-on is not enabled for {selectedBiz.storeName}.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                      <div className="text-[11px] text-slate-500">Cash Balance</div>
+                      <div className="font-mono font-extrabold text-sm text-emerald-700 mt-0.5">
+                        {formatCurrency(selectedBiz.moneyFlow.cashBalance)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                      <div className="text-[11px] text-slate-500">Bank Balance</div>
+                      <div className="font-mono font-extrabold text-sm text-blue-700 mt-0.5">
+                        {formatCurrency(selectedBiz.moneyFlow.bankBalance)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                      <div className="text-[11px] text-slate-500">Liquid Total</div>
+                      <div className="font-mono font-extrabold text-sm text-slate-900 mt-0.5">
+                        {formatCurrency(selectedBiz.moneyFlow.liquidBalance)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-emerald-200 bg-emerald-50/50 p-3">
+                      <div className="text-[11px] text-emerald-800">Today Inflow</div>
+                      <div className="font-mono font-extrabold text-sm text-emerald-800 mt-0.5">
+                        +{formatCurrency(selectedBiz.moneyFlow.todayInflow)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-rose-200 bg-rose-50/50 p-3">
+                      <div className="text-[11px] text-rose-800">Today Outflow</div>
+                      <div className="font-mono font-extrabold text-sm text-rose-800 mt-0.5">
+                        -{formatCurrency(selectedBiz.moneyFlow.todayOutflow)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                      <div className="text-[11px] text-slate-500">Monthly Expense</div>
+                      <div className="font-mono font-extrabold text-sm text-rose-700 mt-0.5">
+                        {formatCurrency(selectedBiz.moneyFlow.monthlyExpense)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                      <div className="text-[11px] text-slate-500">Monthly Net Flow</div>
+                      <div className="font-mono font-extrabold text-sm text-slate-900 mt-0.5">
+                        {formatCurrency(selectedBiz.moneyFlow.monthlyNetFlow)}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : drillTab === 'bills' ? (
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>

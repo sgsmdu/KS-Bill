@@ -53,6 +53,10 @@ export const NewShopWizardModal: React.FC<NewShopWizardModalProps> = ({
   const [shopType, setShopType] = useState('Retail & POS');
   const [fieldPack, setFieldPack] = useState('Standard POS');
   const [presetType, setPresetType] = useState<BusinessPresetType>('retail');
+  const [branchMode, setBranchMode] = useState<'new_group' | 'existing_group'>('new_group');
+  const [selectedOwnerGroupId, setSelectedOwnerGroupId] = useState<string>(
+    () => platformState.ownerGroups[0]?.id ?? '',
+  );
 
   // Step 2: Plan & Dates
   const [planMode, setPlanMode] = useState<LicenceMode>('yearly');
@@ -161,6 +165,10 @@ export const NewShopWizardModal: React.FC<NewShopWizardModalProps> = ({
         },
         users: cleanedUsers,
         extraUserLimit: enabledAddons.includes('extra_users') ? 3 : 0,
+        existingOwnerGroupId:
+          branchMode === 'existing_group' && selectedOwnerGroupId
+            ? selectedOwnerGroupId
+            : undefined,
         createdByEmail: actorEmail,
       });
 
@@ -240,7 +248,65 @@ export const NewShopWizardModal: React.FC<NewShopWizardModalProps> = ({
           )}
 
           {step === 1 && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-3">
+              {platformState.ownerGroups.length > 0 && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                  <div className="font-bold text-slate-900">Owner Group Assignment</div>
+                  <div className="flex flex-wrap gap-3">
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="wizard-branch-mode"
+                        checked={branchMode === 'new_group'}
+                        onChange={() => setBranchMode('new_group')}
+                      />
+                      <span>New standalone shop / owner group</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="wizard-branch-mode"
+                        data-testid="wizard-existing-group-radio"
+                        checked={branchMode === 'existing_group'}
+                        onChange={() => {
+                          setBranchMode('existing_group');
+                          const grp =
+                            platformState.ownerGroups.find((g) => g.id === selectedOwnerGroupId) ??
+                            platformState.ownerGroups[0];
+                          if (grp) {
+                            setSelectedOwnerGroupId(grp.id);
+                            if (grp.ownerEmails[0]) setOwnerEmail(grp.ownerEmails[0]);
+                          }
+                        }}
+                      />
+                      <span className="font-semibold text-blue-900">
+                        Add as a branch of an existing owner group
+                      </span>
+                    </label>
+                  </div>
+
+                  {branchMode === 'existing_group' && (
+                    <select
+                      data-testid="wizard-existing-group-select"
+                      value={selectedOwnerGroupId}
+                      onChange={(e) => {
+                        setSelectedOwnerGroupId(e.target.value);
+                        const grp = platformState.ownerGroups.find((g) => g.id === e.target.value);
+                        if (grp?.ownerEmails[0]) setOwnerEmail(grp.ownerEmails[0]);
+                      }}
+                      className="w-full h-9 px-3 rounded-lg border border-blue-200 bg-white"
+                    >
+                      {platformState.ownerGroups.map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.name} ({g.ownerEmails.join(', ')} · {g.storeIds.length} store(s))
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">Company / Shop Name *</label>
                 <input
@@ -326,6 +392,7 @@ export const NewShopWizardModal: React.FC<NewShopWizardModalProps> = ({
                   <option value="restaurant">Restaurant / Hotel</option>
                 </select>
               </div>
+            </div>
             </div>
           )}
 

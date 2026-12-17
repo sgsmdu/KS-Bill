@@ -9,11 +9,13 @@ import {
   Mic,
   Package,
   PauseCircle,
+  PieChart,
   ScanBarcode,
   Settings,
   TableProperties,
   User,
   Users,
+  Wallet,
   ChevronDown,
 } from 'lucide-react';
 import { BusinessInvoiceConfig } from '../types/adminSettings';
@@ -38,6 +40,7 @@ interface BillingHeaderProps {
   enabledAddons?: AddonId[];
   planBanner?: ShopPlanBannerInfo;
   onSwitchToConsole?: () => void;
+  onSwitchToOwnerView?: () => void;
   onSignOut?: () => void;
   prototypeEmail?: string | null;
   onPrototypeLogin?: (email: string, displayName?: string) => void;
@@ -75,6 +78,7 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
   enabledAddons = ['inventory_stock', 'purchase_ocr', 'customers_directory', 'vendors_directory', 'voice_billing', 'reports_analytics'],
   planBanner,
   onSwitchToConsole,
+  onSwitchToOwnerView,
   onSignOut,
   prototypeEmail,
   onPrototypeLogin,
@@ -230,6 +234,29 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
                 className="h-7 px-2.5 rounded-md bg-slate-900 text-white text-xs font-bold cursor-default"
               >
                 Billing
+              </button>
+            </div>
+          )}
+
+          {onSwitchToOwnerView && (
+            <div
+              data-testid="owner-role-switcher"
+              className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 border border-slate-200 shrink-0"
+            >
+              <button
+                type="button"
+                data-testid="toggle-owner-view-btn"
+                onClick={onSwitchToOwnerView}
+                className="h-7 px-2.5 rounded-md text-slate-600 hover:text-slate-900 text-xs font-semibold cursor-pointer"
+              >
+                Owner view
+              </button>
+              <button
+                type="button"
+                data-testid="toggle-shop-view-active"
+                className="h-7 px-2.5 rounded-md bg-slate-900 text-white text-xs font-bold cursor-default"
+              >
+                Shop
               </button>
             </div>
           )}
@@ -481,6 +508,48 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
                         <div>
                           <div className="text-xs font-semibold text-slate-900">Vendor Directory</div>
                           <div className="text-[11px] text-slate-500">Suppliers, Purchases &amp; Payable</div>
+                        </div>
+                      </button>
+                    )}
+                    {visibleNavIds.includes('money_flow') && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-money-flow"
+                        onClick={() => {
+                          setModulesOpen(false);
+                          onOpenWorkspace('money_flow');
+                        }}
+                        className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <Wallet className="w-4 h-4 text-teal-700 shrink-0" aria-hidden="true" />
+                        <div>
+                          <div className="text-xs font-semibold text-slate-900">Money Flow</div>
+                          <div className="text-[11px] text-slate-500">
+                            Cash/Bank Balances, Day Book &amp; Expenses
+                          </div>
+                        </div>
+                      </button>
+                    )}
+                    {visibleNavIds.includes('partner') && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-partner"
+                        onClick={() => {
+                          setModulesOpen(false);
+                          onOpenWorkspace('partner');
+                        }}
+                        className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <PieChart className="w-4 h-4 text-indigo-700 shrink-0" aria-hidden="true" />
+                        <div>
+                          <div className="text-xs font-semibold text-slate-900">
+                            Partners &amp; Profit Sharing
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            Capital, Share %, Partner Ledger &amp; Statements
+                          </div>
                         </div>
                       </button>
                     )}

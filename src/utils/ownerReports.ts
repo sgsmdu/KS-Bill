@@ -1,8 +1,47 @@
+import { isAddonCompleted } from '../data/platformSeed';
 import { CompletedBill, PaymentMethod } from '../types/billing';
-import { ManagedProduct } from '../types/inventory';
+import { ManagedProduct, PurchaseBill } from '../types/inventory';
+import { MoneyFlowBusinessBucket } from '../types/moneyFlow';
+import { PartnerBusinessBucket, PartnerPeriodStatementLine, PartnerShareMode } from '../types/partner';
 import { StoreBusinessUnit, StoreRecord } from '../types/platform';
 import { roundMoney } from './inventoryLogic';
 import { computeDaysLeft, deriveLicenceStatus, toIsoDateOnly } from './licenceLogic';
+import {
+  computeCashFlowPeriods,
+  computeMoneyFlowDashboard,
+  createDefaultMoneyFlowBucket,
+  deriveMoneyFlowLedgerRows,
+} from './moneyFlowLogic';
+import {
+  buildOwnerPartnerTrackSummary,
+  createDefaultPartnerBucket,
+} from './partnerLogic';
+
+export interface OwnerPartnerTrackSummary {
+  enabled: boolean;
+  activePartnerCount: number;
+  shareMode: PartnerShareMode;
+  totalCapital: number;
+  totalMonthlySalary: number;
+  currentMonthKey: string;
+  currentMonthNetProfit: number;
+  distributedPeriodsCount: number;
+  totalCapitalIn: number;
+  totalWithdrawalsAndDrawings: number;
+  totalSalaryAndSharePaid: number;
+  statementLines: PartnerPeriodStatementLine[];
+}
+
+export interface OwnerBusinessMoneyFlowSummary {
+  enabled: boolean;
+  cashBalance: number;
+  bankBalance: number;
+  liquidBalance: number;
+  todayInflow: number;
+  todayOutflow: number;
+  monthlyExpense: number;
+  monthlyNetFlow: number;
+}
 
 export interface OwnerBusinessUnitReport {
   storeId: string;
@@ -21,6 +60,8 @@ export interface OwnerBusinessUnitReport {
   trackedStockItems: number;
   lowOrOutStockCount: number;
   stockValueInr: number;
+  moneyFlow?: OwnerBusinessMoneyFlowSummary;
+  partnerTrack?: OwnerPartnerTrackSummary;
   bills: CompletedBill[];
   items: ManagedProduct[];
 }
@@ -133,6 +174,9 @@ function accumulateBucket(
 export interface BusinessDataLookup {
   getInvoices(businessId: string): CompletedBill[];
   getItems(businessId: string): ManagedProduct[];
+  getPurchaseBills?(businessId: string): PurchaseBill[];
+  getMoneyFlowBucket?(businessId: string): MoneyFlowBusinessBucket;
+  getPartnerBucket?(businessId: string): PartnerBusinessBucket;
 }
 
 export function buildOwnerMultiStoreSummary(
@@ -195,6 +239,58 @@ export function buildOwnerMultiStoreSummary(
         ),
       );
 
+      const storeHasMoneyFlow = store.enabledAddons.filter(isAddonCompleted).includes('money_flow');
+      const storeHasPartner =
+        storeHasMoneyFlow &&
+        store.enabledAddons.filter(isAddonCompleted).includes('partner_money_flow');
+
+      const moneyFlowBucket = storeHasMoneyFlow
+        ? (lookup.getMoneyFlowBucket?.(unit.businessId) ??
+          createDefaultMoneyFlowBucket(unit.businessId, referenceDate))
+        : null;
+
+      let moneyFlow: OwnerBusinessMoneyFlowSummary | undefined;
+      if (storeHasMoneyFlow && moneyFlowBucket) {
+        const purchaseBills = lookup.getPurchaseBills?.(unit.businessId) ?? [];
+        const ledger = deriveMoneyFlowLedgerRows({
+          bucket: moneyFlowBucket,
+          invoices: bills,
+          purchaseBills,
+          referenceDate,
+        });
+        const mfDash = computeMoneyFlowDashboard(moneyFlowBucket, ledger, todayIso);
+        const monthlyPeriods = computeCashFlowPeriods(ledger, 'monthly');
+        const thisMonth = monthlyPeriods.find((p) => p.period === currentMonthPrefix);
+        moneyFlow = {
+          enabled: true,
+          cashBalance: mfDash.totalCashBalance,
+          bankBalance: mfDash.totalBankBalance,
+          liquidBalance: mfDash.totalLiquidBalance,
+          todayInflow: mfDash.todayInflow,
+          todayOutflow: mfDash.todayOutflow,
+          monthlyExpense: thisMonth?.expenses ?? 0,
+          monthlyNetFlow: thisMonth?.netFlow ?? 0,
+        };
+      }
+
+      let partnerTrack: OwnerPartnerTrackSummary | undefined;
+      if (storeHasPartner && moneyFlowBucket) {
+        const partnerBucket =
+          lookup.getPartnerBucket?.(unit.businessId) ??
+          createDefaultPartnerBucket(unit.businessId);
+        const summaryTrack = buildOwnerPartnerTrackSummary({
+          partnerBucket,
+          moneyFlowBucket,
+          invoices: bills,
+          items,
+          referenceDate,
+        });
+        partnerTrack = {
+          enabled: true,
+          ...summaryTrack,
+        };
+      }
+
       const rep: OwnerBusinessUnitReport = {
         storeId: store.id,
         storeName: store.companyName,
@@ -212,6 +308,8 @@ export function buildOwnerMultiStoreSummary(
         trackedStockItems: trackedItems.length,
         lowOrOutStockCount,
         stockValueInr,
+        moneyFlow,
+        partnerTrack,
         bills,
         items,
       };

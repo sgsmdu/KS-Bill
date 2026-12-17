@@ -4,7 +4,14 @@ import { BillingMode } from '../types/billing';
 import { AddonId, DerivedLicenceStatus, PlatformRole, StoreRecord } from '../types/platform';
 import { computeDaysLeft, deriveLicenceStatus, isLicenceUsableForNewBills } from './licenceLogic';
 
-export type ShopWorkspaceView = 'billing' | 'products' | 'customers' | 'vendors' | 'admin';
+export type ShopWorkspaceView =
+  | 'billing'
+  | 'products'
+  | 'customers'
+  | 'vendors'
+  | 'money_flow'
+  | 'partner'
+  | 'admin';
 
 export const SHOP_SETTINGS_TABS: readonly Extract<
   AdminSettingsTab,
@@ -41,6 +48,12 @@ export function getVisibleShopNavIds(
   if (completed.has('vendors_directory')) {
     nav.push('vendors');
   }
+  if (completed.has('money_flow')) {
+    nav.push('money_flow');
+  }
+  if (completed.has('partner_money_flow') && completed.has('money_flow')) {
+    nav.push('partner');
+  }
   // Shop Admin (and Super Admin in Billing toggle) sees limited Shop Settings (Printers, WhatsApp, PDF)
   nav.push('admin');
   return nav;
@@ -59,6 +72,23 @@ export function canAccessShopView(
 
 export function isVoiceBillingAllowed(enabledAddons: AddonId[]): boolean {
   return enabledAddons.filter(isAddonCompleted).includes('voice_billing');
+}
+
+export function isMoneyFlowAllowed(
+  role: PlatformRole,
+  enabledAddons: AddonId[],
+): boolean {
+  if (role === 'cashier' || role === 'owner') return false;
+  return enabledAddons.filter(isAddonCompleted).includes('money_flow');
+}
+
+export function isPartnerModuleAllowed(
+  role: PlatformRole,
+  enabledAddons: AddonId[],
+): boolean {
+  if (role === 'cashier' || role === 'owner') return false;
+  const completed = new Set(enabledAddons.filter(isAddonCompleted));
+  return completed.has('partner_money_flow') && completed.has('money_flow');
 }
 
 export function isInventoryReportsAllowed(

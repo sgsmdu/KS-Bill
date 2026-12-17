@@ -115,12 +115,36 @@ export function parseHashRoute(hash: string): HashRoute | null {
   return null;
 }
 
+export function getOwnerGroupForEmail(
+  email: string,
+  state: PlatformState,
+) {
+  const norm = normalizeEmail(email);
+  if (!norm) return null;
+  return (
+    (state.ownerGroups ?? []).find((g) =>
+      g.ownerEmails.some((e) => normalizeEmail(e) === norm),
+    ) ?? null
+  );
+}
+
 export function getOwnerStoresForEmail(
   email: string,
   state: PlatformState,
 ): StoreRecord[] {
   const norm = normalizeEmail(email);
   if (!norm) return [];
+
+  const group = getOwnerGroupForEmail(norm, state);
+  if (group) {
+    const idSet = new Set(group.storeIds);
+    return state.stores.filter(
+      (s) =>
+        !s.isInternalCompanyStore &&
+        (idSet.has(s.id) || s.ownerGroupId === group.id),
+    );
+  }
+
   const directMatches = state.stores.filter(
     (s) => !s.isInternalCompanyStore && normalizeEmail(s.ownerEmail) === norm,
   );
@@ -176,7 +200,24 @@ export function resolveLoginForGoogleEmail(
     };
   }
 
+  // Find any explicit active Store User role (Admin or Cashier) for this email
+  let matchedShopStore: StoreRecord | null = null;
+  let matchedShopUser: StoreRecord['users'][number] | null = null;
+  for (const store of state.stores) {
+    if (store.isInternalCompanyStore) continue;
+    const found = store.users.find(
+      (u) => u.active && normalizeEmail(u.email) === norm,
+    );
+    if (found) {
+      matchedShopStore = store;
+      matchedShopUser = found;
+      break;
+    }
+  }
+
   // 2. Owner group with 2+ stores -> read-only Owner role (#/owner)
+  // If the same email also has a store Admin/Cashier role, attach linkedShopAccess for "Owner view | Shop" switcher
+  const ownerGroup = getOwnerGroupForEmail(norm, state);
   const ownerStores = getOwnerStoresForEmail(norm, state);
   if (ownerStores.length >= 2) {
     const ownerStoreIds = ownerStores.map((s) => s.id);
@@ -185,56 +226,51 @@ export function resolveLoginForGoogleEmail(
       authorized: true,
       session: {
         email: norm,
-        displayName: options?.displayName?.trim() || ownerStores[0].ownerName || norm,
+        displayName:
+          options?.displayName?.trim() ||
+          ownerGroup?.name ||
+          ownerStores[0].ownerName ||
+          norm,
         role: 'owner',
         authSource,
         storeId: ownerStores[0].id,
-        ownerGroupId: ownerStores[0].ownerGroupId,
+        ownerGroupId: ownerGroup?.id ?? ownerStores[0].ownerGroupId,
         ownerStoreIds,
         allowedBusinessIds: allBizIds,
+        linkedShopAccess:
+          matchedShopStore && matchedShopUser
+            ? {
+                storeId: matchedShopStore.id,
+                role: matchedShopUser.role,
+                allowedBusinessIds: getAllowedBusinessIdsForUser(
+                  matchedShopStore,
+                  matchedShopUser,
+                ),
+                storeUserId: matchedShopUser.id,
+              }
+            : undefined,
       },
     };
   }
 
   // 3. Explicit active Store User (Admin or Cashier)
-  for (const store of state.stores) {
-    if (store.isInternalCompanyStore) continue;
-    const matchedUser = store.users.find(
-      (u) => u.active && normalizeEmail(u.email) === norm,
-    );
-    if (matchedUser) {
-      return {
-        authorized: true,
-        session: {
-          email: norm,
-          displayName: options?.displayName?.trim() || matchedUser.name,
-          role: matchedUser.role,
-          authSource,
-          storeId: store.id,
-          storeUserId: matchedUser.id,
-          allowedBusinessIds: getAllowedBusinessIdsForUser(store, matchedUser),
-        },
-      };
-    }
-  }
-
-  // 4. Single-store owner (owns exactly 1 store and isn't disabled) -> Admin for their shop
-  if (ownerStores.length === 1) {
-    const singleStore = ownerStores[0];
+  if (matchedShopStore && matchedShopUser) {
     return {
       authorized: true,
       session: {
         email: norm,
-        displayName: options?.displayName?.trim() || singleStore.ownerName || norm,
-        role: 'admin',
+        displayName: options?.displayName?.trim() || matchedShopUser.name,
+        role: matchedShopUser.role,
         authSource,
-        storeId: singleStore.id,
-        allowedBusinessIds: singleStore.businessUnits.map((b) => b.businessId),
+        storeId: matchedShopStore.id,
+        storeUserId: matchedShopUser.id,
+        allowedBusinessIds: getAllowedBusinessIdsForUser(matchedShopStore, matchedShopUser),
       },
     };
   }
 
-  // 5. Strict deny: NO fallback to any default store or owner
+  // 4. Strict deny: NO fallback to any default store or owner (owner mail without >= 2 stores
+  // and without an explicit StoreUser role stays unauthorized until assigned)
   return {
     authorized: false,
     reason: 'NO_ACTIVE_LICENCE',
@@ -259,7 +295,10 @@ export function canAccessHashRoute(
     ).length;
     return count >= 2;
   }
-  // #/app: admin, cashier, or super_admin (via Console | Billing toggle on internal store)
+  // #/app: admin, cashier, super_admin (via Console | Billing), or owner with linkedShopAccess (via Owner view | Shop)
+  if (session.role === 'owner') {
+    return Boolean(session.linkedShopAccess);
+  }
   return (
     session.role === 'admin' ||
     session.role === 'cashier' ||

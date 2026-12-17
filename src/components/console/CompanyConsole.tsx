@@ -42,6 +42,7 @@ import {
 import { buildBusinessConfigsForStore } from '../../services/platformStore';
 import { PrototypeLoginSwitcher } from '../auth/LoginScreen';
 import { NewShopWizardModal } from './NewShopWizardModal';
+import { OwnerGroupsTab } from './OwnerGroupsTab';
 import { StoreDetailView } from './StoreDetailView';
 
 interface CompanyConsoleProps {
@@ -66,7 +67,7 @@ interface CompanyConsoleProps {
   onSignOut: () => void;
 }
 
-type ConsoleTab = 'dashboard' | 'customers' | 'sales' | 'addons';
+type ConsoleTab = 'dashboard' | 'customers' | 'owner_groups' | 'sales' | 'addons';
 
 export const CompanyConsole: React.FC<CompanyConsoleProps> = ({
   session,
@@ -276,6 +277,7 @@ export const CompanyConsole: React.FC<CompanyConsoleProps> = ({
               [
                 { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
                 { id: 'customers', label: `Customers (${customerStores.length})`, icon: Store },
+                { id: 'owner_groups', label: `Owner Groups (${platformState.ownerGroups.length})`, icon: Users },
                 { id: 'sales', label: 'Sales & Renewals', icon: CreditCard },
                 { id: 'addons', label: 'Add-ons & Fields', icon: PackageCheck },
               ] as { id: ConsoleTab; label: string; icon: React.ComponentType<{ className?: string }> }[]
@@ -651,7 +653,20 @@ export const CompanyConsole: React.FC<CompanyConsoleProps> = ({
                             <td className="py-2.5 px-4 font-bold text-slate-900">
                               {sale.companyName}
                             </td>
-                            <td className="py-2.5 px-3 capitalize">{sale.planMode}</td>
+                            <td className="py-2.5 px-3">
+                              {sale.itemKind === 'addon' ? (
+                                <span className="inline-flex items-center gap-1">
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[10px] font-bold">
+                                    Add-on
+                                  </span>
+                                  <span className="text-slate-800 font-semibold">
+                                    {sale.note || sale.addOnId || 'Add-on'}
+                                  </span>
+                                </span>
+                              ) : (
+                                <span className="capitalize">{sale.planMode}</span>
+                              )}
+                            </td>
                             <td className="py-2.5 px-3 text-right font-mono font-bold">
                               ₹{sale.amountInr.toLocaleString('en-IN')}
                             </td>
@@ -731,7 +746,9 @@ export const CompanyConsole: React.FC<CompanyConsoleProps> = ({
                   <p className="text-[11px] text-slate-500">
                     Only <strong>Completed</strong> add-ons can be assigned to stores.{' '}
                     <strong>Build on process</strong> items stay disabled in the Console and are
-                    never rendered in the Shop App.
+                    never rendered in the Shop App. Add-on prices are entered manually per store
+                    when enabling/renewing (no fixed catalogue prices). Enabling{' '}
+                    <strong>Partner + Money Flow</strong> auto-includes <strong>Money Flow</strong>.
                   </p>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
@@ -767,6 +784,14 @@ export const CompanyConsole: React.FC<CompanyConsoleProps> = ({
                   })}
                 </div>
               </div>
+            )}
+            {activeTab === 'owner_groups' && (
+              <OwnerGroupsTab
+                platformState={platformState}
+                onUpdatePlatformState={onUpdatePlatformState}
+                onOpenStoreDetail={(storeId) => setSelectedStoreId(storeId)}
+                onNotify={flash}
+              />
             )}
           </>
         )}
