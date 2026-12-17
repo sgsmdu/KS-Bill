@@ -233,6 +233,14 @@ export const CompanyConsole: React.FC<CompanyConsoleProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {session.authSource === 'test_email' && (
+              <span
+                data-testid="test-session-badge"
+                className="inline-flex items-center h-6 px-2 rounded-md bg-amber-400 text-slate-950 text-[10px] font-extrabold tracking-wide uppercase whitespace-nowrap"
+              >
+                TEST SESSION
+              </span>
+            )}
             <div className="hidden md:block">
               <PrototypeLoginSwitcher
                 currentEmail={session.email}

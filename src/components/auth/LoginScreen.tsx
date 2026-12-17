@@ -1,16 +1,19 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   KeyRound,
   LogIn,
   LogOut,
+  Mail,
   ShieldCheck,
   Store,
 } from 'lucide-react';
 import {
   PROTOTYPE_LOGIN_ACCOUNTS,
+  isEmailTestLoginEnabled,
   shouldShowPrototypeLogins,
 } from '../../auth/authzProvider';
+import { normalizeEmail } from '../../utils/licenceLogic';
 import { AuthSession, LoginResolution } from '../../types/platform';
 
 interface PrototypeLoginSwitcherProps {
@@ -25,8 +28,8 @@ export const PrototypeLoginSwitcher: React.FC<PrototypeLoginSwitcherProps> = ({
   compact = false,
 }) => {
   const enabled = shouldShowPrototypeLogins({
-    DEV: import.meta.env.DEV,
-    VITE_ENABLE_PROTOTYPE_LOGINS: import.meta.env.VITE_ENABLE_PROTOTYPE_LOGINS,
+    DEV: import.meta.env?.DEV,
+    VITE_ENABLE_PROTOTYPE_LOGINS: import.meta.env?.VITE_ENABLE_PROTOTYPE_LOGINS,
   });
   if (!enabled) return null;
 
@@ -105,8 +108,12 @@ interface LoginScreenProps {
   authBusy: boolean;
   authError: string | null;
   onGoogleLogin: () => void;
+  onEmailTestLogin: (email: string) => void;
   onPrototypeLogin: (email: string, displayName?: string) => void;
   onSignOut: () => void;
+  /** Optional override for deterministic UI testing outside Vite */
+  emailTestLoginEnabledOverride?: boolean;
+  prototypeLoginsEnabledOverride?: boolean;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
@@ -114,14 +121,31 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   authBusy,
   authError,
   onGoogleLogin,
+  onEmailTestLogin,
   onPrototypeLogin,
   onSignOut,
+  emailTestLoginEnabledOverride,
+  prototypeLoginsEnabledOverride,
 }) => {
-  const [manualEmail, setManualEmail] = useState('');
-  const showPrototype = shouldShowPrototypeLogins({
-    DEV: import.meta.env.DEV,
-    VITE_ENABLE_PROTOTYPE_LOGINS: import.meta.env.VITE_ENABLE_PROTOTYPE_LOGINS,
-  });
+  const [testEmail, setTestEmail] = useState('');
+  const showEmailTestLogin = useMemo(
+    () =>
+      emailTestLoginEnabledOverride !== undefined
+        ? emailTestLoginEnabledOverride
+        : isEmailTestLoginEnabled({
+            DEV: import.meta.env?.DEV,
+            VITE_ENABLE_EMAIL_TEST_LOGIN: import.meta.env?.VITE_ENABLE_EMAIL_TEST_LOGIN,
+            VITE_PRODUCTION_HOSTS: import.meta.env?.VITE_PRODUCTION_HOSTS,
+          }),
+    [emailTestLoginEnabledOverride],
+  );
+  const showPrototype =
+    prototypeLoginsEnabledOverride !== undefined
+      ? prototypeLoginsEnabledOverride
+      : shouldShowPrototypeLogins({
+          DEV: import.meta.env?.DEV,
+          VITE_ENABLE_PROTOTYPE_LOGINS: import.meta.env?.VITE_ENABLE_PROTOTYPE_LOGINS,
+        });
 
   if (deniedResolution) {
     return (
@@ -198,53 +222,92 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             </div>
           )}
 
-          <div className="space-y-2">
-            <button
-              type="button"
-              data-testid="google-signin-btn"
-              disabled={authBusy}
-              onClick={onGoogleLogin}
-              className="w-full h-11 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors"
-            >
-              <LogIn className="w-4 h-4" aria-hidden="true" />
-              <span>{authBusy ? 'Signing in with Google...' : 'Sign in with Google'}</span>
-            </button>
-            <p className="text-[11px] text-slate-500 text-center flex items-center justify-center gap-1.5">
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
-              <span>
-                Strict role verification: unassigned Gmail IDs receive no store access.
-              </span>
-            </p>
+          <div
+            className={`grid grid-cols-1 gap-4 items-stretch ${
+              showEmailTestLogin ? 'md:grid-cols-2' : ''
+            }`}
+          >
+            <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 flex flex-col justify-between space-y-3">
+              <div className="space-y-1">
+                <div className="text-xs font-bold text-slate-900">Google Account Sign-In</div>
+                <p className="text-[11px] text-slate-500">
+                  Sign in with your verified Google account linked to your store licence.
+                </p>
+              </div>
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  data-testid="google-signin-btn"
+                  disabled={authBusy}
+                  onClick={onGoogleLogin}
+                  className="w-full h-11 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                >
+                  <LogIn className="w-4 h-4" aria-hidden="true" />
+                  <span>{authBusy ? 'Signing in with Google...' : 'Sign in with Google'}</span>
+                </button>
+                <p className="text-[11px] text-slate-500 text-center flex items-center justify-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" aria-hidden="true" />
+                  <span>
+                    Strict role verification: unassigned Gmail IDs receive no store access.
+                  </span>
+                </p>
+              </div>
+            </div>
+
+            {showEmailTestLogin && (
+              <div
+                data-testid="email-test-login-box"
+                className="rounded-xl border border-amber-300 bg-amber-50/70 p-4 flex flex-col justify-between space-y-3"
+              >
+                <div className="space-y-2">
+                  <div
+                    role="alert"
+                    data-testid="email-test-login-banner"
+                    className="rounded-lg bg-amber-200/80 border border-amber-300 px-2.5 py-1.5 text-[11px] font-bold text-amber-950 flex items-center gap-1.5"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-800 shrink-0" aria-hidden="true" />
+                    <span>TEST MODE - no password. Remove before real customers.</span>
+                  </div>
+                  <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                    <Mail className="w-3.5 h-3.5 text-amber-800" aria-hidden="true" />
+                    <span>Email test login</span>
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const normalized = normalizeEmail(testEmail);
+                    if (normalized) onEmailTestLogin(normalized);
+                  }}
+                  className="space-y-2"
+                >
+                  <label htmlFor="email-test-login-input" className="sr-only">
+                    Test email address
+                  </label>
+                  <input
+                    id="email-test-login-input"
+                    type="email"
+                    data-testid="email-test-login-input"
+                    value={testEmail}
+                    onChange={(e) => setTestEmail(e.target.value)}
+                    placeholder="Enter email (e.g. anitha.admin@gmail.com)"
+                    className="w-full h-10 px-3 rounded-lg border border-amber-300 bg-white text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    data-testid="email-test-login-submit"
+                    className="w-full h-10 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+                  >
+                    Login
+                  </button>
+                </form>
+              </div>
+            )}
           </div>
 
           {showPrototype && (
-            <>
-              <PrototypeLoginSwitcher onSelectEmail={onPrototypeLogin} />
-
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (manualEmail.trim()) onPrototypeLogin(manualEmail.trim());
-                }}
-                className="flex items-center gap-2 pt-1"
-              >
-                <input
-                  type="email"
-                  data-testid="prototype-email-input"
-                  value={manualEmail}
-                  onChange={(e) => setManualEmail(e.target.value)}
-                  placeholder="Test any Gmail ID (e.g. newshop@gmail.com)"
-                  className="flex-1 h-9 px-3 rounded-lg border border-slate-300 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  data-testid="prototype-email-submit"
-                  className="h-9 px-3.5 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-800 cursor-pointer"
-                >
-                  Test Login
-                </button>
-              </form>
-            </>
+            <PrototypeLoginSwitcher onSelectEmail={onPrototypeLogin} />
           )}
         </div>
       </div>

@@ -170,11 +170,13 @@ export interface PlatformState {
   billAuditLogs: BillAuditEntry[];
 }
 
+export type AuthSessionSource = 'google' | 'test_email' | 'prototype';
+
 export interface AuthSession {
   email: string;
   displayName: string;
   role: PlatformRole;
-  authSource: 'google' | 'prototype';
+  authSource: AuthSessionSource;
   storeId: string | null; // active store for admin/cashier/super_admin billing
   ownerGroupId?: string;
   ownerStoreIds?: string[];
@@ -198,7 +200,7 @@ export interface AuthzProvider {
   resolveLoginForGoogleEmail(
     email: string,
     state: PlatformState,
-    options?: { displayName?: string; authSource?: 'google' | 'prototype' },
+    options?: { displayName?: string; authSource?: AuthSessionSource },
   ): LoginResolution;
   canAccessRoute(session: AuthSession | null, route: HashRoute, state: PlatformState): boolean;
   canPerformBillAction(

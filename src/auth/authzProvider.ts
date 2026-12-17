@@ -1,5 +1,6 @@
 import {
   AuthSession,
+  AuthSessionSource,
   AuthzProvider,
   HashRoute,
   LoginResolution,
@@ -64,6 +65,42 @@ export function shouldShowPrototypeLogins(env: {
   return Boolean(env.DEV) || env.VITE_ENABLE_PROTOTYPE_LOGINS === 'true';
 }
 
+export function parseProductionHosts(raw?: string): string[] {
+  if (!raw) return [];
+  return raw
+    .split(/[,\s]+/)
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+export function isEmailTestLoginEnabled(
+  env: {
+    DEV?: boolean;
+    VITE_ENABLE_EMAIL_TEST_LOGIN?: string;
+    VITE_PRODUCTION_HOSTS?: string;
+  } = {},
+  hostname?: string,
+  warn: (msg: string) => void = (msg) => console.warn(msg),
+): boolean {
+  const flagOn = Boolean(env.DEV) || env.VITE_ENABLE_EMAIL_TEST_LOGIN === 'true';
+  if (!flagOn) return false;
+
+  const resolvedHost = (
+    hostname ?? (typeof window !== 'undefined' ? window.location.hostname : '')
+  )
+    .trim()
+    .toLowerCase();
+  const prodHosts = parseProductionHosts(env.VITE_PRODUCTION_HOSTS);
+
+  if (resolvedHost && prodHosts.includes(resolvedHost)) {
+    warn(
+      `[KS Billing] Test-only email login auto-disabled on production host "${resolvedHost}".`,
+    );
+    return false;
+  }
+  return true;
+}
+
 export function getDefaultHashForRole(role: PlatformRole): HashRoute {
   if (role === 'super_admin') return '#/console';
   if (role === 'owner') return '#/owner';
@@ -105,7 +142,7 @@ export function getOwnerStoresForEmail(
 export function resolveLoginForGoogleEmail(
   email: string,
   state: PlatformState,
-  options?: { displayName?: string; authSource?: 'google' | 'prototype' },
+  options?: { displayName?: string; authSource?: AuthSessionSource },
 ): LoginResolution {
   const norm = normalizeEmail(email || '');
   const authSource = options?.authSource ?? 'google';
@@ -234,7 +271,7 @@ export class LocalAuthzProvider implements AuthzProvider {
   resolveLoginForGoogleEmail(
     email: string,
     state: PlatformState,
-    options?: { displayName?: string; authSource?: 'google' | 'prototype' },
+    options?: { displayName?: string; authSource?: AuthSessionSource },
   ): LoginResolution {
     return resolveLoginForGoogleEmail(email, state, options);
   }

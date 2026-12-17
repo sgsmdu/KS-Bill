@@ -9,7 +9,7 @@ import {
   Users,
 } from 'lucide-react';
 import { BusinessInvoiceConfig } from '../types/adminSettings';
-import { AddonId, PlatformRole } from '../types/platform';
+import { AddonId, AuthSessionSource, PlatformRole } from '../types/platform';
 import {
   ShopPlanBannerInfo,
   ShopWorkspaceView,
@@ -21,6 +21,7 @@ export type WorkspaceView = ShopWorkspaceView;
 interface WorkspaceShellProps {
   activeView: Exclude<WorkspaceView, 'billing' | 'admin'>;
   platformRole: PlatformRole;
+  authSource?: AuthSessionSource;
   actorEmail?: string;
   enabledAddons: AddonId[];
   planBanner?: ShopPlanBannerInfo;
@@ -74,6 +75,7 @@ const ALL_NAV_ITEMS: {
 export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
   activeView,
   platformRole,
+  authSource,
   enabledAddons,
   planBanner,
   onNavigate,
@@ -186,6 +188,15 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
                   Billing
                 </button>
               </div>
+            )}
+
+            {authSource === 'test_email' && (
+              <span
+                data-testid="test-session-badge"
+                className="inline-flex items-center h-6 px-2 rounded-md bg-amber-100 border border-amber-300 text-amber-950 text-[10px] font-extrabold tracking-wide uppercase whitespace-nowrap shrink-0"
+              >
+                TEST SESSION
+              </span>
             )}
 
             {planBanner && (

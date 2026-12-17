@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { BusinessInvoiceConfig } from '../types/adminSettings';
 import { BillingMode, Customer } from '../types/billing';
-import { AddonId, PlatformRole } from '../types/platform';
+import { AddonId, AuthSessionSource, PlatformRole } from '../types/platform';
 import { ShortcutActionId } from '../utils/desktopShortcuts';
 import {
   ShopPlanBannerInfo,
@@ -34,6 +34,7 @@ interface BillingHeaderProps {
   onModeChange: (mode: BillingMode) => void;
   allowedModes?: BillingMode[];
   platformRole?: PlatformRole;
+  authSource?: AuthSessionSource;
   enabledAddons?: AddonId[];
   planBanner?: ShopPlanBannerInfo;
   onSwitchToConsole?: () => void;
@@ -70,6 +71,7 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
   onModeChange,
   allowedModes,
   platformRole = 'admin',
+  authSource,
   enabledAddons = ['inventory_stock', 'purchase_ocr', 'customers_directory', 'vendors_directory', 'voice_billing', 'reports_analytics'],
   planBanner,
   onSwitchToConsole,
@@ -230,6 +232,15 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
                 Billing
               </button>
             </div>
+          )}
+
+          {authSource === 'test_email' && (
+            <span
+              data-testid="test-session-badge"
+              className="inline-flex items-center h-6 px-2 rounded-md bg-amber-100 border border-amber-300 text-amber-950 text-[10px] font-extrabold tracking-wide uppercase whitespace-nowrap shrink-0"
+            >
+              TEST SESSION
+            </span>
           )}
 
           {planBanner && (

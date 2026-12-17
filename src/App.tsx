@@ -12,6 +12,7 @@ import {
 import {
   authzProvider,
   getDefaultHashForRole,
+  isEmailTestLoginEnabled,
   parseHashRoute,
   shouldShowPrototypeLogins,
 } from './auth/authzProvider';
@@ -51,7 +52,7 @@ import {
   savePlatformState,
 } from './services/platformStore';
 import { AdminSettingsStore, AdminSettingsTab } from './types/adminSettings';
-import { PlatformState } from './types/platform';
+import { AuthSessionSource, PlatformState } from './types/platform';
 import {
   CASH_BILL_CUSTOMER,
   CATEGORIES,
@@ -142,6 +143,7 @@ import {
   applyStockMovement,
   roundMoney,
 } from './utils/inventoryLogic';
+import { normalizeEmail } from './utils/licenceLogic';
 import { cancelAndReissueInvoiceAtomic } from './utils/cancelReissueLogic';
 import {
   InsufficientStockError,
@@ -190,17 +192,41 @@ export default function App() {
     DEV: import.meta.env.DEV,
     VITE_ENABLE_PROTOTYPE_LOGINS: import.meta.env.VITE_ENABLE_PROTOTYPE_LOGINS,
   });
+  const emailTestLoginEnabled = useMemo(
+    () =>
+      isEmailTestLoginEnabled(
+        {
+          DEV: import.meta.env.DEV,
+          VITE_ENABLE_EMAIL_TEST_LOGIN: import.meta.env.VITE_ENABLE_EMAIL_TEST_LOGIN,
+          VITE_PRODUCTION_HOSTS: import.meta.env.VITE_PRODUCTION_HOSTS,
+        },
+        undefined,
+        () => {},
+      ),
+    [],
+  );
 
   const [firebaseAuthEmail, setFirebaseAuthEmail] = useState<string | null>(null);
   const [firebaseAuthName, setFirebaseAuthName] = useState<string | null>(null);
   const [prototypeAuth, setPrototypeAuth] = useState<{
     email: string;
     displayName?: string;
+    authSource?: Exclude<AuthSessionSource, 'google'>;
   } | null>(() => {
-    if (!prototypeEnabled || typeof window === 'undefined') return null;
+    if ((!prototypeEnabled && !emailTestLoginEnabled) || typeof window === 'undefined') {
+      return null;
+    }
     try {
       const raw = window.localStorage.getItem(PROTOTYPE_SESSION_STORAGE_KEY);
-      return raw ? (JSON.parse(raw) as { email: string; displayName?: string }) : null;
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as {
+        email: string;
+        displayName?: string;
+        authSource?: Exclude<AuthSessionSource, 'google'>;
+      };
+      if (parsed.authSource === 'test_email' && !emailTestLoginEnabled) return null;
+      if (parsed.authSource !== 'test_email' && !prototypeEnabled) return null;
+      return parsed;
     } catch {
       return null;
     }
@@ -239,15 +265,18 @@ export default function App() {
         authSource: 'google' as const,
       };
     }
-    if (prototypeEnabled && prototypeAuth?.email) {
+    if (prototypeAuth?.email) {
+      const src = prototypeAuth.authSource === 'test_email' ? 'test_email' : 'prototype';
+      if (src === 'test_email' && !emailTestLoginEnabled) return null;
+      if (src === 'prototype' && !prototypeEnabled) return null;
       return {
         email: prototypeAuth.email,
         displayName: prototypeAuth.displayName,
-        authSource: 'prototype' as const,
+        authSource: src as AuthSessionSource,
       };
     }
     return null;
-  }, [firebaseAuthEmail, firebaseAuthName, prototypeAuth, prototypeEnabled]);
+  }, [emailTestLoginEnabled, firebaseAuthEmail, firebaseAuthName, prototypeAuth, prototypeEnabled]);
 
   const loginResolution = useMemo(() => {
     if (!activeLoginInput) return null;
@@ -2639,16 +2668,47 @@ export default function App() {
     }
   }, []);
 
+  const handleEmailTestLogin = useCallback(
+    (email: string) => {
+      if (!emailTestLoginEnabled) return;
+      const normalized = normalizeEmail(email);
+      if (!normalized) return;
+      setAuthError(null);
+      const nextSession = {
+        email: normalized,
+        authSource: 'test_email' as const,
+      };
+      setPrototypeAuth(nextSession);
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(PROTOTYPE_SESSION_STORAGE_KEY, JSON.stringify(nextSession));
+      }
+      const res = authzProvider.resolveLoginForGoogleEmail(normalized, platformState, {
+        authSource: 'test_email',
+      });
+      if (res.authorized && typeof window !== 'undefined') {
+        const dest = getDefaultHashForRole(res.session.role);
+        window.location.hash = dest;
+        setHashLocation(dest);
+      }
+      setActiveView('billing');
+    },
+    [emailTestLoginEnabled, platformState],
+  );
+
   const handlePrototypeLogin = useCallback(
     (email: string, displayName?: string) => {
       if (!prototypeEnabled) return;
       setAuthError(null);
-      const nextProto = { email: email.trim(), displayName };
+      const nextProto = {
+        email: normalizeEmail(email),
+        displayName,
+        authSource: 'prototype' as const,
+      };
       setPrototypeAuth(nextProto);
       if (typeof window !== 'undefined') {
         window.localStorage.setItem(PROTOTYPE_SESSION_STORAGE_KEY, JSON.stringify(nextProto));
       }
-      const res = authzProvider.resolveLoginForGoogleEmail(email, platformState, {
+      const res = authzProvider.resolveLoginForGoogleEmail(nextProto.email, platformState, {
         displayName,
         authSource: 'prototype',
       });
@@ -2717,6 +2777,7 @@ export default function App() {
           authBusy={authBusy}
           authError={authError}
           onGoogleLogin={handleGoogleLogin}
+          onEmailTestLogin={handleEmailTestLogin}
           onPrototypeLogin={handlePrototypeLogin}
           onSignOut={handleSignOut}
         />
@@ -2810,6 +2871,7 @@ export default function App() {
         <WorkspaceShell
           activeView={safeShopView}
           platformRole={authSession.role}
+          authSource={authSession.authSource}
           actorEmail={authSession.email}
           enabledAddons={activeStore?.enabledAddons ?? []}
           planBanner={planBanner}
@@ -2957,6 +3019,7 @@ export default function App() {
         onModeChange={(nextMode) => setMode(nextMode)}
         allowedModes={allowedBillingModes}
         platformRole={authSession.role}
+        authSource={authSession.authSource}
         enabledAddons={activeStore?.enabledAddons ?? []}
         planBanner={planBanner}
         onSwitchToConsole={
