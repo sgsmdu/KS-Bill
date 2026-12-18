@@ -117,9 +117,9 @@ export const ADDONS_CATALOG: AddonCatalogItem[] = [
   {
     id: 'tally_export',
     name: 'Tally Prime XML Sync',
-    description: 'One-click voucher export for Tally Prime accounting.',
-    category: 'Upcoming',
-    status: 'build_on_process',
+    description: 'Per-business Tally Prime XML export with masters, sales/purchase vouchers, and GST ledgers.',
+    category: 'Core Module',
+    status: 'completed',
   },
 ];
 
@@ -247,6 +247,7 @@ export function createInitialPlatformState(referenceDate: Date = new Date()): Pl
       'extra_users',
       'money_flow',
       'partner_money_flow',
+      'tally_export',
     ],
     addOns: buildDefaultStoreAddOns(
       [
@@ -259,6 +260,7 @@ export function createInitialPlatformState(referenceDate: Date = new Date()): Pl
         'extra_users',
         'money_flow',
         'partner_money_flow',
+        'tally_export',
       ],
       daysAgo30,
       addYearsToDateStr(daysAgo30, 1),

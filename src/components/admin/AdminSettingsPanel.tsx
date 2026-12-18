@@ -34,14 +34,17 @@ import {
   KsBusinessBackupPayload,
 } from '../../utils/databaseBackup';
 import { CompletedBill } from '../../types/billing';
+import { CustomerRecord, VendorRecord } from '../../types/directory';
 import { ManagedProduct, PurchaseBill } from '../../types/inventory';
-import { PlatformRole } from '../../types/platform';
+import { AddonId, PlatformRole } from '../../types/platform';
 import { SHOP_SETTINGS_TABS } from '../../utils/shopGating';
 import { DatabaseBackupPanel } from './DatabaseBackupPanel';
+import { EwayEinvoicePanel } from './EwayEinvoicePanel';
 import { GstFilingPanel } from './GstFilingPanel';
 import { InvoiceDocumentPreview } from './InvoiceDocumentPreview';
 import { PdfDocumentSettingsPage } from './PdfDocumentSettingsPage';
 import { PrinterSettingsPage } from './PrinterSettingsPage';
+import { TallyExportPanel } from './TallyExportPanel';
 import { WhatsAppSettingsPage } from './WhatsAppSettingsPage';
 
 interface AdminSettingsPanelProps {
@@ -56,6 +59,10 @@ interface AdminSettingsPanelProps {
   businessInvoices?: CompletedBill[];
   businessPurchaseBills?: PurchaseBill[];
   businessItems?: ManagedProduct[];
+  businessCustomers?: CustomerRecord[];
+  businessVendors?: VendorRecord[];
+  enabledAddons?: AddonId[];
+  activeGstType?: 'with_gst' | 'without_gst';
 }
 
 const ALL_SHOP_NAV_ITEMS: {
@@ -83,6 +90,10 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
   businessInvoices,
   businessPurchaseBills,
   businessItems,
+  businessCustomers = [],
+  businessVendors = [],
+  enabledAddons = [],
+  activeGstType = 'with_gst',
 }) => {
   const [draftStore, setDraftStore] = useState<AdminSettingsStore>(() =>
     JSON.parse(JSON.stringify(store)) as AdminSettingsStore,
@@ -428,6 +439,32 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
                 businessConfig={activeConfig}
                 invoices={businessInvoices}
                 purchaseBills={businessPurchaseBills}
+                items={businessItems}
+                onNotify={flashNotice}
+              />
+            )}
+
+            {businessInvoices && businessPurchaseBills && businessItems && (
+              <TallyExportPanel
+                actorRole={platformRole}
+                enabledAddons={enabledAddons}
+                businessConfig={activeConfig}
+                gstType={activeGstType}
+                items={businessItems}
+                customers={businessCustomers}
+                vendors={businessVendors}
+                invoices={businessInvoices}
+                purchaseBills={businessPurchaseBills}
+                onNotify={flashNotice}
+              />
+            )}
+
+            {businessInvoices && businessItems && (
+              <EwayEinvoicePanel
+                actorRole={platformRole}
+                businessConfig={activeConfig}
+                gstType={activeGstType}
+                invoices={businessInvoices}
                 items={businessItems}
                 onNotify={flashNotice}
               />

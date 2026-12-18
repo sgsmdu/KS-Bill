@@ -91,6 +91,14 @@ export function isPartnerModuleAllowed(
   return completed.has('partner_money_flow') && completed.has('money_flow');
 }
 
+export function isTallyExportAllowed(
+  role: PlatformRole,
+  enabledAddons: AddonId[],
+): boolean {
+  if (role === 'cashier' || role === 'owner') return false;
+  return enabledAddons.filter(isAddonCompleted).includes('tally_export');
+}
+
 export function isInventoryReportsAllowed(
   role: PlatformRole,
   enabledAddons: AddonId[],

@@ -3077,6 +3077,13 @@ export default function App() {
           businessInvoices={recentBills}
           businessPurchaseBills={purchaseBills}
           businessItems={managedProducts}
+          businessCustomers={customerRecords}
+          businessVendors={vendorRecords}
+          enabledAddons={activeStore?.enabledAddons ?? []}
+          activeGstType={
+            activeStore?.businessUnits.find((b) => b.businessId === activeBusinessId)
+              ?.gstType ?? 'without_gst'
+          }
         />
         <OfflineIndicator />
         {blockingStorageModal}
