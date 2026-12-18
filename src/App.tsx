@@ -35,9 +35,11 @@ import { LoginScreen } from './components/auth/LoginScreen';
 import { CompanyConsole } from './components/console/CompanyConsole';
 import { OwnerDashboard } from './components/owner/OwnerDashboard';
 import { DirectoryModule } from './components/directory/DirectoryModule';
+import { ExportsComplianceModule } from './components/exports/ExportsComplianceModule';
 import { InventoryModule } from './components/inventory/InventoryModule';
 import { MoneyFlowModule } from './components/moneyFlow/MoneyFlowModule';
 import { PartnerModule } from './components/partner/PartnerModule';
+import { QuotationModule } from './components/quotations/QuotationModule';
 import { VoiceBillingModal } from './components/voice/VoiceBillingModal';
 import {
   loadMoneyFlowBucket,
@@ -47,8 +49,13 @@ import {
   loadPartnerBucket,
   savePartnerBucket,
 } from './services/partnerStore';
+import {
+  loadQuotationsForBusiness,
+  saveQuotationsForBusiness,
+} from './services/quotationStore';
 import { MoneyFlowBusinessBucket } from './types/moneyFlow';
 import { PartnerBusinessBucket } from './types/partner';
+import { QuotationRecord } from './types/quotation';
 import {
   signInWithGoogle,
   signOutFirebaseUser,
@@ -64,7 +71,7 @@ import {
   savePlatformState,
 } from './services/platformStore';
 import { AdminSettingsStore, AdminSettingsTab } from './types/adminSettings';
-import { AuthSessionSource, PlatformState } from './types/platform';
+import { AuthSessionSource, PlatformState, StoreUser } from './types/platform';
 import {
   CASH_BILL_CUSTOMER,
   CATEGORIES,
@@ -144,8 +151,14 @@ import {
   isStoreAddOnWritable,
 } from './utils/addOnLogic';
 import {
+  markQuotationConverted,
+  prepareBillDraftFromQuotation,
+} from './utils/quotationLogic';
+import {
   canAccessShopView,
   getAllowedBillingModesForStore,
+  getAllowedBillingModesForUser,
+  getDefaultBillingModeForUser,
   getEffectiveFeatureFlagsForStore,
   getShopPlanBannerInfo,
   isInventoryReportsAllowed,
@@ -164,7 +177,7 @@ import {
   applyStockMovement,
   roundMoney,
 } from './utils/inventoryLogic';
-import { normalizeEmail } from './utils/licenceLogic';
+import { normalizeEmail, toIsoDateOnly } from './utils/licenceLogic';
 import { cancelAndReissueInvoiceAtomic } from './utils/cancelReissueLogic';
 import {
   InsufficientStockError,
@@ -398,10 +411,39 @@ export default function App() {
     [activeBusinessConfig.featureFlags, activeStore],
   );
 
+  const activeStoreUser = useMemo(() => {
+    if (!authSession || !activeStore) return null;
+    const targetId =
+      authSession.role === 'owner' && authSession.linkedShopAccess
+        ? authSession.linkedShopAccess.storeUserId
+        : authSession.storeUserId;
+    if (targetId) {
+      const byId = activeStore.users.find((u) => u.id === targetId);
+      if (byId) return byId;
+    }
+    const emailNorm = normalizeEmail(authSession.email);
+    return activeStore.users.find((u) => normalizeEmail(u.email) === emailNorm) ?? null;
+  }, [activeStore, authSession]);
+
   const allowedBillingModes = useMemo(
-    () => getAllowedBillingModesForStore(activeStore),
-    [activeStore],
+    () =>
+      activeStoreUser
+        ? getAllowedBillingModesForUser(activeStoreUser)
+        : getAllowedBillingModesForStore(activeStore),
+    [activeStore, activeStoreUser],
   );
+
+  // Sync user's preferred/default mode on login or user preference update
+  const activeUserModeKey = `${authSession?.email ?? ''}:${activeStoreUser?.id ?? ''}:${activeStoreUser?.defaultBillingMode ?? ''}:${allowedBillingModes.join(',')}`;
+  useEffect(() => {
+    if (!authSession || !activeStoreUser) return;
+    const preferred = getDefaultBillingModeForUser(
+      activeStoreUser,
+      typeof window !== 'undefined' ? window.innerWidth : undefined,
+    );
+    setMode(preferred);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeUserModeKey]);
 
   useEffect(() => {
     if (!allowedBillingModes.includes(mode)) {
@@ -453,6 +495,13 @@ export default function App() {
   const [partnerBucket, setPartnerBucket] = useState<PartnerBusinessBucket>(
     () => loadPartnerBucket(activeBusinessConfig.businessId),
   );
+  const [quotations, setQuotations] = useState<QuotationRecord[]>(
+    () => loadQuotationsForBusiness(activeBusinessConfig.businessId),
+  );
+  const [convertingQuotation, setConvertingQuotation] = useState<{
+    id: string;
+    quotationNumber: string;
+  } | null>(null);
   const [pendingBarcodeForAdd, setPendingBarcodeForAdd] = useState<string | null>(null);
 
   // Derive staff permissions from authenticated session role + add-on/base licence writability
@@ -597,11 +646,14 @@ export default function App() {
     const dirBucket = loadBusinessDirectoryBucket(targetBusinessId);
     const mfBucket = loadMoneyFlowBucket(targetBusinessId);
     const ptnBucket = loadPartnerBucket(targetBusinessId);
+    const quoteList = loadQuotationsForBusiness(targetBusinessId);
     setCustomerRecords(dirBucket.customers);
     setCustomerLedger(dirBucket.customerLedger);
     setAuditLogs(dirBucket.auditLogs);
     setMoneyFlowBucket(mfBucket);
     setPartnerBucket(ptnBucket);
+    setQuotations(quoteList);
+    setConvertingQuotation(null);
     setManagedProducts(items);
     setStockMovements(movements);
     setRecentBills(invoices);
@@ -967,6 +1019,50 @@ export default function App() {
     setLastRemovedItem(null);
   }, [lastRemovedItem, showToast]);
 
+  const handleUpdateStoreUsers = useCallback(
+    (nextUsers: StoreUser[]) => {
+      if (!activeStore) return;
+      updatePlatformState({
+        ...platformState,
+        stores: platformState.stores.map((s) =>
+          s.id === activeStore.id
+            ? { ...s, users: nextUsers, updatedAt: toIsoDateOnly(new Date()) }
+            : s,
+        ),
+      });
+    },
+    [activeStore, platformState, updatePlatformState],
+  );
+
+  const handleUpdateQuotations = useCallback(
+    (next: QuotationRecord[]) => {
+      setQuotations(next);
+      saveQuotationsForBusiness(activeBusinessId, next);
+    },
+    [activeBusinessId],
+  );
+
+  const handleConvertQuotationToBillDraft = useCallback(
+    (quotation: QuotationRecord) => {
+      const draft = prepareBillDraftFromQuotation(quotation);
+      setCart(draft.items);
+      setSelectedCustomer(draft.customer);
+      setBillDiscount(draft.billDiscount);
+      setTaxEnabled(draft.taxEnabled);
+      setRoundOffEnabled(draft.roundOffEnabled);
+      setBillNote(draft.note);
+      setConvertingQuotation({
+        id: draft.sourceQuotationId,
+        quotationNumber: draft.sourceQuotationNumber,
+      });
+      setActiveView('billing');
+      showToast(
+        `Loaded editable bill draft from ${draft.sourceQuotationNumber}. Stock deducts only on Save Bill.`,
+      );
+    },
+    [showToast],
+  );
+
   const resetActiveBill = useCallback(() => {
     setCart([]);
     setBillDiscount({ type: 'percent', value: 0 });
@@ -974,6 +1070,7 @@ export default function App() {
     setSelectedCustomer(CASH_BILL_CUSTOMER);
     setMobileCartOpen(false);
     setLastRemovedItem(null);
+    setConvertingQuotation(null);
   }, []);
 
   const handleClearCart = useCallback(() => {
@@ -981,6 +1078,7 @@ export default function App() {
     setBillDiscount({ type: 'percent', value: 0 });
     setBillNote('');
     setLastRemovedItem(null);
+    setConvertingQuotation(null);
     showToast('Current bill cleared');
   }, [showToast]);
 
@@ -1361,6 +1459,15 @@ export default function App() {
         );
       }
 
+      if (convertingQuotation) {
+        const nextQuotes = markQuotationConverted(
+          quotations,
+          convertingQuotation.id,
+          finalCompletedBill.invoiceNumber,
+        );
+        handleUpdateQuotations(nextQuotes);
+      }
+
       setCheckoutOpen(false);
       setMobileCartOpen(false);
       setActiveReceipt(finalCompletedBill);
@@ -1373,12 +1480,15 @@ export default function App() {
       billDiscount,
       billNote,
       cart,
+      convertingQuotation,
       currentHybridDevice,
+      handleUpdateQuotations,
       hybridState,
       invoiceNumber,
       managedProducts,
       mode,
       planBanner.canCreateNewBills,
+      quotations,
       recentBills,
       resetActiveBill,
       selectedCustomer,
@@ -3072,18 +3182,8 @@ export default function App() {
           initialTab={adminInitialTab}
           storeBusinessUnitCount={activeStore?.businessUnits.length ?? 1}
           platformRole={effectiveShopRole}
-          getCurrentBackupInput={getCurrentBusinessBackupInput}
-          onApplyRestoredBackup={handleApplyRestoredBackup}
-          businessInvoices={recentBills}
-          businessPurchaseBills={purchaseBills}
-          businessItems={managedProducts}
-          businessCustomers={customerRecords}
-          businessVendors={vendorRecords}
-          enabledAddons={activeStore?.enabledAddons ?? []}
-          activeGstType={
-            activeStore?.businessUnits.find((b) => b.businessId === activeBusinessId)
-              ?.gstType ?? 'without_gst'
-          }
+          platformStoreRecord={activeStore}
+          onUpdateStoreUsers={handleUpdateStoreUsers}
         />
         <OfflineIndicator />
         {blockingStorageModal}
@@ -3093,10 +3193,12 @@ export default function App() {
 
   if (
     safeShopView === 'products' ||
+    safeShopView === 'quotations' ||
     safeShopView === 'customers' ||
     safeShopView === 'vendors' ||
     safeShopView === 'money_flow' ||
-    safeShopView === 'partner'
+    safeShopView === 'partner' ||
+    safeShopView === 'exports'
   ) {
     return (
       <>
@@ -3293,6 +3395,46 @@ export default function App() {
               onUpdateBuckets={handleUpdatePartnerBuckets}
             />
           )}
+
+          {safeShopView === 'quotations' && (
+            <QuotationModule
+              businessId={activeBusinessId}
+              businessName={activeBusinessConfig.businessName}
+              businessConfig={activeBusinessConfig}
+              isWithGst={
+                activeStore?.businessUnits.find((b) => b.businessId === activeBusinessId)
+                  ?.gstType === 'with_gst'
+              }
+              quotations={quotations}
+              items={managedProducts}
+              customers={customerRecords}
+              writable={isStoreAddOnWritable(activeStore, 'quotation').writable}
+              readOnlyReason={isStoreAddOnWritable(activeStore, 'quotation').reason}
+              actorName={actorName}
+              onUpdateQuotations={handleUpdateQuotations}
+              onConvertToBillDraft={handleConvertQuotationToBillDraft}
+            />
+          )}
+
+          {safeShopView === 'exports' && (
+            <ExportsComplianceModule
+              actorRole={effectiveShopRole}
+              enabledAddons={activeStore?.enabledAddons ?? []}
+              businessConfig={activeBusinessConfig}
+              gstType={
+                activeStore?.businessUnits.find((b) => b.businessId === activeBusinessId)
+                  ?.gstType ?? 'without_gst'
+              }
+              items={managedProducts}
+              customers={customerRecords}
+              vendors={vendorRecords}
+              invoices={recentBills}
+              purchaseBills={purchaseBills}
+              getCurrentBackupInput={getCurrentBusinessBackupInput}
+              onApplyRestoredBackup={handleApplyRestoredBackup}
+              onNotify={showToast}
+            />
+          )}
         </WorkspaceShell>
 
         {toastMessage && (
@@ -3388,6 +3530,26 @@ export default function App() {
           onModeChange={(nextMode) => setMode(nextMode)}
           allowedModes={allowedBillingModes}
         />
+
+        {convertingQuotation && (
+          <div
+            data-testid="quotation-draft-banner"
+            className="mb-2.5 px-3.5 py-2 rounded-xl border border-blue-300 bg-blue-50 text-blue-950 flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <span>
+              <strong>Draft loaded from {convertingQuotation.quotationNumber}:</strong> Edit
+              quantities, prices, or discounts freely — stock deducts ONLY when you click Save /
+              OK at checkout.
+            </span>
+            <button
+              type="button"
+              onClick={handleClearCart}
+              className="h-7 px-2.5 rounded-lg border border-blue-300 bg-white hover:bg-blue-100 text-blue-900 font-semibold cursor-pointer"
+            >
+              Discard Draft
+            </button>
+          </div>
+        )}
 
         {!planBanner.canCreateNewBills && (
           <div

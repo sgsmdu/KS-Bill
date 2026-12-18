@@ -304,6 +304,8 @@ export interface NewShopWizardInput {
     email: string;
     role: 'admin' | 'cashier';
     businessAccess: BusinessAccessScope;
+    allowedBillingModes?: BillingMode[];
+    defaultBillingMode?: BillingMode;
   }[];
   extraUserLimit?: number;
   extraBusinessLimit?: number;
@@ -411,6 +413,8 @@ export function createStoreFromWizard(
       email,
       role: u.role,
       businessAccess: businessUnits.length < 2 ? 'business_1' : u.businessAccess,
+      allowedBillingModes: u.allowedBillingModes,
+      defaultBillingMode: u.defaultBillingMode,
       isExtraAddon: false,
       active: true,
     };

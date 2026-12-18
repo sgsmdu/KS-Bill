@@ -2,6 +2,8 @@ import React from 'react';
 import {
   ArrowLeft,
   Building2,
+  FileSpreadsheet,
+  FileText,
   LogOut,
   Package,
   PieChart,
@@ -53,6 +55,13 @@ const ALL_NAV_ITEMS: {
     icon: Package,
   },
   {
+    id: 'quotations',
+    label: 'Quotations',
+    shortLabel: 'Quotes',
+    testId: 'nav-quotations',
+    icon: FileText,
+  },
+  {
     id: 'customers',
     label: 'Customer Directory',
     shortLabel: 'Customers',
@@ -79,6 +88,13 @@ const ALL_NAV_ITEMS: {
     shortLabel: 'Partners',
     testId: 'nav-partner',
     icon: PieChart,
+  },
+  {
+    id: 'exports',
+    label: 'Exports & Backup',
+    shortLabel: 'Exports',
+    testId: 'nav-exports',
+    icon: FileSpreadsheet,
   },
   {
     id: 'admin',

@@ -3,6 +3,8 @@ import {
   Building2,
   Calculator,
   Clock,
+  FileSpreadsheet,
+  FileText,
   Grid2x2,
   LayoutGrid,
   LogOut,
@@ -475,6 +477,26 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
                         </div>
                       </button>
                     )}
+                    {visibleNavIds.includes('quotations') && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-quotations"
+                        onClick={() => {
+                          setModulesOpen(false);
+                          onOpenWorkspace('quotations');
+                        }}
+                        className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <FileText className="w-4 h-4 text-sky-700 shrink-0" aria-hidden="true" />
+                        <div>
+                          <div className="text-xs font-semibold text-slate-900">Quotations</div>
+                          <div className="text-[11px] text-slate-500">
+                            Estimates, Edit &amp; Convert to Bill Draft
+                          </div>
+                        </div>
+                      </button>
+                    )}
                     {visibleNavIds.includes('customers') && (
                       <button
                         type="button"
@@ -549,6 +571,28 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
                           </div>
                           <div className="text-[11px] text-slate-500">
                             Capital, Share %, Partner Ledger &amp; Statements
+                          </div>
+                        </div>
+                      </button>
+                    )}
+                    {visibleNavIds.includes('exports') && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-exports"
+                        onClick={() => {
+                          setModulesOpen(false);
+                          onOpenWorkspace('exports');
+                        }}
+                        className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <FileSpreadsheet className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
+                        <div>
+                          <div className="text-xs font-semibold text-slate-900">
+                            GST, E-Way, Tally &amp; Backup
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            GSTR-1/3B, E-Way/IRN, Tally XML &amp; JSON Backup
                           </div>
                         </div>
                       </button>

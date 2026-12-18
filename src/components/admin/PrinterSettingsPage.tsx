@@ -1,8 +1,11 @@
-import React from 'react';
-import { Eye, Info, Printer } from 'lucide-react';
+import React, { useState } from 'react';
+import { Eye, Info, Palette, Printer } from 'lucide-react';
 import {
+  A4ColorTheme,
+  A4HeaderAlignment,
   BusinessInvoiceConfig,
   DetectedDeviceCapabilities,
+  DocumentPrintMeta,
   InvoiceFormat,
   PrintFontSize,
   PrintMarginPreset,
@@ -13,6 +16,8 @@ import { PRINTER_OPTIONS } from '../../utils/adminSettings';
 interface PrinterSettingsPageProps {
   config: BusinessInvoiceConfig;
   capabilities: DetectedDeviceCapabilities;
+  previewDocumentVariant?: 'billing' | 'quotation';
+  onPreviewDocumentVariantChange?: (variant: 'billing' | 'quotation') => void;
   onUpdateConfig: (updater: (prev: BusinessInvoiceConfig) => BusinessInvoiceConfig) => void;
   onPreviewFormatChange: (format: InvoiceFormat) => void;
   onPrintTest: () => void;
@@ -22,12 +27,16 @@ interface PrinterSettingsPageProps {
 export const PrinterSettingsPage: React.FC<PrinterSettingsPageProps> = ({
   config,
   capabilities,
+  previewDocumentVariant = 'billing',
+  onPreviewDocumentVariantChange,
   onUpdateConfig,
   onPreviewFormatChange,
   onPrintTest,
   onOpenPrintPreview,
 }) => {
   const { printer } = config;
+  const [thermalRoll, setThermalRoll] = useState<'thermal80' | 'thermal58'>('thermal80');
+  const [docMetaTab, setDocMetaTab] = useState<'billing' | 'quotation'>(previewDocumentVariant);
   const allPrinters = [
     ...PRINTER_OPTIONS.thermal80,
     ...PRINTER_OPTIONS.thermal58,
@@ -43,6 +52,40 @@ export const PrinterSettingsPage: React.FC<PrinterSettingsPageProps> = ({
       printer: { ...prev.printer, [key]: value },
     }));
   };
+
+  const updateDocMeta = (
+    variant: 'billing' | 'quotation',
+    patch: Partial<DocumentPrintMeta>,
+  ) => {
+    const targetKey = variant === 'quotation' ? 'quotationDocMeta' : 'billingDocMeta';
+    onUpdateConfig((prev) => {
+      const currentMeta = prev.printer[targetKey] ?? {
+        headerTitle: variant === 'quotation' ? 'QUOTATION / ESTIMATE' : 'TAX INVOICE',
+        headerSubtext: '',
+        footerText: '',
+        showQrCode: variant === 'billing',
+        qrCodeLabel: 'Scan QR',
+      };
+      return {
+        ...prev,
+        printer: {
+          ...prev.printer,
+          [targetKey]: { ...currentMeta, ...patch },
+        },
+      };
+    });
+  };
+
+  const activeDocMeta =
+    (docMetaTab === 'quotation' ? printer.quotationDocMeta : printer.billingDocMeta) ?? {
+      headerTitle: docMetaTab === 'quotation' ? 'QUOTATION / ESTIMATE' : 'TAX INVOICE',
+      headerSubtext: '',
+      footerText: '',
+      showQrCode: docMetaTab === 'billing',
+      qrCodeLabel: 'Scan QR',
+    };
+
+  const activeThermalTpl = config.templates[thermalRoll];
 
   return (
     <div className="space-y-4">
@@ -233,6 +276,324 @@ export const PrinterSettingsPage: React.FC<PrinterSettingsPageProps> = ({
               <span>{item.label}</span>
             </label>
           ))}
+        </div>
+      </section>
+
+      {/* A4 Colour Themes & Header Alignment (Shop Admin Controlled) */}
+      <section
+        data-testid="printer-a4-theme-section"
+        className="bg-white border border-slate-200 rounded-xl p-4 space-y-3"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+            <Palette className="w-3.5 h-3.5 text-blue-700" />
+            A4 Colour Theme &amp; Header Alignment
+          </h3>
+          <button
+            type="button"
+            onClick={() => onPreviewFormatChange('a4')}
+            className="text-[11px] font-semibold text-blue-700 hover:underline cursor-pointer"
+          >
+            Preview A4
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">A4 Colour Theme</label>
+            <div className="grid grid-cols-3 gap-1.5">
+              {(
+                [
+                  { id: 'slate', label: 'Classic Slate', dot: 'bg-slate-900' },
+                  { id: 'blue', label: 'Royal Blue', dot: 'bg-blue-700' },
+                  { id: 'emerald', label: 'Emerald', dot: 'bg-emerald-700' },
+                ] as { id: A4ColorTheme; label: string; dot: string }[]
+              ).map((theme) => {
+                const active = (config.templates.a4.colorTheme ?? 'slate') === theme.id;
+                return (
+                  <button
+                    key={theme.id}
+                    type="button"
+                    data-testid={`a4-theme-${theme.id}`}
+                    onClick={() =>
+                      onUpdateConfig((prev) => ({
+                        ...prev,
+                        templates: {
+                          ...prev.templates,
+                          a4: { ...prev.templates.a4, colorTheme: theme.id },
+                        },
+                      }))
+                    }
+                    className={`h-9 px-2 rounded-lg border flex items-center gap-1.5 font-semibold cursor-pointer ${
+                      active
+                        ? 'border-blue-600 bg-blue-50 text-blue-900'
+                        : 'border-slate-300 bg-white text-slate-700'
+                    }`}
+                  >
+                    <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${theme.dot}`} />
+                    <span className="truncate">{theme.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">A4 Header Alignment</label>
+            <div className="grid grid-cols-3 gap-1.5">
+              {(['left', 'center', 'right'] as A4HeaderAlignment[]).map((align) => {
+                const active = (config.templates.a4.headerAlignment ?? 'left') === align;
+                return (
+                  <button
+                    key={align}
+                    type="button"
+                    data-testid={`a4-align-${align}`}
+                    onClick={() =>
+                      onUpdateConfig((prev) => ({
+                        ...prev,
+                        templates: {
+                          ...prev.templates,
+                          a4: { ...prev.templates.a4, headerAlignment: align },
+                        },
+                      }))
+                    }
+                    className={`h-9 px-2 rounded-lg border capitalize font-semibold cursor-pointer ${
+                      active
+                        ? 'border-blue-600 bg-blue-50 text-blue-900'
+                        : 'border-slate-300 bg-white text-slate-700'
+                    }`}
+                  >
+                    {align}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Separate Billing vs Quotation Header, Footer & QR Controls */}
+      <section
+        data-testid="printer-billing-quotation-meta"
+        className="bg-white border border-slate-200 rounded-xl p-4 space-y-3 text-xs"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              Separate Billing &amp; Quotation Header, Footer &amp; QR
+            </h3>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Customize Billing receipts and Quotation estimates independently without mixing them.
+            </p>
+          </div>
+          <div className="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200">
+            {(['billing', 'quotation'] as const).map((v) => (
+              <button
+                key={v}
+                type="button"
+                data-testid={`doc-meta-tab-${v}`}
+                onClick={() => {
+                  setDocMetaTab(v);
+                  onPreviewDocumentVariantChange?.(v);
+                }}
+                className={`px-2.5 py-1 rounded-md font-semibold capitalize cursor-pointer ${
+                  docMetaTab === v
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {v}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">
+              {docMetaTab === 'quotation' ? 'Quotation Header Title' : 'Billing Header Title'}
+            </label>
+            <input
+              type="text"
+              data-testid={`doc-meta-title-${docMetaTab}`}
+              value={activeDocMeta.headerTitle}
+              onChange={(e) =>
+                updateDocMeta(docMetaTab, { headerTitle: e.target.value })
+              }
+              className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white"
+            />
+          </div>
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">Header Subtext</label>
+            <input
+              type="text"
+              value={activeDocMeta.headerSubtext}
+              onChange={(e) =>
+                updateDocMeta(docMetaTab, { headerSubtext: e.target.value })
+              }
+              className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white"
+            />
+          </div>
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">Footer Text</label>
+            <input
+              type="text"
+              value={activeDocMeta.footerText}
+              onChange={(e) =>
+                updateDocMeta(docMetaTab, { footerText: e.target.value })
+              }
+              className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label className="flex items-center gap-2 font-medium text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={activeDocMeta.showQrCode}
+                onChange={(e) =>
+                  updateDocMeta(docMetaTab, { showQrCode: e.target.checked })
+                }
+              />
+              <span>
+                Show QR Code on {docMetaTab === 'quotation' ? 'Quotations' : 'Bills'}
+              </span>
+            </label>
+            {activeDocMeta.showQrCode && (
+              <input
+                type="text"
+                value={activeDocMeta.qrCodeLabel}
+                onChange={(e) =>
+                  updateDocMeta(docMetaTab, { qrCodeLabel: e.target.value })
+                }
+                placeholder="QR caption"
+                className="w-full h-8 px-2.5 rounded-lg border border-slate-300 bg-white"
+              />
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* Thermal Header, Title & Footer Editing */}
+      <section
+        data-testid="printer-thermal-editor"
+        className="bg-white border border-slate-200 rounded-xl p-4 space-y-3 text-xs"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+            Thermal Receipt Header, Title &amp; Footer Editor
+          </h3>
+          <div className="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200">
+            {(['thermal80', 'thermal58'] as const).map((roll) => (
+              <button
+                key={roll}
+                type="button"
+                onClick={() => {
+                  setThermalRoll(roll);
+                  onPreviewFormatChange(roll);
+                }}
+                className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
+                  thermalRoll === roll
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {roll === 'thermal80' ? '80mm Roll' : '58mm Roll'}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">
+              Receipt Title (e.g. TAX INVOICE / CASH RECEIPT)
+            </label>
+            <input
+              type="text"
+              data-testid="thermal-receipt-title-input"
+              value={activeThermalTpl.receiptTitle ?? ''}
+              onChange={(e) =>
+                onUpdateConfig((prev) => ({
+                  ...prev,
+                  templates: {
+                    ...prev.templates,
+                    [thermalRoll]: {
+                      ...prev.templates[thermalRoll],
+                      receiptTitle: e.target.value,
+                    },
+                  },
+                }))
+              }
+              className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white"
+            />
+          </div>
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">
+              Thermal Shop Header Name
+            </label>
+            <input
+              type="text"
+              value={activeThermalTpl.shopName}
+              onChange={(e) =>
+                onUpdateConfig((prev) => ({
+                  ...prev,
+                  templates: {
+                    ...prev.templates,
+                    [thermalRoll]: {
+                      ...prev.templates[thermalRoll],
+                      shopName: e.target.value,
+                    },
+                  },
+                }))
+              }
+              className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white"
+            />
+          </div>
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">
+              Thermal Short Header Address
+            </label>
+            <input
+              type="text"
+              value={activeThermalTpl.shortAddress}
+              onChange={(e) =>
+                onUpdateConfig((prev) => ({
+                  ...prev,
+                  templates: {
+                    ...prev.templates,
+                    [thermalRoll]: {
+                      ...prev.templates[thermalRoll],
+                      shortAddress: e.target.value,
+                    },
+                  },
+                }))
+              }
+              className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white"
+            />
+          </div>
+          <div>
+            <label className="block font-medium text-slate-700 mb-1">
+              Thermal Footer Thank-You Note
+            </label>
+            <input
+              type="text"
+              data-testid="thermal-footer-note-input"
+              value={activeThermalTpl.thankYouNote}
+              onChange={(e) =>
+                onUpdateConfig((prev) => ({
+                  ...prev,
+                  templates: {
+                    ...prev.templates,
+                    [thermalRoll]: {
+                      ...prev.templates[thermalRoll],
+                      thankYouNote: e.target.value,
+                    },
+                  },
+                }))
+              }
+              className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white"
+            />
+          </div>
         </div>
       </section>
 

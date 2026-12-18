@@ -3,12 +3,19 @@ import assert from 'node:assert/strict';
 import { createInitialPlatformState } from '../data/platformSeed';
 import { authzProvider } from '../auth/authzProvider';
 import {
+  ALL_BILLING_MODES,
   canAccessShopView,
   getAllowedBillingModesForStore,
+  getAllowedBillingModesForUser,
   getAllowedShopSettingsTabs,
+  getDefaultBillingModeForUser,
   getShopPlanBannerInfo,
   getVisibleShopNavIds,
+  isDatabaseBackupAllowed,
+  isEwayEinvoiceAllowed,
+  isGstFilingAllowed,
   isInventoryReportsAllowed,
+  isQuotationAllowed,
   isVoiceBillingAllowed,
 } from './shopGating';
 import {
@@ -44,16 +51,68 @@ test('Phase 3: Cashier restrictions (billing only; no settings, no reports, no m
 });
 
 test('Phase 3: Add-on gating of nav, unassigned routes redirect, build_on_process never shown', () => {
-  const partialAddons = ['inventory_stock', 'eway_bill', 'loyalty_crm'] as const;
+  const partialAddons = ['inventory_stock', 'loyalty_crm', 'ecommerce_sync'] as const;
   const nav = getVisibleShopNavIds('admin', [...partialAddons]);
   assert.deepEqual(nav, ['products', 'admin']);
   assert.equal(canAccessShopView('admin', 'customers', [...partialAddons]), false);
   assert.equal(canAccessShopView('admin', 'vendors', [...partialAddons]), false);
+  assert.equal(canAccessShopView('admin', 'quotations', [...partialAddons]), false);
+  assert.equal(canAccessShopView('admin', 'exports', [...partialAddons]), false);
   assert.equal(canAccessShopView('admin', 'hybrid', [...partialAddons]), false);
   assert.equal(isVoiceBillingAllowed([...partialAddons]), false);
   assert.equal(isInventoryReportsAllowed('admin', [...partialAddons]), false);
   assert.equal(isVoiceBillingAllowed(['voice_billing']), true);
   assert.equal(isInventoryReportsAllowed('admin', ['reports_analytics']), true);
+});
+
+test('Single Source of Truth: GSTR-1/3B, Database Backup, E-Way/IRN, and Quotation gate cleanly when ON vs OFF', () => {
+  // When OFF in store plan
+  const minimal = ['inventory_stock'] as const;
+  assert.equal(isGstFilingAllowed('admin', [...minimal]), false);
+  assert.equal(isDatabaseBackupAllowed('admin', [...minimal]), false);
+  assert.equal(isEwayEinvoiceAllowed('admin', [...minimal]), false);
+  assert.equal(isQuotationAllowed('admin', [...minimal]), false);
+  assert.equal(getVisibleShopNavIds('admin', [...minimal]).includes('exports'), false);
+  assert.equal(getVisibleShopNavIds('admin', [...minimal]).includes('quotations'), false);
+
+  // When ON in store plan (Admin allowed, Cashier always blocked)
+  const full = ['gst_filing', 'database_backup', 'eway_bill', 'quotation'] as const;
+  assert.equal(isGstFilingAllowed('admin', [...full]), true);
+  assert.equal(isDatabaseBackupAllowed('admin', [...full]), true);
+  assert.equal(isEwayEinvoiceAllowed('admin', [...full]), true);
+  assert.equal(isQuotationAllowed('admin', [...full]), true);
+  assert.equal(getVisibleShopNavIds('admin', [...full]).includes('exports'), true);
+  assert.equal(getVisibleShopNavIds('admin', [...full]).includes('quotations'), true);
+
+  assert.equal(isGstFilingAllowed('cashier', [...full]), false);
+  assert.equal(isDatabaseBackupAllowed('cashier', [...full]), false);
+  assert.equal(isEwayEinvoiceAllowed('cashier', [...full]), false);
+  assert.equal(isQuotationAllowed('cashier', [...full]), false);
+});
+
+test('Per-user billing modes are freely available with zero licence/payment gate', () => {
+  const ref = new Date('2026-12-16T00:00:00Z');
+  const state = createInitialPlatformState(ref);
+  const kovaiTrial = state.stores.find((s) => s.id === 'store-kovai-trial')!;
+
+  // All 4 modes available freely even on Trial
+  const storeModes = getAllowedBillingModesForStore(kovaiTrial);
+  assert.equal(ALL_BILLING_MODES.every((m) => storeModes.includes(m)), true);
+
+  // Admin simplifies a cashier's screen to Scan + Machine only
+  assert.deepEqual(
+    getAllowedBillingModesForUser({ allowedBillingModes: ['scan', 'machine'] }),
+    ['scan', 'machine'],
+  );
+  assert.equal(
+    getDefaultBillingModeForUser({
+      allowedBillingModes: ['normal', 'machine'],
+      defaultBillingMode: 'machine',
+    }),
+    'machine',
+  );
+  // Default unset user gets all 4 modes freely
+  assert.deepEqual(getAllowedBillingModesForUser({}), ['touch', 'machine', 'normal', 'scan']);
 });
 
 test('Phase 3: Expired licence blocks new bills, affects both business names, keeps data viewable', () => {
@@ -91,8 +150,8 @@ test('Phase 3: Expired licence blocks new bills, affects both business names, ke
   assert.equal(banner.status, 'Expired');
   assert.equal(banner.canCreateNewBills, false);
 
-  // Store billing modes are constrained to Super Admin's allowed modes
-  assert.deepEqual(getAllowedBillingModesForStore(madurai), ['normal', 'scan']);
+  // All 4 billing modes remain freely available for every store without any licence gate
+  assert.deepEqual(getAllowedBillingModesForStore(madurai), ['touch', 'machine', 'normal', 'scan']);
 });
 
 test('Phase 3: Business name 1 data NEVER appears in business name 2', async () => {

@@ -76,16 +76,39 @@ export const NewShopWizardModal: React.FC<NewShopWizardModalProps> = ({
   const [biz2GstType, setBiz2GstType] = useState<'with_gst' | 'without_gst'>('without_gst');
   const [biz2Gstin, setBiz2Gstin] = useState('');
   const [enabledAddons, setEnabledAddons] = useState<AddonId[]>(DEFAULT_STORE_ADDONS);
-  const [allowedModes, setAllowedModes] = useState<BillingMode[]>(['touch', 'normal', 'scan']);
+  const [allowedModes, setAllowedModes] = useState<BillingMode[]>([
+    'normal',
+    'scan',
+    'touch',
+    'machine',
+  ]);
   const [templateFormat, setTemplateFormat] = useState<InvoiceFormat>('thermal80');
   const [templateLanguage, setTemplateLanguage] = useState<InvoiceLanguage>('en');
 
   // Step 4: Users
   const [users, setUsers] = useState<
-    { name: string; email: string; role: 'admin' | 'cashier'; businessAccess: BusinessAccessScope }[]
+    {
+      name: string;
+      email: string;
+      role: 'admin' | 'cashier';
+      businessAccess: BusinessAccessScope;
+      allowedBillingModes?: BillingMode[];
+    }[]
   >([
-    { name: '', email: '', role: 'admin', businessAccess: 'both' },
-    { name: '', email: '', role: 'cashier', businessAccess: 'business_1' },
+    {
+      name: '',
+      email: '',
+      role: 'admin',
+      businessAccess: 'both',
+      allowedBillingModes: ['normal', 'scan', 'touch', 'machine'],
+    },
+    {
+      name: '',
+      email: '',
+      role: 'cashier',
+      businessAccess: 'business_1',
+      allowedBillingModes: ['normal', 'scan', 'touch', 'machine'],
+    },
   ]);
 
   if (!isOpen) return null;
@@ -697,82 +720,130 @@ export const NewShopWizardModal: React.FC<NewShopWizardModalProps> = ({
                 business names. Assigning any Gmail below lets that Gmail sign in immediately.
               </div>
 
-              {users.map((u, idx) => (
-                <div
-                  key={idx}
-                  className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2.5 rounded-xl border border-slate-200"
-                >
-                  <input
-                    type="text"
-                    value={u.name}
-                    onChange={(e) =>
-                      setUsers((prev) =>
-                        prev.map((row, i) => (i === idx ? { ...row, name: e.target.value } : row)),
-                      )
-                    }
-                    placeholder="Staff Name"
-                    className="sm:col-span-3 h-8 px-2.5 rounded-lg border border-slate-300"
-                  />
-                  <input
-                    type="email"
-                    value={u.email}
-                    onChange={(e) =>
-                      setUsers((prev) =>
-                        prev.map((row, i) => (i === idx ? { ...row, email: e.target.value } : row)),
-                      )
-                    }
-                    placeholder="Gmail ID"
-                    className="sm:col-span-4 h-8 px-2.5 rounded-lg border border-slate-300"
-                  />
-                  <select
-                    value={u.role}
-                    onChange={(e) =>
-                      setUsers((prev) =>
-                        prev.map((row, i) =>
-                          i === idx ? { ...row, role: e.target.value as 'admin' | 'cashier' } : row,
-                        ),
-                      )
-                    }
-                    className="sm:col-span-2 h-8 px-2 rounded-lg border border-slate-300 bg-white"
+              {users.map((u, idx) => {
+                const uModes = u.allowedBillingModes ?? ['normal', 'scan', 'touch', 'machine'];
+                return (
+                  <div
+                    key={idx}
+                    className="space-y-2 p-2.5 rounded-xl border border-slate-200"
                   >
-                    <option value="admin">Admin</option>
-                    <option value="cashier">Cashier</option>
-                  </select>
-                  <select
-                    value={hasBiz2 ? u.businessAccess : 'business_1'}
-                    disabled={!hasBiz2}
-                    onChange={(e) =>
-                      setUsers((prev) =>
-                        prev.map((row, i) =>
-                          i === idx
-                            ? { ...row, businessAccess: e.target.value as BusinessAccessScope }
-                            : row,
-                        ),
-                      )
-                    }
-                    className="sm:col-span-2 h-8 px-2 rounded-lg border border-slate-300 bg-white"
-                  >
-                    <option value="business_1">Business 1</option>
-                    {hasBiz2 && <option value="business_2">Business 2</option>}
-                    {hasBiz2 && <option value="both">Both</option>}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => setUsers((prev) => prev.filter((_, i) => i !== idx))}
-                    aria-label="Remove user row"
-                    className="sm:col-span-1 h-8 rounded-lg hover:bg-rose-50 text-rose-600 flex items-center justify-center cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                      <input
+                        type="text"
+                        value={u.name}
+                        onChange={(e) =>
+                          setUsers((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, name: e.target.value } : row)),
+                          )
+                        }
+                        placeholder="Staff Name"
+                        className="sm:col-span-3 h-8 px-2.5 rounded-lg border border-slate-300"
+                      />
+                      <input
+                        type="email"
+                        value={u.email}
+                        onChange={(e) =>
+                          setUsers((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, email: e.target.value } : row)),
+                          )
+                        }
+                        placeholder="Gmail ID"
+                        className="sm:col-span-4 h-8 px-2.5 rounded-lg border border-slate-300"
+                      />
+                      <select
+                        value={u.role}
+                        onChange={(e) =>
+                          setUsers((prev) =>
+                            prev.map((row, i) =>
+                              i === idx ? { ...row, role: e.target.value as 'admin' | 'cashier' } : row,
+                            ),
+                          )
+                        }
+                        className="sm:col-span-2 h-8 px-2 rounded-lg border border-slate-300 bg-white"
+                      >
+                        <option value="admin">Admin</option>
+                        <option value="cashier">Cashier</option>
+                      </select>
+                      <select
+                        value={hasBiz2 ? u.businessAccess : 'business_1'}
+                        disabled={!hasBiz2}
+                        onChange={(e) =>
+                          setUsers((prev) =>
+                            prev.map((row, i) =>
+                              i === idx
+                                ? { ...row, businessAccess: e.target.value as BusinessAccessScope }
+                                : row,
+                            ),
+                          )
+                        }
+                        className="sm:col-span-2 h-8 px-2 rounded-lg border border-slate-300 bg-white"
+                      >
+                        <option value="business_1">Business 1</option>
+                        {hasBiz2 && <option value="business_2">Business 2</option>}
+                        {hasBiz2 && <option value="both">Both</option>}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => setUsers((prev) => prev.filter((_, i) => i !== idx))}
+                        aria-label="Remove user row"
+                        className="sm:col-span-1 h-8 rounded-lg hover:bg-rose-50 text-rose-600 flex items-center justify-center cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600">
+                      <span className="font-semibold">Billing Modes (all 4 free):</span>
+                      {(['normal', 'scan', 'touch', 'machine'] as BillingMode[]).map((m) => {
+                        const checked = uModes.includes(m);
+                        return (
+                          <label key={m} className="inline-flex items-center gap-1 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setUsers((prev) =>
+                                  prev.map((row, i) => {
+                                    if (i !== idx) return row;
+                                    const curr = row.allowedBillingModes ?? [
+                                      'normal',
+                                      'scan',
+                                      'touch',
+                                      'machine',
+                                    ];
+                                    if (checked && curr.length <= 1) return row;
+                                    return {
+                                      ...row,
+                                      allowedBillingModes: checked
+                                        ? curr.filter((x) => x !== m)
+                                        : [...curr, m],
+                                    };
+                                  }),
+                                )
+                              }
+                            />
+                            <span className="capitalize">
+                              {m === 'machine' ? 'Numeric/Machine' : m}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
 
               <button
                 type="button"
                 onClick={() =>
                   setUsers((prev) => [
                     ...prev,
-                    { name: '', email: '', role: 'cashier', businessAccess: 'business_1' },
+                    {
+                      name: '',
+                      email: '',
+                      role: 'cashier',
+                      businessAccess: 'business_1',
+                      allowedBillingModes: ['normal', 'scan', 'touch', 'machine'],
+                    },
                   ])
                 }
                 className="h-8 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 font-semibold flex items-center gap-1.5 cursor-pointer"

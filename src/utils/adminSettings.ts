@@ -154,9 +154,12 @@ export function createBusinessConfig(
         signatureLabel: 'Authorized Signatory',
         showQrCode: true,
         qrCodeLabel: 'Scan for UPI / Digital Receipt',
+        colorTheme: 'slate',
+        headerAlignment: 'left',
       },
       thermal80: {
         showLogo: true,
+        receiptTitle: 'TAX INVOICE',
         shopName: overrides.businessName,
         shopNameTamil: overrides.businessNameTamil,
         shortAddress: overrides.shortAddress,
@@ -176,6 +179,7 @@ export function createBusinessConfig(
       },
       thermal58: {
         showLogo: false,
+        receiptTitle: 'CASH RECEIPT',
         shopName: overrides.businessName,
         shopNameTamil: overrides.businessNameTamil,
         shortAddress: overrides.shortAddress,
@@ -206,6 +210,20 @@ export function createBusinessConfig(
       showLogo: true,
       showHeader: true,
       showFooter: true,
+      billingDocMeta: {
+        headerTitle: 'TAX INVOICE',
+        headerSubtext: overrides.businessTagline,
+        footerText: 'Thank you for shopping with us!',
+        showQrCode: true,
+        qrCodeLabel: 'Scan for UPI / Digital Receipt',
+      },
+      quotationDocMeta: {
+        headerTitle: 'QUOTATION / ESTIMATE',
+        headerSubtext: 'Valid for 15 days · Prices subject to confirmation',
+        footerText: 'This is a quotation and not a tax invoice.',
+        showQrCode: false,
+        qrCodeLabel: 'Scan to View Quote',
+      },
     },
     whatsapp: {
       enabled: true,
@@ -319,7 +337,18 @@ export function loadAdminSettings(storage?: Pick<Storage, 'getItem'>): AdminSett
             thermal80: { ...base.templates.thermal80, ...biz.templates.thermal80 },
             thermal58: { ...base.templates.thermal58, ...biz.templates.thermal58 },
           },
-          printer: { ...base.printer, ...(biz.printer ?? {}) },
+          printer: {
+            ...base.printer,
+            ...(biz.printer ?? {}),
+            billingDocMeta: {
+              ...base.printer.billingDocMeta!,
+              ...(biz.printer?.billingDocMeta ?? {}),
+            },
+            quotationDocMeta: {
+              ...base.printer.quotationDocMeta!,
+              ...(biz.printer?.quotationDocMeta ?? {}),
+            },
+          },
           whatsapp: { ...base.whatsapp, ...(biz.whatsapp ?? {}) },
           pdf: { ...base.pdf, ...(biz.pdf ?? {}) },
           device: { ...base.device, ...(biz.device ?? {}) },

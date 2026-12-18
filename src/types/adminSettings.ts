@@ -6,6 +6,16 @@ export type SharePdfStyle = 'a4' | 'thermal';
 export type PrintOrientation = 'portrait' | 'landscape';
 export type PrintMarginPreset = 'compact' | 'standard' | 'wide';
 export type PrintFontSize = 'small' | 'medium' | 'large';
+export type A4ColorTheme = 'slate' | 'blue' | 'emerald';
+export type A4HeaderAlignment = 'left' | 'center' | 'right';
+
+export interface DocumentPrintMeta {
+  headerTitle: string;
+  headerSubtext: string;
+  footerText: string;
+  showQrCode: boolean;
+  qrCodeLabel: string;
+}
 
 export type AdminSettingsTab =
   | 'presets'
@@ -69,10 +79,13 @@ export interface A4TemplateConfig {
   signatureLabel: string;
   showQrCode: boolean;
   qrCodeLabel: string;
+  colorTheme?: A4ColorTheme;
+  headerAlignment?: A4HeaderAlignment;
 }
 
 export interface ThermalTemplateConfig {
   showLogo: boolean;
+  receiptTitle?: string;
   shopName: string;
   shopNameTamil: string;
   shortAddress: string;
@@ -103,6 +116,8 @@ export interface PrinterSettingsConfig {
   showLogo: boolean;
   showHeader: boolean;
   showFooter: boolean;
+  billingDocMeta?: DocumentPrintMeta;
+  quotationDocMeta?: DocumentPrintMeta;
 }
 
 export interface WhatsAppSettingsConfig {

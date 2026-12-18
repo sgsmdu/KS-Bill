@@ -54,7 +54,7 @@ test('Phase 2: New Shop Wizard creates store, drops build_on_process add-ons, an
       { name: 'Trichy Tech GST', gstType: 'with_gst', gstin: '33AAACT1111A1Z1' },
       { name: 'Trichy Tech Counter', gstType: 'without_gst' },
     ],
-    enabledAddons: ['inventory_stock', 'eway_bill', 'tally_export'], // build_on_process should be stripped
+    enabledAddons: ['inventory_stock', 'eway_bill', 'loyalty_crm', 'tally_export'], // completed kept; build_on_process stripped
     allowedBillingModes: ['touch', 'normal'],
     templateSelection: { format: 'a4', language: 'en', sharePdfStyle: 'a4' },
     users: [
@@ -64,8 +64,10 @@ test('Phase 2: New Shop Wizard creates store, drops build_on_process add-ons, an
   });
 
   assert.equal(createdStore.enabledAddons.includes('inventory_stock'), true);
-  assert.equal(createdStore.enabledAddons.includes('eway_bill'), false);
-  assert.equal(isAddonCompleted('eway_bill'), false);
+  assert.equal(createdStore.enabledAddons.includes('eway_bill'), true);
+  assert.equal(isAddonCompleted('eway_bill'), true);
+  assert.equal(createdStore.enabledAddons.includes('loyalty_crm'), false);
+  assert.equal(isAddonCompleted('loyalty_crm'), false);
 
   const login = resolveLoginForGoogleEmail('arjun.trichy@gmail.com', nextState);
   assert.equal(login.authorized, true);

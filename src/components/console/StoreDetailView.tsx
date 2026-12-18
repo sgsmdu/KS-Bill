@@ -68,8 +68,8 @@ import {
   removeStoreAddOnInState,
 } from '../../services/platformStore';
 import { generateUuid } from '../../utils/money';
+import { ALL_BILLING_MODES, getAllowedBillingModesForUser } from '../../utils/shopGating';
 import { DeviceSettingsPage } from '../admin/DeviceSettingsPage';
-import { InvoiceTemplateSettings } from '../admin/InvoiceTemplateSettings';
 import { HybridSyncWorkspace } from '../hybrid/HybridSyncWorkspace';
 
 interface StoreDetailViewProps {
@@ -126,6 +126,12 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserRole, setNewUserRole] = useState<'admin' | 'cashier'>('cashier');
   const [newUserAccess, setNewUserAccess] = useState<BusinessAccessScope>('both');
+  const [newUserModes, setNewUserModes] = useState<BillingMode[]>([
+    'normal',
+    'scan',
+    'touch',
+    'machine',
+  ]);
   const [userError, setUserError] = useState<string | null>(null);
 
   // Licence change form
@@ -226,6 +232,8 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
       email,
       role: newUserRole,
       businessAccess: draft.businessUnits.length < 2 ? 'business_1' : newUserAccess,
+      allowedBillingModes: newUserModes,
+      defaultBillingMode: newUserModes[0] ?? 'normal',
       isExtraAddon: false,
       active: true,
     };
@@ -1008,7 +1016,7 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
           <div className="bg-white border border-slate-200 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
             <div>
               <label className="block font-semibold text-slate-700 mb-1">
-                Fixed Store Invoice Format (1 per store)
+                Default Store Format (1 per store)
               </label>
               <select
                 value={draft.templateSelection.format}
@@ -1049,30 +1057,12 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
                 <option value="ta">Tamil (தமிழ்)</option>
               </select>
             </div>
-            <div className="flex items-end text-[11px] text-slate-500">
-              Shop app admins &amp; cashiers cannot change templates; edits here lock the store&apos;s
-              invoice template.
+            <div className="flex items-end text-[11px] text-slate-600">
+              Printer queues, A4 colour themes &amp; alignment, Thermal header/title/footer, and
+              Billing vs Quotation headers/footers/QR are configured by Shop Admin under Shop
+              Settings → Printer Settings.
             </div>
           </div>
-
-          <InvoiceTemplateSettings
-            config={primaryBizConfig}
-            previewFormat={previewFormat}
-            previewLanguage={previewLang}
-            onPreviewFormatChange={setPreviewFormat}
-            onPreviewLanguageChange={setPreviewLang}
-            onUpdateConfig={(updater) => {
-              setDraftBizConfigs((prev) => {
-                const next = { ...prev };
-                for (const unit of draft.businessUnits) {
-                  const curr = next[unit.businessId] ?? primaryBizConfig;
-                  next[unit.businessId] = updater(curr);
-                }
-                return next;
-              });
-            }}
-            onRequestReset={() => {}}
-          />
         </div>
       )}
 
@@ -1160,84 +1150,165 @@ export const StoreDetailView: React.FC<StoreDetailViewProps> = ({
             >
               <Plus className="w-4 h-4" />
             </button>
+            <div className="sm:col-span-12 flex flex-wrap items-center gap-3 pt-1">
+              <span className="text-[11px] font-semibold text-slate-600">
+                User Billing Modes (All 4 free, no licence gate):
+              </span>
+              {ALL_BILLING_MODES.map((m) => {
+                const checked = newUserModes.includes(m);
+                return (
+                  <label
+                    key={m}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-medium cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setNewUserModes((prev) =>
+                          prev.includes(m)
+                            ? prev.length > 1
+                              ? prev.filter((x) => x !== m)
+                              : prev
+                            : [...prev, m],
+                        )
+                      }
+                    />
+                    <span className="capitalize">
+                      {m === 'machine' ? 'Numeric/Machine' : m}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
           </div>
 
           <div className="divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden">
-            {draft.users.map((u) => (
-              <div
-                key={u.id}
-                className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-white"
-              >
-                <div>
-                  <div className="font-bold text-slate-900 flex items-center gap-2">
-                    <span>{u.name}</span>
-                    <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] uppercase font-mono">
-                      {u.role}
-                    </span>
-                    {u.isExtraAddon && (
-                      <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 text-[10px] font-semibold">
-                        Extra Add-on Seat
-                      </span>
-                    )}
+            {draft.users.map((u) => {
+              const userModes = getAllowedBillingModesForUser(u);
+              return (
+                <div
+                  key={u.id}
+                  className="px-4 py-2.5 space-y-2 bg-white"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-bold text-slate-900 flex items-center gap-2">
+                        <span>{u.name}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] uppercase font-mono">
+                          {u.role}
+                        </span>
+                        {u.isExtraAddon && (
+                          <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 text-[10px] font-semibold">
+                            Extra Add-on Seat
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-500">{u.email}</div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={u.businessAccess}
+                        disabled={draft.businessUnits.length < 2}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            users: prev.users.map((row) =>
+                              row.id === u.id
+                                ? { ...row, businessAccess: e.target.value as BusinessAccessScope }
+                                : row,
+                            ),
+                          }))
+                        }
+                        className="h-8 px-2 rounded-lg border border-slate-300 bg-white"
+                      >
+                        <option value="business_1">Business 1</option>
+                        {draft.businessUnits.length >= 2 && (
+                          <option value="business_2">Business 2</option>
+                        )}
+                        {draft.businessUnits.length >= 3 && (
+                          <option value="business_3">Business 3</option>
+                        )}
+                        {draft.businessUnits.length >= 2 && (
+                          <option value="both">All ({draft.businessUnits.length})</option>
+                        )}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            users: prev.users.map((row) =>
+                              row.id === u.id ? { ...row, active: !row.active } : row,
+                            ),
+                          }))
+                        }
+                        className={`h-8 px-2.5 rounded-lg border font-semibold cursor-pointer ${
+                          u.active
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                            : 'border-slate-200 bg-slate-100 text-slate-500'
+                        }`}
+                      >
+                        {u.active ? 'Active' : 'Disabled'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            users: prev.users.filter((row) => row.id !== u.id),
+                          }))
+                        }
+                        className="h-8 w-8 rounded-lg hover:bg-rose-50 text-rose-600 flex items-center justify-center cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
-                  <div className="text-[11px] font-mono text-slate-500">{u.email}</div>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-700">
+                    <span className="font-semibold text-slate-500">Billing Modes:</span>
+                    {ALL_BILLING_MODES.map((m) => {
+                      const hasMode = userModes.includes(m);
+                      return (
+                        <label
+                          key={m}
+                          className="inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={hasMode}
+                            onChange={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                users: prev.users.map((row) => {
+                                  if (row.id !== u.id) return row;
+                                  const curr = getAllowedBillingModesForUser(row);
+                                  if (hasMode && curr.length <= 1) return row;
+                                  const nextModes = hasMode
+                                    ? curr.filter((x) => x !== m)
+                                    : [...curr, m];
+                                  return {
+                                    ...row,
+                                    allowedBillingModes: nextModes,
+                                    defaultBillingMode:
+                                      row.defaultBillingMode && nextModes.includes(row.defaultBillingMode)
+                                        ? row.defaultBillingMode
+                                        : nextModes[0],
+                                  };
+                                }),
+                              }))
+                            }
+                          />
+                          <span className="capitalize">
+                            {m === 'machine' ? 'Numeric/Machine' : m}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <select
-                    value={u.businessAccess}
-                    disabled={draft.businessUnits.length < 2}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        users: prev.users.map((row) =>
-                          row.id === u.id
-                            ? { ...row, businessAccess: e.target.value as BusinessAccessScope }
-                            : row,
-                        ),
-                      }))
-                    }
-                    className="h-8 px-2 rounded-lg border border-slate-300 bg-white"
-                  >
-                    <option value="business_1">Business 1</option>
-                    {draft.businessUnits.length >= 2 && <option value="business_2">Business 2</option>}
-                    {draft.businessUnits.length >= 3 && <option value="business_3">Business 3</option>}
-                    {draft.businessUnits.length >= 2 && (
-                      <option value="both">All ({draft.businessUnits.length})</option>
-                    )}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        users: prev.users.map((row) =>
-                          row.id === u.id ? { ...row, active: !row.active } : row,
-                        ),
-                      }))
-                    }
-                    className={`h-8 px-2.5 rounded-lg border font-semibold cursor-pointer ${
-                      u.active
-                        ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                        : 'border-slate-200 bg-slate-100 text-slate-500'
-                    }`}
-                  >
-                    {u.active ? 'Active' : 'Disabled'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        users: prev.users.filter((row) => row.id !== u.id),
-                      }))
-                    }
-                    className="h-8 w-8 rounded-lg hover:bg-rose-50 text-rose-600 flex items-center justify-center cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

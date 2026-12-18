@@ -12,8 +12,30 @@ interface InvoiceDocumentPreviewProps {
   invoice: PreviewInvoiceData;
   format: InvoiceFormat;
   language: InvoiceLanguage;
+  documentVariant?: 'billing' | 'quotation';
   printableId?: string;
 }
+
+const A4_THEMES = {
+  slate: {
+    badgeBg: 'bg-slate-900',
+    titleText: 'text-slate-900',
+    tableHead: 'bg-slate-100 text-slate-700',
+    border: 'border-slate-200',
+  },
+  blue: {
+    badgeBg: 'bg-blue-700',
+    titleText: 'text-blue-700',
+    tableHead: 'bg-blue-50 text-blue-900',
+    border: 'border-blue-200',
+  },
+  emerald: {
+    badgeBg: 'bg-emerald-700',
+    titleText: 'text-emerald-700',
+    tableHead: 'bg-emerald-50 text-emerald-900',
+    border: 'border-emerald-200',
+  },
+} as const;
 
 const COPY = {
   en: {
@@ -108,9 +130,14 @@ export const InvoiceDocumentPreview: React.FC<InvoiceDocumentPreviewProps> = ({
   invoice,
   format,
   language,
+  documentVariant = 'billing',
   printableId,
 }) => {
   const t = COPY[language];
+  const docMeta =
+    documentVariant === 'quotation'
+      ? config.printer.quotationDocMeta
+      : config.printer.billingDocMeta;
   const fontScaleClass =
     config.printer.fontSize === 'small'
       ? 'text-[10.5px]'
@@ -130,28 +157,57 @@ export const InvoiceDocumentPreview: React.FC<InvoiceDocumentPreviewProps> = ({
 
   if (format === 'a4') {
     const tpl = config.templates.a4;
+    const theme = A4_THEMES[tpl.colorTheme ?? 'slate'];
+    const align = tpl.headerAlignment ?? 'left';
     const shopName =
       language === 'ta' && tpl.shopNameTamil.trim() ? tpl.shopNameTamil : tpl.shopName;
     const thankYou =
-      language === 'ta' && tpl.thankYouNoteTamil.trim()
+      docMeta?.footerText?.trim() ||
+      (language === 'ta' && tpl.thankYouNoteTamil.trim()
         ? tpl.thankYouNoteTamil
-        : tpl.thankYouNote;
+        : tpl.thankYouNote);
     const showLogo = tpl.showLogo && config.printer.showLogo;
+    const effectiveQrVisible = docMeta ? docMeta.showQrCode : tpl.showQrCode;
+    const effectiveQrLabel = docMeta?.qrCodeLabel || tpl.qrCodeLabel;
+    const effectiveDocTitle =
+      docMeta?.headerTitle?.trim() ||
+      (documentVariant === 'quotation' ? 'QUOTATION / ESTIMATE' : t.taxInvoice);
 
     return (
       <div
         id={printableId}
         data-testid="invoice-preview-a4"
-        className={`bg-white border border-slate-200 rounded-xl shadow-xs text-slate-900 w-full ${a4PaddingClass} ${fontScaleClass} ${
+        data-a4-theme={tpl.colorTheme ?? 'slate'}
+        data-a4-align={align}
+        data-doc-variant={documentVariant}
+        className={`bg-white border ${theme.border} rounded-xl shadow-xs text-slate-900 w-full ${a4PaddingClass} ${fontScaleClass} ${
           language === 'ta' ? 'font-tamil' : ''
         }`}
       >
         {/* A4 Header */}
         {config.printer.showHeader && (
-          <div className="flex flex-wrap items-start justify-between gap-3 pb-3.5 border-b border-slate-200">
-            <div className="flex items-start gap-3 min-w-0 flex-1">
+          <div
+            className={`pb-3.5 border-b ${theme.border} ${
+              align === 'center'
+                ? 'flex flex-col items-center text-center gap-2'
+                : align === 'right'
+                  ? 'flex flex-row-reverse flex-wrap items-start justify-between gap-3 text-right'
+                  : 'flex flex-wrap items-start justify-between gap-3'
+            }`}
+          >
+            <div
+              className={`flex items-start gap-3 min-w-0 ${
+                align === 'center'
+                  ? 'flex-col items-center'
+                  : align === 'right'
+                    ? 'flex-row-reverse flex-1'
+                    : 'flex-1'
+              }`}
+            >
               {showLogo && (
-                <div className="w-11 h-11 rounded-lg bg-slate-900 text-white flex items-center justify-center font-bold text-sm tracking-tight shrink-0 overflow-hidden">
+                <div
+                  className={`w-11 h-11 rounded-lg ${theme.badgeBg} text-white flex items-center justify-center font-bold text-sm tracking-tight shrink-0 overflow-hidden`}
+                >
                   {tpl.logoDataUrl ? (
                     <img
                       src={tpl.logoDataUrl}
@@ -167,12 +223,33 @@ export const InvoiceDocumentPreview: React.FC<InvoiceDocumentPreviewProps> = ({
                 <h3 className="text-base font-extrabold tracking-tight text-slate-900 leading-tight">
                   {shopName}
                 </h3>
+                {docMeta?.headerSubtext && (
+                  <p className="text-[11px] font-medium text-slate-500 mt-0.5">
+                    {docMeta.headerSubtext}
+                  </p>
+                )}
                 <p className="text-slate-600 mt-0.5 leading-snug">{tpl.fullAddress}</p>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-slate-600 mt-1">
+                <div
+                  className={`flex flex-wrap items-center gap-x-3 gap-y-0.5 text-slate-600 mt-1 ${
+                    align === 'center'
+                      ? 'justify-center'
+                      : align === 'right'
+                        ? 'justify-end'
+                        : ''
+                  }`}
+                >
                   <span>Ph: {tpl.phone}</span>
                   {tpl.whatsappNumber && <span>WhatsApp: {tpl.whatsappNumber}</span>}
                 </div>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-1">
+                <div
+                  className={`flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-1 ${
+                    align === 'center'
+                      ? 'justify-center'
+                      : align === 'right'
+                        ? 'justify-end'
+                        : ''
+                  }`}
+                >
                   {tpl.showGstin && tpl.gstin && (
                     <span className="font-mono font-semibold text-slate-800">
                       GSTIN: {tpl.gstin}
@@ -185,9 +262,17 @@ export const InvoiceDocumentPreview: React.FC<InvoiceDocumentPreviewProps> = ({
               </div>
             </div>
 
-            <div className="text-left sm:text-right shrink-0">
-              <div className="text-xs font-extrabold uppercase tracking-wider text-blue-700">
-                {t.taxInvoice}
+            <div
+              className={
+                align === 'center'
+                  ? 'text-center'
+                  : align === 'right'
+                    ? 'text-left shrink-0'
+                    : 'text-left sm:text-right shrink-0'
+              }
+            >
+              <div className={`text-xs font-extrabold uppercase tracking-wider ${theme.titleText}`}>
+                {effectiveDocTitle}
               </div>
               <div className="font-mono font-bold text-sm text-slate-900 mt-0.5">
                 {invoice.invoiceNumber}
@@ -239,7 +324,7 @@ export const InvoiceDocumentPreview: React.FC<InvoiceDocumentPreviewProps> = ({
         <div className="overflow-x-auto my-3">
           <table className="w-full border-collapse">
             <thead>
-              <tr className="bg-slate-50 border-y border-slate-200 text-[10px] font-bold uppercase tracking-wide text-slate-600">
+              <tr className={`${theme.tableHead} border-y ${theme.border} text-[10px] font-bold uppercase tracking-wide`}>
                 <th className="py-1.5 px-2 text-left">{t.item}</th>
                 {tpl.showHsnSac && <th className="py-1.5 px-1.5 text-left">{t.hsn}</th>}
                 <th className="py-1.5 px-1.5 text-right">{t.qty}</th>
@@ -385,11 +470,11 @@ export const InvoiceDocumentPreview: React.FC<InvoiceDocumentPreviewProps> = ({
             </div>
 
             <div className="flex items-end gap-4 shrink-0">
-              {tpl.showQrCode && (
+              {effectiveQrVisible && (
                 <div className="flex flex-col items-center text-center">
                   <MiniQrSvg size={54} />
                   <span className="text-[9.5px] text-slate-500 mt-1 max-w-[90px] leading-tight">
-                    {tpl.qrCodeLabel}
+                    {effectiveQrLabel}
                   </span>
                 </div>
               )}
@@ -414,9 +499,16 @@ export const InvoiceDocumentPreview: React.FC<InvoiceDocumentPreviewProps> = ({
   const shopName =
     language === 'ta' && tpl.shopNameTamil.trim() ? tpl.shopNameTamil : tpl.shopName;
   const thankYou =
-    language === 'ta' && tpl.thankYouNoteTamil.trim()
+    docMeta?.footerText?.trim() ||
+    (language === 'ta' && tpl.thankYouNoteTamil.trim()
       ? tpl.thankYouNoteTamil
-      : tpl.thankYouNote;
+      : tpl.thankYouNote);
+  const thermalTitle =
+    documentVariant === 'quotation'
+      ? docMeta?.headerTitle?.trim() || 'QUOTATION'
+      : tpl.receiptTitle?.trim() || docMeta?.headerTitle?.trim() || '';
+  const thermalQrVisible = docMeta ? docMeta.showQrCode : tpl.showQrCode;
+  const thermalQrLabel = docMeta?.qrCodeLabel || tpl.qrCodeLabel;
   const showLogo = tpl.showLogo && config.printer.showLogo;
 
   return (
@@ -439,6 +531,11 @@ export const InvoiceDocumentPreview: React.FC<InvoiceDocumentPreviewProps> = ({
             <div className={`font-extrabold tracking-tight text-slate-900 ${is58 ? 'text-xs' : 'text-sm'}`}>
               {shopName}
             </div>
+            {thermalTitle && (
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-800">
+                {thermalTitle}
+              </div>
+            )}
             <div className="text-slate-600 leading-tight">{tpl.shortAddress}</div>
             <div className="font-mono text-slate-600">Ph: {tpl.phone}</div>
             {tpl.showGstin && tpl.gstin && (
@@ -555,10 +652,10 @@ export const InvoiceDocumentPreview: React.FC<InvoiceDocumentPreviewProps> = ({
             {tpl.showReturnNote && tpl.returnNote && (
               <div className="text-[10px] text-slate-500">{tpl.returnNote}</div>
             )}
-            {tpl.showQrCode && (
+            {thermalQrVisible && (
               <div className="flex flex-col items-center pt-1">
                 <MiniQrSvg size={is58 ? 46 : 54} />
-                <span className="text-[9.5px] text-slate-500 mt-1">{tpl.qrCodeLabel}</span>
+                <span className="text-[9.5px] text-slate-500 mt-1">{thermalQrLabel}</span>
               </div>
             )}
           </div>

@@ -1,17 +1,32 @@
 import { isAddonCompleted } from '../data/platformSeed';
 import { AdminSettingsTab, BusinessFeatureFlags } from '../types/adminSettings';
 import { BillingMode } from '../types/billing';
-import { AddonId, DerivedLicenceStatus, PlatformRole, StoreRecord } from '../types/platform';
+import {
+  AddonId,
+  DerivedLicenceStatus,
+  PlatformRole,
+  StoreRecord,
+  StoreUser,
+} from '../types/platform';
 import { computeDaysLeft, deriveLicenceStatus, isLicenceUsableForNewBills } from './licenceLogic';
 
 export type ShopWorkspaceView =
   | 'billing'
   | 'products'
+  | 'quotations'
   | 'customers'
   | 'vendors'
   | 'money_flow'
   | 'partner'
+  | 'exports'
   | 'admin';
+
+export const ALL_BILLING_MODES: readonly BillingMode[] = [
+  'normal',
+  'scan',
+  'touch',
+  'machine',
+] as const;
 
 export const SHOP_SETTINGS_TABS: readonly Extract<
   AdminSettingsTab,
@@ -42,6 +57,9 @@ export function getVisibleShopNavIds(
   if (completed.has('inventory_stock') || completed.has('purchase_ocr')) {
     nav.push('products');
   }
+  if (completed.has('quotation')) {
+    nav.push('quotations');
+  }
   if (completed.has('customers_directory')) {
     nav.push('customers');
   }
@@ -53,6 +71,14 @@ export function getVisibleShopNavIds(
   }
   if (completed.has('partner_money_flow') && completed.has('money_flow')) {
     nav.push('partner');
+  }
+  if (
+    completed.has('gst_filing') ||
+    completed.has('database_backup') ||
+    completed.has('eway_bill') ||
+    completed.has('tally_export')
+  ) {
+    nav.push('exports');
   }
   // Shop Admin (and Super Admin in Billing toggle) sees limited Shop Settings (Printers, WhatsApp, PDF)
   nav.push('admin');
@@ -91,12 +117,56 @@ export function isPartnerModuleAllowed(
   return completed.has('partner_money_flow') && completed.has('money_flow');
 }
 
+export function isQuotationAllowed(
+  role: PlatformRole,
+  enabledAddons: AddonId[],
+): boolean {
+  if (role === 'cashier' || role === 'owner') return false;
+  return enabledAddons.filter(isAddonCompleted).includes('quotation');
+}
+
+export function isGstFilingAllowed(
+  role: PlatformRole,
+  enabledAddons: AddonId[],
+): boolean {
+  if (role === 'cashier' || role === 'owner') return false;
+  return enabledAddons.filter(isAddonCompleted).includes('gst_filing');
+}
+
+export function isDatabaseBackupAllowed(
+  role: PlatformRole,
+  enabledAddons: AddonId[],
+): boolean {
+  if (role === 'cashier' || role === 'owner') return false;
+  return enabledAddons.filter(isAddonCompleted).includes('database_backup');
+}
+
+export function isEwayEinvoiceAllowed(
+  role: PlatformRole,
+  enabledAddons: AddonId[],
+): boolean {
+  if (role === 'cashier' || role === 'owner') return false;
+  return enabledAddons.filter(isAddonCompleted).includes('eway_bill');
+}
+
 export function isTallyExportAllowed(
   role: PlatformRole,
   enabledAddons: AddonId[],
 ): boolean {
   if (role === 'cashier' || role === 'owner') return false;
   return enabledAddons.filter(isAddonCompleted).includes('tally_export');
+}
+
+export function isAnyExportModuleAllowed(
+  role: PlatformRole,
+  enabledAddons: AddonId[],
+): boolean {
+  return (
+    isGstFilingAllowed(role, enabledAddons) ||
+    isDatabaseBackupAllowed(role, enabledAddons) ||
+    isEwayEinvoiceAllowed(role, enabledAddons) ||
+    isTallyExportAllowed(role, enabledAddons)
+  );
 }
 
 export function isInventoryReportsAllowed(
@@ -107,11 +177,42 @@ export function isInventoryReportsAllowed(
   return enabledAddons.filter(isAddonCompleted).includes('reports_analytics');
 }
 
-export function getAllowedBillingModesForStore(store: StoreRecord | null): BillingMode[] {
-  if (!store || store.allowedBillingModes.length === 0) {
-    return ['touch', 'machine', 'normal', 'scan'];
+/**
+ * All 4 billing modes (Normal, Scan, Touch, Machine) are freely available
+ * for every store without any licence or payment restriction.
+ */
+export function getAllowedBillingModesForStore(_store: StoreRecord | null): BillingMode[] {
+  return ['touch', 'machine', 'normal', 'scan'];
+}
+
+export function getAllowedBillingModesForUser(
+  user?: Pick<StoreUser, 'allowedBillingModes'> | null,
+): BillingMode[] {
+  const configured = user?.allowedBillingModes?.filter((m): m is BillingMode =>
+    ALL_BILLING_MODES.includes(m),
+  );
+  if (configured && configured.length > 0) {
+    return Array.from(new Set(configured));
   }
-  return store.allowedBillingModes;
+  return ['touch', 'machine', 'normal', 'scan'];
+}
+
+export function getDefaultBillingModeForUser(
+  user?: Pick<StoreUser, 'allowedBillingModes' | 'defaultBillingMode'> | null,
+  viewportWidth?: number,
+): BillingMode {
+  const allowed = getAllowedBillingModesForUser(user);
+  if (user?.defaultBillingMode && allowed.includes(user.defaultBillingMode)) {
+    return user.defaultBillingMode;
+  }
+  if (user?.allowedBillingModes && user.allowedBillingModes.length > 0) {
+    return allowed[0];
+  }
+  if (typeof viewportWidth === 'number') {
+    const preferred: BillingMode = viewportWidth < 1024 ? 'touch' : 'normal';
+    if (allowed.includes(preferred)) return preferred;
+  }
+  return allowed[0] ?? 'normal';
 }
 
 export function getEffectiveFeatureFlagsForStore(

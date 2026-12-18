@@ -9,6 +9,7 @@ import {
   Save,
   Share2,
   SlidersHorizontal,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -29,22 +30,12 @@ import {
   shareOrDownloadInvoicePdf,
 } from '../../utils/invoicePdf';
 import { EXTRA_BUSINESS_UPSELL_MESSAGE } from '../../utils/licenceLogic';
-import {
-  BusinessBackupStateInput,
-  KsBusinessBackupPayload,
-} from '../../utils/databaseBackup';
-import { CompletedBill } from '../../types/billing';
-import { CustomerRecord, VendorRecord } from '../../types/directory';
-import { ManagedProduct, PurchaseBill } from '../../types/inventory';
-import { AddonId, PlatformRole } from '../../types/platform';
+import { PlatformRole, StoreRecord, StoreUser } from '../../types/platform';
 import { SHOP_SETTINGS_TABS } from '../../utils/shopGating';
-import { DatabaseBackupPanel } from './DatabaseBackupPanel';
-import { EwayEinvoicePanel } from './EwayEinvoicePanel';
-import { GstFilingPanel } from './GstFilingPanel';
 import { InvoiceDocumentPreview } from './InvoiceDocumentPreview';
 import { PdfDocumentSettingsPage } from './PdfDocumentSettingsPage';
 import { PrinterSettingsPage } from './PrinterSettingsPage';
-import { TallyExportPanel } from './TallyExportPanel';
+import { StaffBillingModesModal } from './StaffBillingModesModal';
 import { WhatsAppSettingsPage } from './WhatsAppSettingsPage';
 
 interface AdminSettingsPanelProps {
@@ -54,15 +45,8 @@ interface AdminSettingsPanelProps {
   initialTab?: AdminSettingsTab;
   storeBusinessUnitCount?: number;
   platformRole?: PlatformRole;
-  getCurrentBackupInput?: () => BusinessBackupStateInput | null;
-  onApplyRestoredBackup?: (payload: KsBusinessBackupPayload) => void;
-  businessInvoices?: CompletedBill[];
-  businessPurchaseBills?: PurchaseBill[];
-  businessItems?: ManagedProduct[];
-  businessCustomers?: CustomerRecord[];
-  businessVendors?: VendorRecord[];
-  enabledAddons?: AddonId[];
-  activeGstType?: 'with_gst' | 'without_gst';
+  platformStoreRecord?: StoreRecord | null;
+  onUpdateStoreUsers?: (nextUsers: StoreUser[]) => void;
 }
 
 const ALL_SHOP_NAV_ITEMS: {
@@ -85,15 +69,8 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
   initialTab,
   storeBusinessUnitCount = 1,
   platformRole = 'admin',
-  getCurrentBackupInput,
-  onApplyRestoredBackup,
-  businessInvoices,
-  businessPurchaseBills,
-  businessItems,
-  businessCustomers = [],
-  businessVendors = [],
-  enabledAddons = [],
-  activeGstType = 'with_gst',
+  platformStoreRecord,
+  onUpdateStoreUsers,
 }) => {
   const [draftStore, setDraftStore] = useState<AdminSettingsStore>(() =>
     JSON.parse(JSON.stringify(store)) as AdminSettingsStore,
@@ -105,6 +82,8 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
   >(safeInitialTab);
   const [mobilePane, setMobilePane] = useState<'settings' | 'preview'>('settings');
   const [previewModalOpen, setPreviewModalOpen] = useState(false);
+  const [staffModesOpen, setStaffModesOpen] = useState(false);
+  const [previewDocumentVariant, setPreviewDocumentVariant] = useState<'billing' | 'quotation'>('billing');
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
@@ -265,6 +244,18 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+            {platformRole !== 'cashier' && platformStoreRecord && onUpdateStoreUsers && (
+              <button
+                type="button"
+                data-testid="admin-staff-modes-btn"
+                onClick={() => setStaffModesOpen(true)}
+                className="h-8 sm:h-9 px-3 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-900 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Users className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Staff Billing Modes</span>
+              </button>
+            )}
+
             <button
               type="button"
               data-testid="admin-cancel-btn"
@@ -389,6 +380,8 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
               <PrinterSettingsPage
                 config={activeConfig}
                 capabilities={capabilities}
+                previewDocumentVariant={previewDocumentVariant}
+                onPreviewDocumentVariantChange={setPreviewDocumentVariant}
                 onUpdateConfig={updateActiveBusiness}
                 onPreviewFormatChange={setPreviewFormat}
                 onPrintTest={handlePrintNow}
@@ -421,52 +414,6 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
                 onDownloadPdf={handleDownloadPdf}
                 onSharePdf={handleSharePdf}
                 isExportingPdf={isExportingPdf}
-              />
-            )}
-
-            {getCurrentBackupInput && onApplyRestoredBackup && (
-              <DatabaseBackupPanel
-                actorRole={platformRole}
-                getCurrentBackupInput={getCurrentBackupInput}
-                onApplyRestoredBackup={onApplyRestoredBackup}
-                onNotify={flashNotice}
-              />
-            )}
-
-            {businessInvoices && businessPurchaseBills && businessItems && (
-              <GstFilingPanel
-                actorRole={platformRole}
-                businessConfig={activeConfig}
-                invoices={businessInvoices}
-                purchaseBills={businessPurchaseBills}
-                items={businessItems}
-                onNotify={flashNotice}
-              />
-            )}
-
-            {businessInvoices && businessPurchaseBills && businessItems && (
-              <TallyExportPanel
-                actorRole={platformRole}
-                enabledAddons={enabledAddons}
-                businessConfig={activeConfig}
-                gstType={activeGstType}
-                items={businessItems}
-                customers={businessCustomers}
-                vendors={businessVendors}
-                invoices={businessInvoices}
-                purchaseBills={businessPurchaseBills}
-                onNotify={flashNotice}
-              />
-            )}
-
-            {businessInvoices && businessItems && (
-              <EwayEinvoicePanel
-                actorRole={platformRole}
-                businessConfig={activeConfig}
-                gstType={activeGstType}
-                invoices={businessInvoices}
-                items={businessItems}
-                onNotify={flashNotice}
               />
             )}
           </section>
@@ -520,6 +467,28 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
                   <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/70">
                     {(
                       [
+                        { id: 'billing', label: 'Bill' },
+                        { id: 'quotation', label: 'Quote' },
+                      ] as const
+                    ).map((v) => (
+                      <button
+                        key={v.id}
+                        type="button"
+                        onClick={() => setPreviewDocumentVariant(v.id)}
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer ${
+                          previewDocumentVariant === v.id
+                            ? 'bg-blue-700 text-white'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {v.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/70">
+                    {(
+                      [
                         { id: 'a4', label: 'A4' },
                         { id: 'thermal80', label: '80mm' },
                         { id: 'thermal58', label: '58mm' },
@@ -537,6 +506,28 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
                         }`}
                       >
                         {f.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/70">
+                    {(
+                      [
+                        { id: 'billing', label: 'Bill' },
+                        { id: 'quotation', label: 'Quote' },
+                      ] as const
+                    ).map((v) => (
+                      <button
+                        key={v.id}
+                        type="button"
+                        onClick={() => setPreviewDocumentVariant(v.id)}
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer ${
+                          previewDocumentVariant === v.id
+                            ? 'bg-blue-700 text-white'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {v.label}
                       </button>
                     ))}
                   </div>
@@ -573,6 +564,7 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
                   invoice={sampleInvoice}
                   format={previewFormat}
                   language={previewLanguage}
+                  documentVariant={previewDocumentVariant}
                   printableId={!previewModalOpen ? 'ks-admin-print-area' : undefined}
                 />
               </div>
@@ -617,6 +609,7 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
                 invoice={sampleInvoice}
                 format={previewFormat}
                 language={previewLanguage}
+                documentVariant={previewDocumentVariant}
                 printableId="ks-admin-print-area"
               />
             </div>
@@ -657,6 +650,17 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {platformStoreRecord && onUpdateStoreUsers && (
+        <StaffBillingModesModal
+          isOpen={staffModesOpen}
+          store={platformStoreRecord}
+          onClose={() => setStaffModesOpen(false)}
+          onSaveUsers={(nextUsers) => {
+            onUpdateStoreUsers(nextUsers);
+            flashNotice('Updated per-user billing mode preferences.');
+          }}
+        />
       )}
     </div>
   );

@@ -31,6 +31,9 @@ export type AddonId =
   | 'money_flow'
   | 'partner_money_flow'
   | 'eway_bill'
+  | 'gst_filing'
+  | 'database_backup'
+  | 'quotation'
   | 'loyalty_crm'
   | 'ecommerce_sync'
   | 'tally_export';
@@ -108,6 +111,9 @@ export interface StoreUser {
   email: string;
   role: 'admin' | 'cashier';
   businessAccess: BusinessAccessScope;
+  /** Per-user billing modes enabled by Shop Admin (empty/undefined = all 4 modes freely available) */
+  allowedBillingModes?: BillingMode[];
+  defaultBillingMode?: BillingMode;
   isExtraAddon: boolean;
   active: boolean;
 }
