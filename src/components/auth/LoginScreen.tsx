@@ -7,6 +7,7 @@ import {
   Mail,
   ShieldCheck,
   Store,
+  UtensilsCrossed,
 } from 'lucide-react';
 import {
   PROTOTYPE_LOGIN_ACCOUNTS,
@@ -110,6 +111,7 @@ interface LoginScreenProps {
   onGoogleLogin: () => void;
   onEmailTestLogin: (email: string) => void;
   onPrototypeLogin: (email: string, displayName?: string) => void;
+  onKotStaffLogin?: (identifier: string, pinOrPassword: string) => { ok: boolean; error?: string };
   onSignOut: () => void;
   /** Optional override for deterministic UI testing outside Vite */
   emailTestLoginEnabledOverride?: boolean;
@@ -123,11 +125,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   onGoogleLogin,
   onEmailTestLogin,
   onPrototypeLogin,
+  onKotStaffLogin,
   onSignOut,
   emailTestLoginEnabledOverride,
   prototypeLoginsEnabledOverride,
 }) => {
   const [testEmail, setTestEmail] = useState('');
+  const [staffIdInput, setStaffIdInput] = useState('');
+  const [staffPinInput, setStaffPinInput] = useState('');
+  const [staffLoginError, setStaffLoginError] = useState<string | null>(null);
   const showEmailTestLogin = useMemo(
     () =>
       emailTestLoginEnabledOverride !== undefined
@@ -308,6 +314,68 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
           {showPrototype && (
             <PrototypeLoginSwitcher onSelectEmail={onPrototypeLogin} />
+          )}
+
+          {onKotStaffLogin && (
+            <div
+              data-testid="kot-local-staff-login-box"
+              className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                  <UtensilsCrossed className="w-3.5 h-3.5 text-orange-600" aria-hidden="true" />
+                  <span>Table Servant &amp; Kitchen Master Login</span>
+                </div>
+                <span className="text-[10px] font-mono text-slate-500">Local Sub-Account PIN</span>
+              </div>
+              {staffLoginError && (
+                <div
+                  role="alert"
+                  data-testid="kot-staff-login-error"
+                  className="text-xs text-rose-700 font-semibold"
+                >
+                  {staffLoginError}
+                </div>
+              )}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const res = onKotStaffLogin(staffIdInput, staffPinInput);
+                  if (!res.ok) {
+                    setStaffLoginError(res.error || 'Invalid Staff Name or PIN.');
+                  } else {
+                    setStaffLoginError(null);
+                    setStaffIdInput('');
+                    setStaffPinInput('');
+                  }
+                }}
+                className="grid grid-cols-1 sm:grid-cols-3 gap-2"
+              >
+                <input
+                  type="text"
+                  data-testid="kot-staff-id-input"
+                  value={staffIdInput}
+                  onChange={(e) => setStaffIdInput(e.target.value)}
+                  placeholder="Name / Username (e.g. servant1)"
+                  className="h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs"
+                />
+                <input
+                  type="password"
+                  data-testid="kot-staff-pin-input"
+                  value={staffPinInput}
+                  onChange={(e) => setStaffPinInput(e.target.value)}
+                  placeholder="Password / PIN"
+                  className="h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs font-mono"
+                />
+                <button
+                  type="submit"
+                  data-testid="kot-staff-login-btn"
+                  className="h-9 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+                >
+                  Staff Sign In
+                </button>
+              </form>
+            </div>
           )}
         </div>
       </div>

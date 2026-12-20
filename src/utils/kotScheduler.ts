@@ -6,9 +6,20 @@ import {
   KotDishCategory,
   KotDishMaster,
   KotDisplayConfig,
+  KotLocalStaffAccount,
+  KotSeatOrderItem,
+  KotServantBillingStyle,
+  KotStaffRole,
+  KotTableSeatSession,
   KotTicket,
   KotTicketItem,
+  TablePlateColorConfig,
 } from '../types/kot';
+import { CartItem, HeldBill, Product } from '../types/billing';
+import { StoreRecord } from '../types/platform';
+import { isAddonCompleted } from '../data/platformSeed';
+import { StorageLike } from '../services/platformStore';
+import { loadKotBucket } from '../services/kotStore';
 import { generateUuid } from './money';
 
 const CATEGORY_PRINT_ORDER: Record<KotDishCategory, number> = {
@@ -37,10 +48,13 @@ export interface CreateKotOrderLineInput {
 export interface CreateKotTicketInput {
   tableNumber: string;
   tableLabel?: string;
+  seatNumber?: number;
+  seatLabel?: string;
   plateColorName?: string;
   plateColorHex?: string;
   customerNotes?: string;
   createdBy: string;
+  servantName?: string;
   lines: CreateKotOrderLineInput[];
 }
 
@@ -229,11 +243,14 @@ export function createKotTicketFromOrder(
     kotNumber,
     tableNumber: configuredTable?.tableNumber ?? tableTrimmed,
     tableLabel,
+    seatNumber: input.seatNumber,
+    seatLabel: input.seatLabel,
     plateColorName,
     plateColorHex,
     customerNotes: (input.customerNotes || '').trim(),
     createdAt: nowIso,
     createdBy: input.createdBy,
+    servantName: input.servantName,
     items,
   };
 
@@ -937,5 +954,672 @@ export function formatSortedPaperKot(ticket: KotTicket): FormattedPaperKot {
     customerNotes: ticket.customerNotes,
     sortedItems,
     text: lines.join('\n'),
+  };
+}
+
+// =========================================================================
+// UNLIMITED LOCAL SUB-ACCOUNTS (TABLE SERVANTS & KITCHEN MASTERS)
+// =========================================================================
+
+export interface CreateKotStaffInput {
+  name: string;
+  username?: string;
+  pinOrPassword: string;
+  role: KotStaffRole;
+  servantBillingStyle?: KotServantBillingStyle;
+  assignedDisplayIds?: string[];
+}
+
+export function normalizeStaffUsername(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '');
+}
+
+/**
+ * Creates a local Table Servant or Kitchen Master account strictly scoped to `bucket.businessId`.
+ * Unlimited per business (not restricted by main store Seat/User licence limits).
+ */
+export function createKotLocalStaffAccount(
+  bucket: KotBusinessBucket,
+  input: CreateKotStaffInput,
+  actorName: string,
+  nowIso: string = new Date().toISOString(),
+): { ok: boolean; error?: string; account?: KotLocalStaffAccount; bucket: KotBusinessBucket } {
+  const name = input.name.trim();
+  const pin = input.pinOrPassword.trim();
+  if (!name) {
+    return { ok: false, error: 'Staff name is required.', bucket };
+  }
+  if (!pin || pin.length < 3) {
+    return { ok: false, error: 'Password / PIN must be at least 3 characters.', bucket };
+  }
+  const baseHandle =
+    normalizeStaffUsername(input.username || name) ||
+    `${input.role === 'table_servant' ? 'servant' : 'master'}${bucket.staffAccounts.length + 1}`;
+
+  let candidate = baseHandle;
+  let suffix = 2;
+  const existingUsernames = new Set(
+    (bucket.staffAccounts ?? []).map((a) => normalizeStaffUsername(a.username)),
+  );
+  while (existingUsernames.has(candidate)) {
+    candidate = `${baseHandle}${suffix}`;
+    suffix += 1;
+  }
+
+  const assignedDisplayIds =
+    input.assignedDisplayIds && input.assignedDisplayIds.length > 0
+      ? input.assignedDisplayIds
+      : bucket.displays.map((d) => d.id);
+
+  const account: KotLocalStaffAccount = {
+    id: generateUuid(),
+    businessId: bucket.businessId,
+    name,
+    username: candidate,
+    pinOrPassword: pin,
+    role: input.role,
+    servantBillingStyle: input.servantBillingStyle ?? 'touch',
+    assignedDisplayIds,
+    active: true,
+    createdAt: nowIso,
+  };
+
+  return {
+    ok: true,
+    account,
+    bucket: {
+      ...bucket,
+      staffAccounts: [...(bucket.staffAccounts ?? []), account],
+      auditLogs: [
+        {
+          id: generateUuid(),
+          timestamp: nowIso,
+          actor: actorName,
+          action: 'staff_created',
+          detail: `Created ${input.role === 'table_servant' ? 'Table Servant' : 'Kitchen Master'} "${name}" (@${candidate})`,
+        },
+        ...bucket.auditLogs.slice(0, 199),
+      ],
+    },
+  };
+}
+
+export function updateKotLocalStaffAccount(
+  bucket: KotBusinessBucket,
+  accountId: string,
+  patch: Partial<
+    Pick<
+      KotLocalStaffAccount,
+      'name' | 'pinOrPassword' | 'role' | 'servantBillingStyle' | 'assignedDisplayIds' | 'active'
+    >
+  >,
+): KotBusinessBucket {
+  return {
+    ...bucket,
+    staffAccounts: (bucket.staffAccounts ?? []).map((acc) =>
+      acc.id === accountId
+        ? {
+            ...acc,
+            ...patch,
+            name: patch.name !== undefined ? patch.name.trim() || acc.name : acc.name,
+            pinOrPassword:
+              patch.pinOrPassword !== undefined
+                ? patch.pinOrPassword.trim() || acc.pinOrPassword
+                : acc.pinOrPassword,
+          }
+        : acc,
+    ),
+  };
+}
+
+export function deleteKotLocalStaffAccount(
+  bucket: KotBusinessBucket,
+  accountId: string,
+): KotBusinessBucket {
+  return {
+    ...bucket,
+    staffAccounts: (bucket.staffAccounts ?? []).filter((acc) => acc.id !== accountId),
+  };
+}
+
+export interface KotLocalAuthResult {
+  ok: boolean;
+  error?: string;
+  storeId?: string;
+  businessId?: string;
+  account?: KotLocalStaffAccount;
+}
+
+export function authenticateKotLocalStaff(params: {
+  stores: StoreRecord[];
+  identifier: string;
+  pinOrPassword: string;
+  storage?: StorageLike;
+  bucketsByBusinessId?: Record<string, KotBusinessBucket>;
+  preferredBusinessId?: string;
+}): KotLocalAuthResult {
+  const idClean = params.identifier.trim().toLowerCase();
+  const pinClean = params.pinOrPassword.trim();
+  if (!idClean || !pinClean) {
+    return { ok: false, error: 'Enter staff Name/ID and Password/PIN.' };
+  }
+
+  for (const store of params.stores) {
+    if (!store.enabledAddons.includes('kot_scheduler') || !isAddonCompleted('kot_scheduler')) {
+      continue;
+    }
+    for (const unit of store.businessUnits) {
+      if (params.preferredBusinessId && unit.businessId !== params.preferredBusinessId) {
+        continue;
+      }
+      const bucket =
+        params.bucketsByBusinessId?.[unit.businessId] ??
+        loadKotBucket(unit.businessId, params.storage);
+      const match = (bucket.staffAccounts ?? []).find(
+        (acc) =>
+          acc.active &&
+          acc.businessId === unit.businessId &&
+          (acc.username.toLowerCase() === idClean ||
+            acc.name.trim().toLowerCase() === idClean) &&
+          acc.pinOrPassword === pinClean,
+      );
+      if (match) {
+        return {
+          ok: true,
+          storeId: store.id,
+          businessId: unit.businessId,
+          account: match,
+        };
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    error: 'Invalid Name/Username or Password/PIN (or Restaurant KOT is disabled for store).',
+  };
+}
+
+// =========================================================================
+// PER-TABLE SEAT SLOTS (1..N), OPEN/REORDER & CLOSE TO CASHIER HOLD LINE
+// =========================================================================
+
+export interface TableSeatSlotDescriptor {
+  seatKey: string;
+  tableNumber: string;
+  tableLabel: string;
+  seatNumber: number;
+  seatLabel: string;
+  plateColorName: string;
+  plateColorHex: string;
+}
+
+export function getSeatKey(tableNumber: string, seatNumber: number): string {
+  return `${tableNumber.trim().toUpperCase()}::${Math.max(1, Math.floor(seatNumber))}`;
+}
+
+export function getTableSeatSlots(
+  table: TablePlateColorConfig,
+): TableSeatSlotDescriptor[] {
+  const count = Math.max(1, Math.min(20, Math.floor(table.seatCount ?? 4)));
+  const slots: TableSeatSlotDescriptor[] = [];
+  for (let s = 1; s <= count; s++) {
+    slots.push({
+      seatKey: getSeatKey(table.tableNumber, s),
+      tableNumber: table.tableNumber,
+      tableLabel: table.tableLabel,
+      seatNumber: s,
+      seatLabel: `${table.tableNumber}-${s}`,
+      plateColorName: table.plateColorName,
+      plateColorHex: table.plateColorHex,
+    });
+  }
+  return slots;
+}
+
+export function getEffectiveDishesWithRates(
+  bucket: KotBusinessBucket,
+  catalogProducts: Product[] = [],
+): KotDishMaster[] {
+  return bucket.dishes.map((dish) => {
+    const matchedProd = catalogProducts.find(
+      (p) =>
+        (dish.productId && p.id === dish.productId) ||
+        p.shortcutCode.toLowerCase() === dish.shortCode.toLowerCase() ||
+        p.name.toLowerCase() === dish.name.toLowerCase() ||
+        p.shortName.toLowerCase() === dish.name.toLowerCase(),
+    );
+    return {
+      ...dish,
+      productId: dish.productId ?? matchedProd?.id,
+      rate: dish.rate ?? matchedProd?.price ?? 60,
+      taxRate: dish.taxRate ?? matchedProd?.taxRate ?? 5,
+    };
+  });
+}
+
+export function openTableSeat(
+  bucket: KotBusinessBucket,
+  tableNumber: string,
+  seatNumber: number,
+  actorName: string,
+  nowIso: string = new Date().toISOString(),
+): { ok: boolean; error?: string; bucket: KotBusinessBucket; session?: KotTableSeatSession } {
+  const tableCfg = bucket.tablePlates.find(
+    (t) => t.tableNumber.toLowerCase() === tableNumber.trim().toLowerCase(),
+  );
+  if (!tableCfg) {
+    return { ok: false, error: `Table ${tableNumber} not found.`, bucket };
+  }
+  const seatCount = Math.max(1, Math.min(20, tableCfg.seatCount ?? 4));
+  if (seatNumber < 1 || seatNumber > seatCount) {
+    return { ok: false, error: `Seat ${seatNumber} exceeds ${tableCfg.tableLabel} capacity (${seatCount}).`, bucket };
+  }
+
+  const key = getSeatKey(tableCfg.tableNumber, seatNumber);
+  const existing = (bucket.seatSessions ?? []).find((s) => s.seatKey === key);
+  if (existing && existing.status === 'open') {
+    return { ok: true, bucket, session: existing };
+  }
+
+  const seatLabel = `${tableCfg.tableNumber}-${seatNumber}`;
+  const session: KotTableSeatSession = {
+    seatKey: key,
+    tableNumber: tableCfg.tableNumber,
+    tableLabel: tableCfg.tableLabel,
+    seatNumber,
+    seatLabel,
+    plateColorName: tableCfg.plateColorName,
+    plateColorHex: tableCfg.plateColorHex,
+    status: 'open',
+    openedAt: nowIso,
+    openedBy: actorName,
+    orders: existing?.orders ?? [],
+  };
+
+  const nextSessions = [
+    ...(bucket.seatSessions ?? []).filter((s) => s.seatKey !== key),
+    session,
+  ];
+
+  return {
+    ok: true,
+    session,
+    bucket: {
+      ...bucket,
+      seatSessions: nextSessions,
+      auditLogs: [
+        {
+          id: generateUuid(),
+          timestamp: nowIso,
+          actor: actorName,
+          action: 'seat_opened',
+          detail: `Opened seat ${seatLabel} (${tableCfg.plateColorName} plate)`,
+        },
+        ...bucket.auditLogs.slice(0, 199),
+      ],
+    },
+  };
+}
+
+export function sendSeatOrderToKitchen(
+  bucket: KotBusinessBucket,
+  params: {
+    tableNumber: string;
+    seatNumber: number;
+    lines: CreateKotOrderLineInput[];
+    customerNotes?: string;
+    actorName: string;
+    servantName?: string;
+    catalogProducts?: Product[];
+    nowIso?: string;
+  },
+): {
+  ok: boolean;
+  error?: string;
+  bucket: KotBusinessBucket;
+  ticket?: KotTicket;
+  seatSession?: KotTableSeatSession;
+} {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const openedRes = openTableSeat(
+    bucket,
+    params.tableNumber,
+    params.seatNumber,
+    params.actorName,
+    nowIso,
+  );
+  if (!openedRes.ok || !openedRes.session) {
+    return { ok: false, error: openedRes.error, bucket };
+  }
+
+  let nextBucket = openedRes.bucket;
+  const seat = openedRes.session;
+
+  const nextSeqBefore = nextBucket.kotSeq;
+  try {
+    nextBucket = createKotTicketFromOrder(
+      nextBucket,
+      {
+        tableNumber: seat.tableNumber,
+        tableLabel: `${seat.tableLabel} (${seat.seatLabel})`,
+        seatNumber: seat.seatNumber,
+        seatLabel: seat.seatLabel,
+        plateColorName: seat.plateColorName,
+        plateColorHex: seat.plateColorHex,
+        customerNotes: params.customerNotes,
+        createdBy: params.actorName,
+        servantName: params.servantName ?? params.actorName,
+        lines: params.lines,
+      },
+      nowIso,
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to send KOT to kitchen.',
+      bucket,
+    };
+  }
+
+  const createdTicket = nextBucket.tickets.find(
+    (_, idx) => idx === nextBucket.tickets.length - 1 && nextBucket.kotSeq > nextSeqBefore,
+  )!;
+
+  const enrichedDishes = getEffectiveDishesWithRates(nextBucket, params.catalogProducts ?? []);
+  const updatedOrders: KotSeatOrderItem[] = [...seat.orders];
+
+  for (const line of params.lines) {
+    if (!Number.isFinite(line.qty) || line.qty <= 0) continue;
+    const dish = enrichedDishes.find((d) => d.id === line.dishId);
+    if (!dish) continue;
+    const rate = dish.rate ?? 60;
+    const taxRate = dish.taxRate ?? 5;
+    const noteClean = line.note?.trim() || undefined;
+
+    const existingIdx = updatedOrders.findIndex(
+      (o) =>
+        o.dishId === dish.id &&
+        o.rate === rate &&
+        (o.note ?? '') === (noteClean ?? ''),
+    );
+    if (existingIdx >= 0) {
+      const prev = updatedOrders[existingIdx];
+      updatedOrders[existingIdx] = {
+        ...prev,
+        qty: prev.qty + line.qty,
+        kotNumbers: Array.from(new Set([...prev.kotNumbers, createdTicket.kotNumber])),
+      };
+    } else {
+      updatedOrders.push({
+        dishId: dish.id,
+        productId: dish.productId,
+        name: dish.name,
+        shortCode: dish.shortCode,
+        qty: line.qty,
+        rate,
+        taxRate,
+        note: noteClean,
+        kotNumbers: [createdTicket.kotNumber],
+      });
+    }
+  }
+
+  const nextSeatSession: KotTableSeatSession = {
+    ...seat,
+    status: 'open',
+    orders: updatedOrders,
+  };
+
+  nextBucket = {
+    ...nextBucket,
+    seatSessions: nextBucket.seatSessions.map((s) =>
+      s.seatKey === seat.seatKey ? nextSeatSession : s,
+    ),
+  };
+
+  return {
+    ok: true,
+    bucket: nextBucket,
+    ticket: createdTicket,
+    seatSession: nextSeatSession,
+  };
+}
+
+export function buildHeldBillFromSeatOrders(params: {
+  businessId: string;
+  seatSession: KotTableSeatSession;
+  customerNotes?: string;
+  taxEnabled?: boolean;
+  roundOffEnabled?: boolean;
+  nowLabel?: string;
+}): HeldBill {
+  const items: CartItem[] = params.seatSession.orders.map((ord) => ({
+    productId: ord.productId || ord.dishId,
+    plu: ord.shortCode,
+    shortcutCode: ord.shortCode,
+    sku: ord.shortCode,
+    barcode: '',
+    name: ord.name,
+    shortName: ord.name,
+    categoryId: 'kitchen',
+    qty: ord.qty,
+    rate: ord.rate,
+    unit: 'plate',
+    taxRate: ord.taxRate,
+    discountPercent: 0,
+    gstMode: 'exclusive',
+  }));
+
+  const kotList = Array.from(
+    new Set(params.seatSession.orders.flatMap((o) => o.kotNumbers)),
+  ).join(', ');
+
+  return {
+    id: generateUuid(),
+    businessId: params.businessId,
+    label: `${params.seatSession.seatLabel} · ${params.seatSession.plateColorName} Plate`,
+    createdAt:
+      params.nowLabel ??
+      new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    customer: {
+      id: `kot-seat-${params.seatSession.seatKey}`,
+      businessId: params.businessId,
+      name: `${params.seatSession.tableLabel} · Seat ${params.seatSession.seatLabel}`,
+      phone: '',
+      type: 'Retail',
+    },
+    items,
+    billDiscount: { type: 'percent', value: 0 },
+    taxEnabled: params.taxEnabled ?? true,
+    roundOffEnabled: params.roundOffEnabled ?? true,
+    note: [
+      `Table Seat: ${params.seatSession.seatLabel} (${params.seatSession.plateColorName} plate)`,
+      kotList ? `KOTs: ${kotList}` : '',
+      params.customerNotes ? `Note: ${params.customerNotes}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · '),
+  };
+}
+
+/**
+ * Closes a SINGLE table seat (preserving all sibling open seats on the same table!)
+ * and generates a Cashier Hold Line HeldBill containing all accumulated orders/reorders.
+ */
+export function closeTableSeatToCashierHold(
+  bucket: KotBusinessBucket,
+  params: {
+    tableNumber: string;
+    seatNumber: number;
+    actorName: string;
+    taxEnabled?: boolean;
+    roundOffEnabled?: boolean;
+    nowIso?: string;
+  },
+): {
+  ok: boolean;
+  error?: string;
+  bucket: KotBusinessBucket;
+  heldBill?: HeldBill;
+  closedSeatLabel?: string;
+} {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const key = getSeatKey(params.tableNumber, params.seatNumber);
+  const session = (bucket.seatSessions ?? []).find((s) => s.seatKey === key);
+
+  if (!session || session.status !== 'open' || session.orders.length === 0) {
+    return {
+      ok: false,
+      error: `Seat ${params.tableNumber}-${params.seatNumber} has no open orders to send to Cashier Hold Line.`,
+      bucket,
+    };
+  }
+
+  const heldBill = buildHeldBillFromSeatOrders({
+    businessId: bucket.businessId,
+    seatSession: session,
+    taxEnabled: params.taxEnabled,
+    roundOffEnabled: params.roundOffEnabled,
+  });
+
+  const nextSessions = (bucket.seatSessions ?? []).filter((s) => s.seatKey !== key);
+
+  return {
+    ok: true,
+    heldBill,
+    closedSeatLabel: session.seatLabel,
+    bucket: {
+      ...bucket,
+      seatSessions: nextSessions,
+      auditLogs: [
+        {
+          id: generateUuid(),
+          timestamp: nowIso,
+          actor: params.actorName,
+          action: 'seat_closed_to_cashier',
+          detail: `Closed ${session.seatLabel} (${session.plateColorName} plate) -> sent ${session.orders.length} line(s) to Cashier Hold Line`,
+        },
+        ...bucket.auditLogs.slice(0, 199),
+      ],
+    },
+  };
+}
+
+// =========================================================================
+// KITCHEN MASTER DISPLAY INTERCHANGE & NUMBER SHORTCUTS (1, 2, 3 + ENTER)
+// =========================================================================
+
+export interface KitchenMasterDisplayLayout {
+  mode: 'single' | 'dual_interchange';
+  mainDisplay: KotDisplayConfig;
+  secondaryDisplay: KotDisplayConfig | null;
+}
+
+export function resolveKitchenMasterDisplaySetup(
+  bucket: KotBusinessBucket,
+  activeDisplayIds: string[],
+  primaryDisplayId?: string,
+  secondaryDisplayId?: string,
+): KitchenMasterDisplayLayout {
+  const activeDisplays =
+    activeDisplayIds.length > 0
+      ? bucket.displays.filter((d) => activeDisplayIds.includes(d.id))
+      : bucket.displays;
+  const pool = activeDisplays.length > 0 ? activeDisplays : bucket.displays;
+  const interchangeEnabled = bucket.settings.enableDisplayInterchange !== false;
+
+  const main =
+    pool.find((d) => d.id === (primaryDisplayId || bucket.settings.primaryDisplayId)) ??
+    pool[0];
+
+  if (!interchangeEnabled || pool.length < 2) {
+    return {
+      mode: 'single',
+      mainDisplay: main,
+      secondaryDisplay: null,
+    };
+  }
+
+  const secondary =
+    pool.find(
+      (d) =>
+        d.id === (secondaryDisplayId || bucket.settings.secondaryDisplayId) &&
+        d.id !== main.id,
+    ) ?? pool.find((d) => d.id !== main.id) ?? null;
+
+  return {
+    mode: secondary ? 'dual_interchange' : 'single',
+    mainDisplay: main,
+    secondaryDisplay: secondary,
+  };
+}
+
+export interface NumberedKitchenQueueItem {
+  shortcutNumber: number | null; // 1, 2, 3... on pending items
+  ticket: KotTicket;
+  item: KotTicketItem;
+}
+
+export function buildNumberedKitchenQueue(
+  bucket: KotBusinessBucket,
+  displayId: string,
+): NumberedKitchenQueueItem[] {
+  const rows: NumberedKitchenQueueItem[] = [];
+  let nextShortcut = 1;
+
+  for (const ticket of bucket.tickets) {
+    for (const item of ticket.items) {
+      if (item.displayId !== displayId) continue;
+      if (item.status === 'done' || item.status === 'cancelled') continue;
+      if (item.status === 'pending') {
+        rows.push({ shortcutNumber: nextShortcut, ticket, item });
+        nextShortcut += 1;
+      } else {
+        rows.push({ shortcutNumber: null, ticket, item });
+      }
+    }
+  }
+  return rows;
+}
+
+export function triggerShortcutStartByNumber(
+  bucket: KotBusinessBucket,
+  displayId: string,
+  shortcutNumber: number,
+  actorName: string,
+  manualCookId?: string,
+  nowIso: string = new Date().toISOString(),
+): {
+  ok: boolean;
+  error?: string;
+  matchedItem?: NumberedKitchenQueueItem;
+  bucket: KotBusinessBucket;
+} {
+  const queue = buildNumberedKitchenQueue(bucket, displayId);
+  const target = queue.find((r) => r.shortcutNumber === shortcutNumber);
+  if (!target) {
+    return {
+      ok: false,
+      error: `No pending item with shortcut #${shortcutNumber} on this display.`,
+      bucket,
+    };
+  }
+  const started = startKotTicketItem(
+    bucket,
+    target.ticket.id,
+    target.item.id,
+    actorName,
+    manualCookId,
+    nowIso,
+  );
+  return {
+    ok: started.ok,
+    error: started.error,
+    matchedItem: target,
+    bucket: started.bucket,
   };
 }

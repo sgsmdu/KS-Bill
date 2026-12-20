@@ -1,19 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ADDONS_CATALOG } from '../data/platformSeed';
+import { ADDONS_CATALOG, createInitialPlatformState } from '../data/platformSeed';
 import { createDefaultKotBucket, loadKotBucket, saveKotBucket } from '../services/kotStore';
 import { MemoryStorage } from '../repositories/localBillingRepository';
 import {
   assignBalancedCook,
+  authenticateKotLocalStaff,
+  buildNumberedKitchenQueue,
   buildSmartScheduleSuggestions,
   checkExpoPlateColorMismatch,
+  closeTableSeatToCashierHold,
   completeKotBatch,
+  createKotLocalStaffAccount,
   createKotTicketFromOrder,
   formatSortedPaperKot,
   getCooktopSlotUsage,
+  getTableSeatSlots,
   pullKotItemToDisplay,
+  resolveKitchenMasterDisplaySetup,
+  sendSeatOrderToKitchen,
   startKotBatch,
   syncCookCount,
+  triggerShortcutStartByNumber,
   verifyTicketExpo,
 } from './kotScheduler';
 import { mapKeyboardEventToKotAction, pollGamepadActions } from './kotInputAdapter';
@@ -315,4 +323,217 @@ test('Keyboard & Gamepad/Joystick adapter maps controls cleanly with rising-edge
   // Holding the same button next frame does not re-fire
   const pollHeld = pollGamepadActions(padPressed, poll1.nextButtonsState);
   assert.deepEqual(pollHeld.actions, []);
+});
+
+test('Unlimited local sub-account creation, role routing, and business isolation', () => {
+  const platform = createInitialPlatformState();
+  const restStore = platform.stores.find((s) => s.id === 'store-murugan-kitchen')!;
+  const bizId = restStore.businessUnits[0].businessId;
+  let bucket = createDefaultKotBucket(bizId);
+
+  // Create 5 Table Servants (beyond typical 1-cashier limit) + 2 Kitchen Masters
+  for (let i = 1; i <= 5; i++) {
+    const res = createKotLocalStaffAccount(
+      bucket,
+      {
+        name: `Servant ${i}`,
+        pinOrPassword: `100${i}`,
+        role: 'table_servant',
+        servantBillingStyle: i % 2 === 0 ? 'numeric' : 'touch',
+      },
+      'Admin',
+    );
+    assert.equal(res.ok, true);
+    bucket = res.bucket;
+  }
+
+  for (let j = 1; j <= 2; j++) {
+    const res = createKotLocalStaffAccount(
+      bucket,
+      {
+        name: `Master ${j}`,
+        pinOrPassword: `200${j}`,
+        role: 'kitchen_master',
+        assignedDisplayIds: ['disp-main', 'disp-side'],
+      },
+      'Admin',
+    );
+    assert.equal(res.ok, true);
+    bucket = res.bucket;
+  }
+
+  assert.equal(bucket.staffAccounts.length, 7);
+
+  const authServant4 = authenticateKotLocalStaff({
+    stores: platform.stores,
+    identifier: 'Servant 4',
+    pinOrPassword: '1004',
+    bucketsByBusinessId: { [bizId]: bucket },
+  });
+  assert.equal(authServant4.ok, true);
+  assert.equal(authServant4.account?.role, 'table_servant');
+  assert.equal(authServant4.account?.servantBillingStyle, 'numeric');
+  assert.equal(authServant4.businessId, bizId);
+
+  const authMaster2 = authenticateKotLocalStaff({
+    stores: platform.stores,
+    identifier: 'master2',
+    pinOrPassword: '2002',
+    bucketsByBusinessId: { [bizId]: bucket },
+  });
+  assert.equal(authMaster2.ok, true);
+  assert.equal(authMaster2.account?.role, 'kitchen_master');
+
+  const wrongPin = authenticateKotLocalStaff({
+    stores: platform.stores,
+    identifier: 'Servant 4',
+    pinOrPassword: '9999',
+    bucketsByBusinessId: { [bizId]: bucket },
+  });
+  assert.equal(wrongPin.ok, false);
+});
+
+test('Per-table sub-seat slots (A-1..A-6), independent reorders while Open, and Close pushes ONLY that seat to Cashier Hold Line', () => {
+  let bucket = createDefaultKotBucket('biz-ks-restaurant');
+  bucket = {
+    ...bucket,
+    tablePlates: [
+      ...bucket.tablePlates,
+      {
+        tableNumber: 'A',
+        tableLabel: 'Table A',
+        seatCount: 6,
+        plateColorName: 'Cobalt Blue',
+        plateColorHex: '#2563EB',
+      },
+    ],
+  };
+
+  const tableA = bucket.tablePlates.find((t) => t.tableNumber === 'A')!;
+  const seats = getTableSeatSlots(tableA);
+  assert.equal(seats.length, 6);
+  assert.deepEqual(
+    seats.map((s) => s.seatLabel),
+    ['A-1', 'A-2', 'A-3', 'A-4', 'A-5', 'A-6'],
+  );
+
+  // Seat A-1 initial order
+  const order1 = sendSeatOrderToKitchen(bucket, {
+    tableNumber: 'A',
+    seatNumber: 1,
+    lines: [{ dishId: 'dish-plain-dosa', qty: 2 }],
+    customerNotes: 'Crispy roast',
+    actorName: 'Servant 1',
+  });
+  assert.equal(order1.ok, true);
+  bucket = order1.bucket;
+  assert.equal(order1.ticket?.seatLabel, 'A-1');
+  assert.equal(order1.ticket?.plateColorName, 'Cobalt Blue');
+
+  // Seat A-1 reorder while Open
+  const reorder1 = sendSeatOrderToKitchen(bucket, {
+    tableNumber: 'A',
+    seatNumber: 1,
+    lines: [{ dishId: 'dish-chapathi', qty: 1 }],
+    actorName: 'Servant 1',
+  });
+  assert.equal(reorder1.ok, true);
+  bucket = reorder1.bucket;
+
+  // Seat A-2 opens independently on the same table A
+  const order2 = sendSeatOrderToKitchen(bucket, {
+    tableNumber: 'A',
+    seatNumber: 2,
+    lines: [{ dishId: 'dish-chicken-65', qty: 1 }],
+    actorName: 'Servant 2',
+  });
+  assert.equal(order2.ok, true);
+  bucket = order2.bucket;
+  assert.equal(bucket.seatSessions.filter((s) => s.status === 'open').length, 2);
+
+  // Close ONLY Seat A-1 -> sends complete accumulated order (2 Dosa + 1 Chapathi) to Cashier Hold Line
+  const closedA1 = closeTableSeatToCashierHold(bucket, {
+    tableNumber: 'A',
+    seatNumber: 1,
+    actorName: 'Servant 1',
+  });
+  assert.equal(closedA1.ok, true);
+  assert.equal(closedA1.closedSeatLabel, 'A-1');
+  assert.ok(closedA1.heldBill);
+  assert.equal(closedA1.heldBill.businessId, 'biz-ks-restaurant');
+  assert.match(closedA1.heldBill.label, /A-1/);
+  assert.match(closedA1.heldBill.label, /Cobalt Blue/);
+  assert.equal(closedA1.heldBill.items.length, 2);
+  assert.equal(closedA1.heldBill.items[0].qty, 2);
+  assert.equal(closedA1.heldBill.items[1].qty, 1);
+
+  // Seat A-2 stays OPEN on the same table!
+  const remainingOpen = closedA1.bucket.seatSessions.filter((s) => s.status === 'open');
+  assert.equal(remainingOpen.length, 1);
+  assert.equal(remainingOpen[0].seatLabel, 'A-2');
+});
+
+test('Kitchen Master Main + Mini 2nd Display swap and number shortcut (1, 2, 3 + Enter) start cooking', () => {
+  let bucket = createDefaultKotBucket('biz_rest');
+  bucket = {
+    ...bucket,
+    settings: {
+      ...bucket.settings,
+      enableDisplayInterchange: true,
+      primaryDisplayId: 'disp-main',
+      secondaryDisplayId: 'disp-side',
+    },
+  };
+
+  // Multi-display layout shows Main + compact 2nd Display
+  const layoutInitial = resolveKitchenMasterDisplaySetup(
+    bucket,
+    ['disp-main', 'disp-side'],
+    'disp-main',
+    'disp-side',
+  );
+  assert.equal(layoutInitial.mode, 'dual_interchange');
+  assert.equal(layoutInitial.mainDisplay.id, 'disp-main');
+  assert.equal(layoutInitial.secondaryDisplay?.id, 'disp-side');
+
+  // Clicking mini 2nd Display swaps them
+  const layoutSwapped = resolveKitchenMasterDisplaySetup(
+    bucket,
+    ['disp-main', 'disp-side'],
+    'disp-side',
+    'disp-main',
+  );
+  assert.equal(layoutSwapped.mode, 'dual_interchange');
+  assert.equal(layoutSwapped.mainDisplay.id, 'disp-side');
+  assert.equal(layoutSwapped.secondaryDisplay?.id, 'disp-main');
+
+  // Create tickets with 3 Main items -> visible number shortcuts 1, 2, 3
+  bucket = createKotTicketFromOrder(bucket, {
+    tableNumber: 'T1',
+    createdBy: 'Servant 1',
+    lines: [
+      { dishId: 'dish-plain-dosa', qty: 1 },
+      { dishId: 'dish-ghee-roast', qty: 1 },
+      { dishId: 'dish-pepper-gravy', qty: 1 },
+    ],
+  });
+
+  const queueBefore = buildNumberedKitchenQueue(bucket, 'disp-main');
+  assert.deepEqual(
+    queueBefore.map((q) => q.shortcutNumber),
+    [1, 2, 3],
+  );
+
+  // Pressing "2" + "Enter" starts item #2 (Ghee Roast) immediately and locks 1 Tawa slot!
+  const started2 = triggerShortcutStartByNumber(bucket, 'disp-main', 2, 'Master 1');
+  assert.equal(started2.ok, true);
+  assert.equal(started2.matchedItem?.item.dishId, 'dish-ghee-roast');
+
+  const tawaUsage = getCooktopSlotUsage(started2.bucket, 'cooktop-tawa');
+  assert.equal(tawaUsage.lockedSlots, 1);
+
+  const queueAfter = buildNumberedKitchenQueue(started2.bucket, 'disp-main');
+  const gheeItem = queueAfter.find((q) => q.item.dishId === 'dish-ghee-roast')!;
+  assert.equal(gheeItem.item.status, 'in_progress');
+  assert.equal(gheeItem.shortcutNumber, null);
 });

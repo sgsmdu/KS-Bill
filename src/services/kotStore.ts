@@ -2,6 +2,7 @@ import { KotBusinessBucket } from '../types/kot';
 import { StorageLike } from './platformStore';
 
 export const KOT_BUCKET_KEY_PREFIX = 'ks_billing_kot_v1';
+export const KOT_STAFF_SESSION_STORAGE_KEY = 'ks_billing_kot_staff_session_v1';
 
 export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
   return {
@@ -11,6 +12,9 @@ export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
       maxWaitThresholdSec: 600, // 10 min max-wait guard
       numberOfCooks: 3,
       autoBalanceCooks: true,
+      enableDisplayInterchange: true,
+      primaryDisplayId: 'disp-main',
+      secondaryDisplayId: 'disp-side',
     },
     cooktops: [
       {
@@ -69,6 +73,8 @@ export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
         name: 'Plain Dosa',
         shortCode: 'DOSA',
         category: 'Main',
+        rate: 60,
+        taxRate: 5,
         cookTimeSec: 120,
         prepBufferSec: 20,
         station: 'Main',
@@ -80,6 +86,8 @@ export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
         name: 'Ghee Roast',
         shortCode: 'GROAST',
         category: 'Main',
+        rate: 90,
+        taxRate: 5,
         cookTimeSec: 150,
         prepBufferSec: 20,
         station: 'Main',
@@ -91,6 +99,8 @@ export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
         name: 'Chapathi Set',
         shortCode: 'CHAP',
         category: 'Side',
+        rate: 70,
+        taxRate: 5,
         cookTimeSec: 90,
         prepBufferSec: 15,
         station: 'Side',
@@ -102,6 +112,8 @@ export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
         name: 'Madurai Bun Parotta',
         shortCode: 'PARO',
         category: 'Side',
+        rate: 50,
+        taxRate: 5,
         cookTimeSec: 110,
         prepBufferSec: 20,
         station: 'Side',
@@ -113,6 +125,8 @@ export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
         name: 'Chicken 65 Starter',
         shortCode: 'C65',
         category: 'Starters',
+        rate: 180,
+        taxRate: 5,
         cookTimeSec: 180,
         prepBufferSec: 30,
         station: 'Starters',
@@ -124,6 +138,8 @@ export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
         name: 'Pepper Chicken Gravy',
         shortCode: 'PGRV',
         category: 'Gravy',
+        rate: 210,
+        taxRate: 5,
         cookTimeSec: 140,
         prepBufferSec: 20,
         station: 'Main',
@@ -135,6 +151,8 @@ export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
         name: 'Steamed Rice (Pre-Cooked)',
         shortCode: 'RICE',
         category: 'Pre-Cooked',
+        rate: 50,
+        taxRate: 5,
         cookTimeSec: 30,
         prepBufferSec: 15,
         station: 'Main',
@@ -143,11 +161,13 @@ export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
       },
     ],
     tablePlates: [
-      { tableNumber: 'T1', tableLabel: 'Table 1', plateColorName: 'Blue', plateColorHex: '#2563EB' },
-      { tableNumber: 'T2', tableLabel: 'Table 2', plateColorName: 'Red', plateColorHex: '#DC2626' },
-      { tableNumber: 'T3', tableLabel: 'Table 3', plateColorName: 'Green', plateColorHex: '#16A34A' },
-      { tableNumber: 'T4', tableLabel: 'Table 4', plateColorName: 'Yellow', plateColorHex: '#CA8A04' },
+      { tableNumber: 'T1', tableLabel: 'Table 1', seatCount: 4, plateColorName: 'Blue', plateColorHex: '#2563EB' },
+      { tableNumber: 'T2', tableLabel: 'Table 2', seatCount: 4, plateColorName: 'Red', plateColorHex: '#DC2626' },
+      { tableNumber: 'T3', tableLabel: 'Table 3', seatCount: 4, plateColorName: 'Green', plateColorHex: '#16A34A' },
+      { tableNumber: 'T4', tableLabel: 'Table 4', seatCount: 4, plateColorName: 'Yellow', plateColorHex: '#CA8A04' },
     ],
+    staffAccounts: [],
+    seatSessions: [],
     tickets: [],
     activeBatches: [],
     auditLogs: [],
@@ -177,6 +197,10 @@ export function loadKotBucket(
       cooks: Array.isArray(parsed.cooks) && parsed.cooks.length > 0 ? parsed.cooks : defaults.cooks,
       displays: Array.isArray(parsed.displays) && parsed.displays.length > 0 ? parsed.displays : defaults.displays,
       tablePlates: Array.isArray(parsed.tablePlates) ? parsed.tablePlates : defaults.tablePlates,
+      staffAccounts: Array.isArray(parsed.staffAccounts)
+        ? parsed.staffAccounts.filter((a) => a.businessId === businessId)
+        : [],
+      seatSessions: Array.isArray(parsed.seatSessions) ? parsed.seatSessions : [],
       tickets: Array.isArray(parsed.tickets)
         ? parsed.tickets.filter((t) => t.businessId === businessId)
         : [],
@@ -200,6 +224,8 @@ export function saveKotBucket(
     const scoped: KotBusinessBucket = {
       ...bucket,
       businessId,
+      staffAccounts: (bucket.staffAccounts ?? []).map((a) => ({ ...a, businessId })),
+      seatSessions: bucket.seatSessions ?? [],
       tickets: bucket.tickets.map((t) => ({ ...t, businessId })),
       activeBatches: bucket.activeBatches.map((b) => ({ ...b, businessId })),
     };

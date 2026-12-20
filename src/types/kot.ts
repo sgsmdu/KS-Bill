@@ -15,6 +15,8 @@ export interface KotDishMaster {
   name: string;
   shortCode: string;
   category: KotDishCategory;
+  rate?: number;
+  taxRate?: number;
   cookTimeSec: number; // cook_time_sec
   prepBufferSec: number; // prep_buffer_sec
   station: string; // Primary station (e.g. 'Main', 'Side', 'Starters')
@@ -48,8 +50,51 @@ export interface KotDisplayConfig {
 export interface TablePlateColorConfig {
   tableNumber: string;
   tableLabel: string;
+  seatCount?: number; // Capacity 1..N (e.g., A-1..A-6); defaults to 4 if unset
   plateColorName: string;
   plateColorHex: string;
+}
+
+export type KotStaffRole = 'table_servant' | 'kitchen_master';
+export type KotServantBillingStyle = 'touch' | 'numeric';
+
+export interface KotLocalStaffAccount {
+  id: string;
+  businessId: string;
+  name: string;
+  username: string;
+  pinOrPassword: string;
+  role: KotStaffRole;
+  servantBillingStyle: KotServantBillingStyle;
+  assignedDisplayIds: string[]; // Empty or subset -> all or specific Kitchen Master displays
+  active: boolean;
+  createdAt: string;
+}
+
+export interface KotSeatOrderItem {
+  dishId: string;
+  productId?: string;
+  name: string;
+  shortCode: string;
+  qty: number;
+  rate: number;
+  taxRate: number;
+  note?: string;
+  kotNumbers: string[];
+}
+
+export interface KotTableSeatSession {
+  seatKey: string; // `${tableNumber}::${seatNumber}`
+  tableNumber: string;
+  tableLabel: string;
+  seatNumber: number;
+  seatLabel: string; // e.g., `T1-1` or `A-2`
+  plateColorName: string;
+  plateColorHex: string;
+  status: 'idle' | 'open';
+  openedAt?: string;
+  openedBy?: string;
+  orders: KotSeatOrderItem[];
 }
 
 export interface KotTicketItem {
@@ -82,11 +127,14 @@ export interface KotTicket {
   kotNumber: string;
   tableNumber: string;
   tableLabel: string;
+  seatNumber?: number;
+  seatLabel?: string;
   plateColorName: string;
   plateColorHex: string;
   customerNotes: string;
   createdAt: string;
   createdBy: string;
+  servantName?: string;
   items: KotTicketItem[];
   expoVerified?: boolean;
   expoVerifiedAt?: string;
@@ -152,6 +200,9 @@ export interface KotSchedulerSettings {
   maxWaitThresholdSec: number;
   numberOfCooks: number;
   autoBalanceCooks: boolean;
+  enableDisplayInterchange?: boolean;
+  primaryDisplayId?: string;
+  secondaryDisplayId?: string;
 }
 
 export interface KotAuditEntry {
@@ -167,7 +218,10 @@ export interface KotAuditEntry {
     | 'take_order_blocked'
     | 'expo_verified'
     | 'expo_mismatch'
-    | 'settings_updated';
+    | 'settings_updated'
+    | 'staff_created'
+    | 'seat_opened'
+    | 'seat_closed_to_cashier';
   detail: string;
 }
 
@@ -180,6 +234,8 @@ export interface KotBusinessBucket {
   cooks: KotCookProfile[];
   displays: KotDisplayConfig[];
   tablePlates: TablePlateColorConfig[];
+  staffAccounts: KotLocalStaffAccount[];
+  seatSessions: KotTableSeatSession[];
   tickets: KotTicket[];
   activeBatches: KotActiveBatch[];
   auditLogs: KotAuditEntry[];

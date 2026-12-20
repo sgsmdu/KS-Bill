@@ -40,7 +40,9 @@ import { InventoryModule } from './components/inventory/InventoryModule';
 import { MoneyFlowModule } from './components/moneyFlow/MoneyFlowModule';
 import { PartnerModule } from './components/partner/PartnerModule';
 import { QuotationModule } from './components/quotations/QuotationModule';
+import { KitchenMasterView } from './components/kot/KitchenMasterView';
 import { KotSchedulerModule } from './components/kot/KotSchedulerModule';
+import { TableServantView } from './components/kot/TableServantView';
 import { VoiceBillingModal } from './components/voice/VoiceBillingModal';
 import { playPaymentSuccessChime, playWarningTone } from './utils/soundCues';
 import {
@@ -63,10 +65,12 @@ import {
   saveQuotationsForBusiness,
 } from './services/quotationStore';
 import {
+  KOT_STAFF_SESSION_STORAGE_KEY,
   loadKotBucket,
   saveKotBucket,
 } from './services/kotStore';
-import { KotBusinessBucket } from './types/kot';
+import { KotBusinessBucket, KotLocalStaffAccount, KotStaffRole } from './types/kot';
+import { authenticateKotLocalStaff } from './utils/kotScheduler';
 import { MoneyFlowBusinessBucket } from './types/moneyFlow';
 import { PartnerBusinessBucket } from './types/partner';
 import { QuotationRecord } from './types/quotation';
@@ -515,6 +519,26 @@ export default function App() {
   const [kotBucket, setKotBucket] = useState<KotBusinessBucket>(
     () => loadKotBucket(activeBusinessConfig.businessId),
   );
+  const [kotStaffSession, setKotStaffSession] = useState<{
+    storeId: string;
+    businessId: string;
+    accountId: string;
+    role: KotStaffRole;
+  } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = window.localStorage.getItem(KOT_STAFF_SESSION_STORAGE_KEY);
+      if (!raw) return null;
+      return JSON.parse(raw) as {
+        storeId: string;
+        businessId: string;
+        accountId: string;
+        role: KotStaffRole;
+      };
+    } catch {
+      return null;
+    }
+  });
   const [convertingQuotation, setConvertingQuotation] = useState<{
     id: string;
     quotationNumber: string;
@@ -1064,9 +1088,74 @@ export default function App() {
   const handleUpdateKotBucket = useCallback(
     (next: KotBusinessBucket) => {
       setKotBucket(next);
-      saveKotBucket(activeBusinessId, next);
+      saveKotBucket(next.businessId, next);
     },
-    [activeBusinessId],
+    [],
+  );
+
+  const handleKotStaffLogin = useCallback(
+    (identifier: string, pinOrPassword: string): { ok: boolean; error?: string } => {
+      const res = authenticateKotLocalStaff({
+        stores: platformState.stores,
+        identifier,
+        pinOrPassword,
+      });
+      if (!res.ok || !res.storeId || !res.businessId || !res.account) {
+        return { ok: false, error: res.error || 'Invalid local staff credentials.' };
+      }
+      const nextSession = {
+        storeId: res.storeId,
+        businessId: res.businessId,
+        accountId: res.account.id,
+        role: res.account.role,
+      };
+      setKotStaffSession(nextSession);
+      setKotBucket(loadKotBucket(res.businessId));
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(KOT_STAFF_SESSION_STORAGE_KEY, JSON.stringify(nextSession));
+      }
+      return { ok: true };
+    },
+    [platformState.stores],
+  );
+
+  const handleLaunchStaffTerminal = useCallback(
+    (account: KotLocalStaffAccount) => {
+      if (!activeStore) return;
+      const nextSession = {
+        storeId: activeStore.id,
+        businessId: account.businessId,
+        accountId: account.id,
+        role: account.role,
+      };
+      setKotStaffSession(nextSession);
+      setKotBucket(loadKotBucket(account.businessId));
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(KOT_STAFF_SESSION_STORAGE_KEY, JSON.stringify(nextSession));
+      }
+    },
+    [activeStore],
+  );
+
+  const handleExitKotStaffTerminal = useCallback(() => {
+    setKotStaffSession(null);
+    if (typeof window !== 'undefined') {
+      window.localStorage.removeItem(KOT_STAFF_SESSION_STORAGE_KEY);
+    }
+  }, []);
+
+  const handleSendSeatToCashierHold = useCallback(
+    (heldBill: HeldBill, closedSeatLabel: string) => {
+      const targetBiz = heldBill.businessId || activeBusinessId;
+      const existing = ksBillingRepository.listHeldBills(targetBiz);
+      const nextHeld = [heldBill, ...existing];
+      ksBillingRepository.saveHeldBills(targetBiz, nextHeld);
+      if (targetBiz === activeBusinessId) {
+        setHeldBills(nextHeld);
+      }
+      showToast(`Seat ${closedSeatLabel} sent to Cashier Hold Line`);
+    },
+    [activeBusinessId, showToast],
   );
 
   const handleConvertQuotationToBillDraft = useCallback(
@@ -3073,10 +3162,12 @@ export default function App() {
     setPrototypeAuth(null);
     setFirebaseAuthEmail(null);
     setFirebaseAuthName(null);
+    setKotStaffSession(null);
     setAuthError(null);
     setActiveView('billing');
     if (typeof window !== 'undefined') {
       window.localStorage.removeItem(PROTOTYPE_SESSION_STORAGE_KEY);
+      window.localStorage.removeItem(KOT_STAFF_SESSION_STORAGE_KEY);
       window.location.hash = '';
       setHashLocation('');
     }
@@ -3114,6 +3205,86 @@ export default function App() {
       : false;
 
   // =========================================================================
+  // LOCAL STAFF KOT TERMINALS (Table Servant & Kitchen Master)
+  // =========================================================================
+  if (kotStaffSession) {
+    const staffStore = platformState.stores.find((s) => s.id === kotStaffSession.storeId) ?? null;
+    const staffBizUnit = staffStore?.businessUnits.find(
+      (u) => u.businessId === kotStaffSession.businessId,
+    );
+    const liveStaffBucket =
+      kotBucket.businessId === kotStaffSession.businessId
+        ? kotBucket
+        : loadKotBucket(kotStaffSession.businessId);
+    const staffAccount = (liveStaffBucket.staffAccounts ?? []).find(
+      (a) => a.id === kotStaffSession.accountId && a.active,
+    );
+    const kotAllowed =
+      Boolean(staffStore) &&
+      Boolean(staffBizUnit) &&
+      Boolean(staffAccount) &&
+      staffStore!.enabledAddons.includes('kot_scheduler');
+
+    if (kotAllowed && staffStore && staffBizUnit && staffAccount) {
+      const kotStatus = isStoreAddOnWritable(staffStore, 'kot_scheduler');
+      const staffProducts = ksBillingRepository.listItems(staffBizUnit.businessId);
+      if (staffAccount.role === 'table_servant') {
+        return (
+          <>
+            <TableServantView
+              businessName={staffBizUnit.name}
+              isWithGst={staffBizUnit.gstType === 'with_gst'}
+              bucket={liveStaffBucket}
+              account={staffAccount}
+              catalogProducts={staffProducts}
+              writable={kotStatus.writable}
+              readOnlyReason={kotStatus.reason}
+              onUpdateBucket={handleUpdateKotBucket}
+              onSendSeatToCashierHold={handleSendSeatToCashierHold}
+              onSignOut={handleExitKotStaffTerminal}
+              onNotify={showToast}
+            />
+            {toastMessage && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium shadow-lg whitespace-nowrap"
+              >
+                {toastMessage}
+              </div>
+            )}
+          </>
+        );
+      }
+
+      return (
+        <>
+          <KitchenMasterView
+            businessName={staffBizUnit.name}
+            isWithGst={staffBizUnit.gstType === 'with_gst'}
+            bucket={liveStaffBucket}
+            account={staffAccount}
+            writable={kotStatus.writable}
+            readOnlyReason={kotStatus.reason}
+            onUpdateBucket={handleUpdateKotBucket}
+            onSignOut={handleExitKotStaffTerminal}
+            onNotify={showToast}
+          />
+          {toastMessage && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium shadow-lg whitespace-nowrap"
+            >
+              {toastMessage}
+            </div>
+          )}
+        </>
+      );
+    }
+  }
+
+  // =========================================================================
   // AUTH & ROLE ROUTE GUARDS (Zero flash of forbidden UI)
   // =========================================================================
   if (!authSession || deniedResolution) {
@@ -3126,6 +3297,7 @@ export default function App() {
           onGoogleLogin={handleGoogleLogin}
           onEmailTestLogin={handleEmailTestLogin}
           onPrototypeLogin={handlePrototypeLogin}
+          onKotStaffLogin={handleKotStaffLogin}
           onSignOut={handleSignOut}
         />
         {blockingStorageModal}
@@ -3463,6 +3635,7 @@ export default function App() {
               readOnlyReason={isStoreAddOnWritable(activeStore, 'kot_scheduler').reason}
               actorName={actorName}
               onUpdateBucket={handleUpdateKotBucket}
+              onLaunchStaffTerminal={handleLaunchStaffTerminal}
               onNotify={showToast}
             />
           )}

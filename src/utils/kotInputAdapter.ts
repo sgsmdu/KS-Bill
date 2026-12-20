@@ -11,7 +11,8 @@ export type KotControlAction =
   | 'DONE_SELECTED'
   | 'TAKE_ORDER_PULL'
   | 'PREV_DISPLAY'
-  | 'NEXT_DISPLAY';
+  | 'NEXT_DISPLAY'
+  | 'SWAP_DISPLAYS';
 
 export interface KotGamepadButtonMap {
   startButtonIndex: number; // Default A / Cross (0)
@@ -108,6 +109,9 @@ export function mapKeyboardEventToKotAction(
     case ']':
     case 'PageDown':
       return 'NEXT_DISPLAY';
+    case 's':
+    case 'S':
+      return 'SWAP_DISPLAYS';
     default:
       return null;
   }
