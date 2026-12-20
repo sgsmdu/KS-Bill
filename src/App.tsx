@@ -69,8 +69,12 @@ import {
   loadKotBucket,
   saveKotBucket,
 } from './services/kotStore';
-import { KotBusinessBucket, KotLocalStaffAccount, KotStaffRole } from './types/kot';
-import { authenticateKotLocalStaff } from './utils/kotScheduler';
+import { KotBusinessBucket, KotLocalStaffAccount, KotStaffRole, KotTicket } from './types/kot';
+import {
+  authenticateKotLocalStaff,
+  deductStockForKotLines,
+  isKotStoreLoginAllowed,
+} from './utils/kotScheduler';
 import { MoneyFlowBusinessBucket } from './types/moneyFlow';
 import { PartnerBusinessBucket } from './types/partner';
 import { QuotationRecord } from './types/quotation';
@@ -539,6 +543,7 @@ export default function App() {
       return null;
     }
   });
+  const [cartStockDeductedOnKot, setCartStockDeductedOnKot] = useState(false);
   const [convertingQuotation, setConvertingQuotation] = useState<{
     id: string;
     quotationNumber: string;
@@ -1094,11 +1099,17 @@ export default function App() {
   );
 
   const handleKotStaffLogin = useCallback(
-    (identifier: string, pinOrPassword: string): { ok: boolean; error?: string } => {
+    (
+      identifier: string,
+      pinOrPassword: string,
+      shopEmail?: string,
+    ): { ok: boolean; error?: string } => {
       const res = authenticateKotLocalStaff({
         stores: platformState.stores,
         identifier,
         pinOrPassword,
+        shopEmail,
+        preferredBusinessId: authSession ? activeBusinessId : undefined,
       });
       if (!res.ok || !res.storeId || !res.businessId || !res.account) {
         return { ok: false, error: res.error || 'Invalid local staff credentials.' };
@@ -1116,7 +1127,33 @@ export default function App() {
       }
       return { ok: true };
     },
-    [platformState.stores],
+    [activeBusinessId, authSession, platformState.stores],
+  );
+
+  const handleDeductStockOnKot = useCallback(
+    (ticket: KotTicket, updatedBucket: KotBusinessBucket) => {
+      if (!updatedBucket.settings.deductStockOnKot) return;
+      const targetBiz = updatedBucket.businessId;
+      ksBillingRepository.runAtomicTransaction(targetBiz, (tx) => {
+        const res = deductStockForKotLines({
+          bucket: updatedBucket,
+          ticket,
+          items: tx.getItems(),
+          movements: tx.getMovements(),
+          actorName: ticket.createdBy || actorName,
+        });
+        if (res.deducted) {
+          tx.saveItems(res.items);
+          tx.saveMovements(res.movements);
+          if (targetBiz === activeBusinessId) {
+            setManagedProducts(res.items);
+            setStockMovements(res.movements);
+          }
+        }
+        return res;
+      });
+    },
+    [activeBusinessId, actorName],
   );
 
   const handleLaunchStaffTerminal = useCallback(
@@ -1187,6 +1224,7 @@ export default function App() {
     setMobileCartOpen(false);
     setLastRemovedItem(null);
     setConvertingQuotation(null);
+    setCartStockDeductedOnKot(false);
   }, []);
 
   const handleClearCart = useCallback(() => {
@@ -1195,6 +1233,7 @@ export default function App() {
     setBillNote('');
     setLastRemovedItem(null);
     setConvertingQuotation(null);
+    setCartStockDeductedOnKot(false);
     showToast('Current bill cleared');
   }, [showToast]);
 
@@ -1258,6 +1297,7 @@ export default function App() {
       setTaxEnabled(held.taxEnabled);
       setRoundOffEnabled(held.roundOffEnabled);
       setBillNote(held.note);
+      setCartStockDeductedOnKot(Boolean(held.stockDeductedOnKot));
       setHeldBills((prev) => {
         const next = prev.filter((b) => b.id !== held.id);
         ksBillingRepository.saveHeldBills(activeBusinessId, next);
@@ -1484,12 +1524,15 @@ export default function App() {
         try {
           const nextCounter = invoiceSeq + 1;
           const txResult = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+            const effectiveFlags = cartStockDeductedOnKot
+              ? { ...activeBusinessConfig.featureFlags, stockDeductionTrigger: 'kot_confirm' as const }
+              : activeBusinessConfig.featureFlags;
             const res = confirmInvoiceWithStockAtomic({
               businessId: activeBusinessId,
               bill: draftBill,
               items: tx.getItems(),
               movements: tx.getMovements(),
-              featureFlags: activeBusinessConfig.featureFlags,
+              featureFlags: effectiveFlags,
               actorName,
               syncStatus: hybridState.condition === 'LAN_ONLY' ? 'Pending Sync' : 'Synced',
             });
@@ -3219,11 +3262,12 @@ export default function App() {
     const staffAccount = (liveStaffBucket.staffAccounts ?? []).find(
       (a) => a.id === kotStaffSession.accountId && a.active,
     );
+    const licenceGate = staffStore ? isKotStoreLoginAllowed(staffStore) : { allowed: false };
     const kotAllowed =
       Boolean(staffStore) &&
       Boolean(staffBizUnit) &&
       Boolean(staffAccount) &&
-      staffStore!.enabledAddons.includes('kot_scheduler');
+      licenceGate.allowed;
 
     if (kotAllowed && staffStore && staffBizUnit && staffAccount) {
       const kotStatus = isStoreAddOnWritable(staffStore, 'kot_scheduler');
@@ -3240,6 +3284,7 @@ export default function App() {
               writable={kotStatus.writable}
               readOnlyReason={kotStatus.reason}
               onUpdateBucket={handleUpdateKotBucket}
+              onKotCreatedForStock={handleDeductStockOnKot}
               onSendSeatToCashierHold={handleSendSeatToCashierHold}
               onSignOut={handleExitKotStaffTerminal}
               onNotify={showToast}
@@ -3635,6 +3680,7 @@ export default function App() {
               readOnlyReason={isStoreAddOnWritable(activeStore, 'kot_scheduler').reason}
               actorName={actorName}
               onUpdateBucket={handleUpdateKotBucket}
+              onKotCreatedForStock={handleDeductStockOnKot}
               onLaunchStaffTerminal={handleLaunchStaffTerminal}
               onNotify={showToast}
             />

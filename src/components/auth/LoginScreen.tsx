@@ -111,7 +111,11 @@ interface LoginScreenProps {
   onGoogleLogin: () => void;
   onEmailTestLogin: (email: string) => void;
   onPrototypeLogin: (email: string, displayName?: string) => void;
-  onKotStaffLogin?: (identifier: string, pinOrPassword: string) => { ok: boolean; error?: string };
+  onKotStaffLogin?: (
+    identifier: string,
+    pinOrPassword: string,
+    shopEmail?: string,
+  ) => { ok: boolean; error?: string };
   onSignOut: () => void;
   /** Optional override for deterministic UI testing outside Vite */
   emailTestLoginEnabledOverride?: boolean;
@@ -131,6 +135,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   prototypeLoginsEnabledOverride,
 }) => {
   const [testEmail, setTestEmail] = useState('');
+  const [staffShopEmailInput, setStaffShopEmailInput] = useState('');
   const [staffIdInput, setStaffIdInput] = useState('');
   const [staffPinInput, setStaffPinInput] = useState('');
   const [staffLoginError, setStaffLoginError] = useState<string | null>(null);
@@ -340,7 +345,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const res = onKotStaffLogin(staffIdInput, staffPinInput);
+                  const res = onKotStaffLogin(
+                    staffIdInput,
+                    staffPinInput,
+                    staffShopEmailInput.trim() || undefined,
+                  );
                   if (!res.ok) {
                     setStaffLoginError(res.error || 'Invalid Staff Name or PIN.');
                   } else {
@@ -349,8 +358,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     setStaffPinInput('');
                   }
                 }}
-                className="grid grid-cols-1 sm:grid-cols-3 gap-2"
+                className="grid grid-cols-1 sm:grid-cols-4 gap-2"
               >
+                <input
+                  type="email"
+                  data-testid="kot-staff-shop-email-input"
+                  value={staffShopEmailInput}
+                  onChange={(e) => setStaffShopEmailInput(e.target.value)}
+                  placeholder="Shop Email (optional scope)"
+                  className="h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs"
+                />
                 <input
                   type="text"
                   data-testid="kot-staff-id-input"

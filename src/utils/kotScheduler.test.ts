@@ -1,28 +1,48 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ADDONS_CATALOG, createInitialPlatformState } from '../data/platformSeed';
-import { createDefaultKotBucket, loadKotBucket, saveKotBucket } from '../services/kotStore';
+import {
+  KOT_BUCKET_KEY_PREFIX,
+  createDefaultKotBucket,
+  loadKotBucket,
+  saveKotBucket,
+} from '../services/kotStore';
 import { MemoryStorage } from '../repositories/localBillingRepository';
+import { ManagedProduct } from '../types/inventory';
+import { hashStaffPinWebCrypto } from './kotCrypto';
 import {
   assignBalancedCook,
   authenticateKotLocalStaff,
   buildNumberedKitchenQueue,
   buildSmartScheduleSuggestions,
   checkExpoPlateColorMismatch,
+  closeTableAllSeatsToCashierHold,
   closeTableSeatToCashierHold,
   completeKotBatch,
   createKotLocalStaffAccount,
   createKotTicketFromOrder,
+  createValidatedDishMaster,
+  deductStockForKotLines,
+  findUnconfiguredMenuDishes,
   formatSortedPaperKot,
   getCooktopSlotUsage,
+  getKotWaitTimerState,
+  getPrinterRoutingForTicket,
   getTableSeatSlots,
+  markKotTicketReprinted,
+  moveKotItemToWaitingList,
+  overrideSchedulerSuggestion,
   pullKotItemToDisplay,
   resolveKitchenMasterDisplaySetup,
+  restoreKotItemFromWaitingList,
   sendSeatOrderToKitchen,
+  skipSchedulerSuggestion,
   startKotBatch,
   syncCookCount,
+  transferSeatOrders,
   triggerShortcutStartByNumber,
   verifyTicketExpo,
+  voidKotTicketOrItem,
 } from './kotScheduler';
 import { mapKeyboardEventToKotAction, pollGamepadActions } from './kotInputAdapter';
 import { canAccessShopView, getVisibleShopNavIds, isKotSchedulerAllowed } from './shopGating';
@@ -536,4 +556,310 @@ test('Kitchen Master Main + Mini 2nd Display swap and number shortcut (1, 2, 3 +
   const gheeItem = queueAfter.find((q) => q.item.dishId === 'dish-ghee-roast')!;
   assert.equal(gheeItem.item.status, 'in_progress');
   assert.equal(gheeItem.shortcutNumber, null);
+});
+
+test('Expired/suspended store blocks KOT local login, preferredBusinessId prevents cross-store collisions, and PINs are salted Web Crypto hashes', async () => {
+  const platform = createInitialPlatformState(new Date('2026-12-20T00:00:00Z'));
+  const activeRestStore = platform.stores.find((s) => s.id === 'store-murugan-kitchen')!;
+  const expiredStore = {
+    ...platform.stores.find((s) => s.id === 'store-madurai-expired')!,
+    enabledAddons: ['kot_scheduler' as const],
+  };
+
+  const bizActive = activeRestStore.businessUnits[0].businessId;
+  const bizExpired = expiredStore.businessUnits[0].businessId;
+
+  const mem = new MemoryStorage();
+
+  // Create identical Name + PIN across two different stores/businesses
+  const activeAccRes = createKotLocalStaffAccount(
+    createDefaultKotBucket(bizActive),
+    { name: 'Raju', pinOrPassword: '4321', role: 'table_servant', servantBillingStyle: 'touch' },
+    'Admin',
+  );
+  const expiredAccRes = createKotLocalStaffAccount(
+    createDefaultKotBucket(bizExpired),
+    { name: 'Raju', pinOrPassword: '4321', role: 'kitchen_master' },
+    'Admin',
+  );
+
+  // Also test same PIN has distinct per-record salt & hash and Web Crypto digest matches
+  assert.ok(activeAccRes.account!.pinSalt && activeAccRes.account!.pinHash);
+  assert.notEqual(activeAccRes.account!.pinSalt, expiredAccRes.account!.pinSalt);
+  assert.notEqual(activeAccRes.account!.pinHash, expiredAccRes.account!.pinHash);
+  assert.equal(activeAccRes.account!.pinOrPassword, undefined);
+
+  const webCryptoDigest = await hashStaffPinWebCrypto('4321', activeAccRes.account!.pinSalt);
+  assert.equal(webCryptoDigest, activeAccRes.account!.pinHash);
+
+  saveKotBucket(bizActive, activeAccRes.bucket, mem);
+  saveKotBucket(bizExpired, expiredAccRes.bucket, mem);
+
+  // Raw persisted JSON must contain zero plain-text PIN
+  const rawStored = mem.getItem(`${KOT_BUCKET_KEY_PREFIX}:${bizActive}`) ?? '';
+  assert.equal(rawStored.includes('4321'), false);
+
+  // Expired store login is strictly blocked even with valid PIN & kot_scheduler enabled
+  const blockedExpired = authenticateKotLocalStaff({
+    stores: [activeRestStore, expiredStore],
+    identifier: 'raju',
+    pinOrPassword: '4321',
+    preferredBusinessId: bizExpired,
+    storage: mem,
+    referenceDate: new Date('2026-12-20T00:00:00Z'),
+  });
+  assert.equal(blockedExpired.ok, false);
+  assert.equal(blockedExpired.blockedReason, 'licence_expired');
+
+  // Scoping by preferredBusinessId / shopEmail resolves exact business cleanly with no collision
+  const scopedLogin = authenticateKotLocalStaff({
+    stores: [expiredStore, activeRestStore],
+    identifier: 'raju',
+    pinOrPassword: '4321',
+    preferredBusinessId: bizActive,
+    shopEmail: activeRestStore.ownerEmail,
+    storage: mem,
+    referenceDate: new Date('2026-12-20T00:00:00Z'),
+  });
+  assert.equal(scopedLogin.ok, true);
+  assert.equal(scopedLogin.businessId, bizActive);
+  assert.equal(scopedLogin.account?.role, 'table_servant');
+});
+
+test('Menu cook-time validation/onboarding and configurable Deduct stock on KOT toggle (default OFF)', () => {
+  let bucket = createDefaultKotBucket('biz_rest');
+  assert.equal(bucket.settings.deductStockOnKot, false);
+
+  const badDish = createValidatedDishMaster({ name: 'New Dish', category: 'Main', cookTimeSec: 0 });
+  assert.equal(badDish.ok, false);
+  const goodDish = createValidatedDishMaster({
+    productId: 'prod-biryani',
+    name: 'Mutton Biryani',
+    shortCode: 'MBIR',
+    category: 'Main',
+    cookTimeSec: 300,
+    rate: 280,
+  });
+  assert.equal(goodDish.ok, true);
+  bucket = { ...bucket, dishes: [...bucket.dishes, goodDish.dish!] };
+
+  const sampleItems: ManagedProduct[] = [
+    {
+      id: 'prod-biryani',
+      businessId: 'biz_rest',
+      plu: '201',
+      shortcutCode: 'MBIR',
+      sku: 'MBIR-1',
+      barcode: '8901234',
+      name: 'Mutton Biryani',
+      shortName: 'Mutton Biryani',
+      tamilName: 'மட்டன் பிரியாணி',
+      categoryId: 'cat-main',
+      price: 280,
+      taxRate: 5,
+      unit: 'plate',
+      stock: 20,
+      minStock: 5,
+      purchasePrice: 140,
+      brand: 'KS Kitchen',
+      rackNumber: 'K1',
+      marginType: 'percent',
+      marginValue: 50,
+      gstMode: 'exclusive',
+      description: 'Signature Mutton Biryani',
+      status: 'active',
+      createdAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+      sellable: true,
+      trackStock: true,
+      sellMode: 'direct',
+    },
+    {
+      id: 'prod-unconfigured',
+      businessId: 'biz_rest',
+      plu: '202',
+      shortcutCode: 'JCE',
+      sku: 'JCE-1',
+      barcode: '8901235',
+      name: 'Fresh Lime Juice',
+      shortName: 'Fresh Lime Juice',
+      tamilName: 'எலுமிச்சை ஜூஸ்',
+      categoryId: 'cat-side',
+      price: 40,
+      taxRate: 5,
+      unit: 'glass',
+      stock: 10,
+      minStock: 2,
+      purchasePrice: 10,
+      brand: 'KS Kitchen',
+      rackNumber: 'J1',
+      marginType: 'percent',
+      marginValue: 50,
+      gstMode: 'exclusive',
+      description: 'Fresh Lime Juice',
+      status: 'active',
+      createdAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+      sellable: true,
+      trackStock: true,
+      sellMode: 'direct',
+    },
+  ];
+
+  // Unconfigured item detected for Menu Onboarding prompt
+  const unconfigured = findUnconfiguredMenuDishes(bucket, sampleItems);
+  assert.equal(unconfigured.length, 1);
+  assert.equal(unconfigured[0].id, 'prod-unconfigured');
+
+  bucket = createKotTicketFromOrder(bucket, {
+    tableNumber: 'T1',
+    createdBy: 'Servant 1',
+    lines: [{ dishId: goodDish.dish!.id, qty: 3 }],
+  });
+  const kotTicket = bucket.tickets[0];
+
+  // When deductStockOnKot is OFF (default), KOT send leaves stock untouched at 20
+  const offResult = deductStockForKotLines({
+    bucket,
+    ticket: kotTicket,
+    items: sampleItems,
+    movements: [],
+    actorName: 'Servant 1',
+  });
+  assert.equal(offResult.deducted, false);
+  assert.equal(offResult.items[0].stock, 20);
+
+  // When Admin flips deductStockOnKot ON, KOT send immediately deducts 3 -> 17
+  const onBucket: typeof bucket = {
+    ...bucket,
+    settings: { ...bucket.settings, deductStockOnKot: true },
+  };
+  const onResult = deductStockForKotLines({
+    bucket: onBucket,
+    ticket: kotTicket,
+    items: sampleItems,
+    movements: [],
+    actorName: 'Servant 1',
+  });
+  assert.equal(onResult.deducted, true);
+  assert.equal(onResult.items[0].stock, 17);
+});
+
+test('Advisory Scheduler Skip, Override & Later Waiting List + KOT Void + Hotel features + Wait Timer colors', () => {
+  let bucket = createDefaultKotBucket('biz_rest');
+  bucket = {
+    ...bucket,
+    cooktops: bucket.cooktops.map((c) =>
+      c.id === 'cooktop-tawa' ? { ...c, totalSlots: 1 } : c,
+    ),
+  };
+
+  bucket = createKotTicketFromOrder(
+    bucket,
+    {
+      tableNumber: 'T1',
+      orderType: 'parcel',
+      tokenNumber: 'P-99',
+      createdBy: 'Servant 1',
+      lines: [
+        { dishId: 'dish-plain-dosa', qty: 1, modifiers: ['Less spicy'], note: 'Pack chutney separately' },
+        { dishId: 'dish-ghee-roast', qty: 1 },
+      ],
+    },
+    '2026-12-20T10:00:00.000Z',
+  );
+
+  const nowMs = Date.parse('2026-12-20T10:12:00.000Z');
+  // Wait timer thresholds: 0-5m Green, 5-10m Amber, 10m+ Red
+  assert.equal(getKotWaitTimerState('2026-12-20T10:09:00.000Z', nowMs).band, 'green'); // 3m
+  assert.equal(getKotWaitTimerState('2026-12-20T10:05:30.000Z', nowMs).band, 'amber'); // 6.5m
+  assert.equal(getKotWaitTimerState('2026-12-20T10:00:00.000Z', nowMs).band, 'red'); // 12m
+
+  const ticket = bucket.tickets[0];
+  const itemDosa = ticket.items[0];
+  const itemGhee = ticket.items[1];
+
+  // Category-wise kitchen printer routing + reprint count
+  const routes = getPrinterRoutingForTicket(ticket, bucket);
+  assert.equal(routes[0].printerName, 'Main Kitchen Printer');
+  bucket = markKotTicketReprinted(bucket, ticket.id, 'Master 1');
+  assert.equal(bucket.tickets[0].reprintCount, 1);
+
+  // Move Ghee Roast to Later Waiting List -> disappears from scheduler suggestions until restored
+  bucket = moveKotItemToWaitingList(bucket, itemGhee.id, 'Master 1');
+  const sugsWithWaiting = buildSmartScheduleSuggestions(bucket, nowMs);
+  assert.equal(sugsWithWaiting.some((s) => s.entries.some((e) => e.ticketItemId === itemGhee.id)), false);
+
+  bucket = restoreKotItemFromWaitingList(bucket, itemGhee.id, 'Master 1');
+  const sugsRestored = buildSmartScheduleSuggestions(bucket, nowMs);
+  assert.equal(sugsRestored.some((s) => s.entries.some((e) => e.ticketItemId === itemGhee.id)), true);
+
+  // Skip suggestion hides advisory cleanly; Override forces busy cooktop cleanly
+  const dosaSug = sugsRestored.find((s) => s.entries.some((e) => e.ticketItemId === itemDosa.id))!;
+  const gheeSug = sugsRestored.find((s) => s.entries.some((e) => e.ticketItemId === itemGhee.id))!;
+
+  const skippedBucket = skipSchedulerSuggestion(bucket, dosaSug.id, 'Master 1');
+  assert.equal(
+    buildSmartScheduleSuggestions(skippedBucket, nowMs).some((s) => s.id === dosaSug.id),
+    false,
+  );
+
+  // Lock 1/1 tawa slot with dosaSug, then force override with gheeSug
+  const started = startKotBatch(bucket, dosaSug, 'Master 1');
+  assert.equal(started.ok, true);
+  const overridden = overrideSchedulerSuggestion(started.bucket, gheeSug, 'Master 1');
+  assert.equal(overridden.ok, true);
+  assert.equal(overridden.batch?.overridden, true);
+  assert.ok(overridden.bucket.auditLogs.some((a) => a.action === 'scheduler_override'));
+  bucket = overridden.bucket;
+
+  // Void KOT requires reason & permitted role, releases slot, writes kot_voided audit log
+  const cashierVoidBlocked = voidKotTicketOrItem(bucket, {
+    ticketId: ticket.id,
+    reason: 'Wrong click',
+    actorRole: 'table_servant',
+    actorName: 'Servant 1',
+  });
+  assert.equal(cashierVoidBlocked.ok, false);
+
+  const voidOk = voidKotTicketOrItem(bucket, {
+    ticketId: ticket.id,
+    reason: 'Guest cancelled parcel',
+    actorRole: 'kitchen_master',
+    actorName: 'Master 1',
+  });
+  assert.equal(voidOk.ok, true);
+  assert.equal(voidOk.bucket.tickets[0].voided, true);
+  assert.ok(voidOk.bucket.auditLogs.some((a) => a.action === 'kot_voided'));
+  assert.equal(getCooktopSlotUsage(voidOk.bucket, 'cooktop-tawa').lockedSlots, 0);
+
+  // Seat Transfer + Split Bill (per_seat vs combined_table)
+  let seatBucket = createDefaultKotBucket('biz_rest');
+  seatBucket = sendSeatOrderToKitchen(seatBucket, {
+    tableNumber: 'T1',
+    seatNumber: 1,
+    lines: [{ dishId: 'dish-plain-dosa', qty: 1 }],
+    actorName: 'Servant 1',
+  }).bucket;
+  seatBucket = sendSeatOrderToKitchen(seatBucket, {
+    tableNumber: 'T1',
+    seatNumber: 2,
+    lines: [{ dishId: 'dish-chapathi', qty: 2 }],
+    actorName: 'Servant 1',
+  }).bucket;
+  const xfer = transferSeatOrders(seatBucket, {
+    fromTable: 'T1',
+    fromSeat: 2,
+    toTable: 'T2',
+    toSeat: 1,
+    actorName: 'Servant 1',
+  });
+  assert.equal(xfer.ok, true);
+  const splitClose = closeTableAllSeatsToCashierHold(seatBucket, {
+    tableNumber: 'T1',
+    splitMode: 'per_seat',
+    actorName: 'Servant 1',
+  });
+  assert.equal(splitClose.ok, true);
+  assert.equal(splitClose.heldBills.length, 2);
 });

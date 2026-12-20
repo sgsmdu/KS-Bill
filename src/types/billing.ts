@@ -133,6 +133,7 @@ export interface HeldBill {
   taxEnabled: boolean;
   roundOffEnabled: boolean;
   note: string;
+  stockDeductedOnKot?: boolean;
 }
 
 export type CompletedBillStatus = 'Confirmed' | 'Cancelled' | 'Returned';
@@ -162,6 +163,7 @@ export interface CompletedBill {
   reissuedFromInvoiceNumber?: string;
   reissuedToInvoiceNumber?: string;
   stockDeductedOn?: 'bill_save' | 'kot_confirm';
+  stockDeductedOnKot?: boolean;
   negativeStockWarnings?: string[];
 }
 

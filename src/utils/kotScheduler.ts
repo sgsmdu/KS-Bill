@@ -7,19 +7,26 @@ import {
   KotDishMaster,
   KotDisplayConfig,
   KotLocalStaffAccount,
+  KotOrderType,
   KotSeatOrderItem,
   KotServantBillingStyle,
   KotStaffRole,
   KotTableSeatSession,
   KotTicket,
   KotTicketItem,
+  KotWaitTimerBand,
   TablePlateColorConfig,
 } from '../types/kot';
-import { CartItem, HeldBill, Product } from '../types/billing';
-import { StoreRecord } from '../types/platform';
+import { CartItem, CompletedBill, HeldBill, Product } from '../types/billing';
+import { ManagedProduct, StockMovement } from '../types/inventory';
+import { PlatformRole, StoreRecord } from '../types/platform';
 import { isAddonCompleted } from '../data/platformSeed';
 import { StorageLike } from '../services/platformStore';
 import { loadKotBucket } from '../services/kotStore';
+import { deriveAddOnStatus } from './addOnLogic';
+import { confirmInvoiceWithStockAtomic } from './itemRecipeLogic';
+import { createSaltedPinHashRecord, verifyStaffPinSync } from './kotCrypto';
+import { isLicenceUsableForNewBills, normalizeEmail } from './licenceLogic';
 import { generateUuid } from './money';
 
 const CATEGORY_PRINT_ORDER: Record<KotDishCategory, number> = {
@@ -43,6 +50,7 @@ export interface CreateKotOrderLineInput {
   dishId: string;
   qty: number;
   note?: string;
+  modifiers?: string[];
 }
 
 export interface CreateKotTicketInput {
@@ -52,9 +60,12 @@ export interface CreateKotTicketInput {
   seatLabel?: string;
   plateColorName?: string;
   plateColorHex?: string;
+  tokenNumber?: string;
+  orderType?: KotOrderType;
   customerNotes?: string;
   createdBy: string;
   servantName?: string;
+  stockDeductedOnKot?: boolean;
   lines: CreateKotOrderLineInput[];
 }
 
@@ -202,8 +213,12 @@ export function createKotTicketFromOrder(
     (input.plateColorName || configuredTable?.plateColorName || 'White').trim();
   const plateColorHex =
     (input.plateColorHex || configuredTable?.plateColorHex || '#64748B').trim();
+  const tokenNumber =
+    (input.tokenNumber || configuredTable?.tokenNumber || tableTrimmed).trim();
   const tableLabel =
     (input.tableLabel || configuredTable?.tableLabel || `Table ${tableTrimmed}`).trim();
+  const orderType: KotOrderType = input.orderType ?? 'dine_in';
+  const stationPrinters = bucket.settings.stationPrinters ?? {};
 
   const nextSeq = bucket.kotSeq + 1;
   const ticketId = generateUuid();
@@ -213,6 +228,12 @@ export function createKotTicketFromOrder(
   for (const line of validLines) {
     const dish = bucket.dishes.find((d) => d.id === line.dishId);
     if (!dish) continue;
+    const resolvedPrinter =
+      dish.printerName ||
+      stationPrinters[dish.category] ||
+      stationPrinters[dish.station] ||
+      bucket.settings.defaultKitchenPrinter ||
+      'Main Kitchen Printer';
     items.push({
       id: generateUuid(),
       ticketId,
@@ -230,6 +251,8 @@ export function createKotTicketFromOrder(
       batchUnitsPerSlot: Math.max(1, dish.batchUnitsPerSlot),
       status: 'pending',
       note: line.note?.trim() || undefined,
+      modifiers: line.modifiers?.filter(Boolean),
+      printerName: resolvedPrinter,
     });
   }
 
@@ -241,16 +264,20 @@ export function createKotTicketFromOrder(
     id: ticketId,
     businessId: bucket.businessId,
     kotNumber,
+    orderType,
     tableNumber: configuredTable?.tableNumber ?? tableTrimmed,
     tableLabel,
     seatNumber: input.seatNumber,
     seatLabel: input.seatLabel,
     plateColorName,
     plateColorHex,
+    tokenNumber,
     customerNotes: (input.customerNotes || '').trim(),
     createdAt: nowIso,
     createdBy: input.createdBy,
     servantName: input.servantName,
+    stockDeductedOnKot: Boolean(input.stockDeductedOnKot),
+    reprintCount: 0,
     items,
   };
 
@@ -309,11 +336,15 @@ export function buildSmartScheduleSuggestions(
   bucket: KotBusinessBucket,
   nowMs: number = Date.now(),
 ): KotBatchSuggestion[] {
+  const waitingSet = new Set(bucket.waitingListItemIds ?? []);
+  const skippedSet = new Set(bucket.skippedSuggestionIds ?? []);
   const candidates: PendingCandidate[] = [];
   for (const ticket of bucket.tickets) {
+    if (ticket.voided) continue;
     for (const item of ticket.items) {
       const remainingQty = Math.max(0, item.qty - item.doneQty);
       if (item.status !== 'pending' || remainingQty <= 0) continue;
+      if (waitingSet.has(item.id)) continue;
       const pri = computeOrderPriority(
         ticket.createdAt,
         item.cookTimeSec,
@@ -435,8 +466,11 @@ export function buildSmartScheduleSuggestions(
     const nextWaveLabel =
       remainingTotal > 0 ? `Next wave: ${remainingTotal} × ${lead.item.dishName}` : undefined;
 
+    const sugId = `sug-${lead.item.id}`;
+    if (skippedSet.has(sugId)) continue;
+
     suggestions.push({
-      id: `sug-${lead.item.id}`,
+      id: sugId,
       cooktopId: lead.item.cooktopId,
       cooktopName: usage.name,
       displayId: lead.item.displayId,
@@ -917,11 +951,16 @@ export function formatSortedPaperKot(ticket: KotTicket): FormattedPaperKot {
   });
 
   const divider = '--------------------------------';
+  const orderTypeLabel = (ticket.orderType ?? 'dine_in').replace('_', '-').toUpperCase();
   const lines: string[] = [
-    '       KITCHEN ORDER TICKET       ',
+    ticket.voided
+      ? '   KITCHEN ORDER TICKET [VOID]   '
+      : ticket.reprintCount && ticket.reprintCount > 0
+        ? ` KITCHEN ORDER TICKET [REPRINT #${ticket.reprintCount}]`
+        : '       KITCHEN ORDER TICKET       ',
     divider,
-    `KOT: ${ticket.kotNumber}   TABLE: ${ticket.tableLabel}`,
-    `PLATE COLOUR: ${ticket.plateColorName.toUpperCase()}`,
+    `KOT: ${ticket.kotNumber} [${orderTypeLabel}]   TABLE: ${ticket.tableLabel}`,
+    `PLATE COLOUR: ${ticket.plateColorName.toUpperCase()} | TOKEN: ${(ticket.tokenNumber || ticket.tableNumber).toUpperCase()}`,
     `TIME: ${ticket.createdAt.slice(0, 19).replace('T', ' ')}`,
   ];
   if (ticket.customerNotes) {
@@ -936,9 +975,13 @@ export function formatSortedPaperKot(ticket: KotTicket): FormattedPaperKot {
       lines.push(`[${currentStation.toUpperCase()} STATION]`);
     }
     const secTotal = item.cookTimeSec + item.prepBufferSec;
+    const cancelledTag = item.status === 'cancelled' ? ' [CANCELLED]' : '';
     lines.push(
-      ` ${String(item.qty).padStart(2, ' ')}x ${item.dishName} (${item.category}, ~${Math.round(secTotal / 60 * 10) / 10}m)`,
+      ` ${String(item.qty).padStart(2, ' ')}x ${item.dishName} (${item.category}, ~${Math.round((secTotal / 60) * 10) / 10}m)${cancelledTag}`,
     );
+    if (item.modifiers && item.modifiers.length > 0) {
+      lines.push(`     + ${item.modifiers.join(', ')}`);
+    }
     if (item.note) {
       lines.push(`     * ${item.note}`);
     }
@@ -1014,12 +1057,15 @@ export function createKotLocalStaffAccount(
       ? input.assignedDisplayIds
       : bucket.displays.map((d) => d.id);
 
+  const { pinSalt, pinHash } = createSaltedPinHashRecord(pin);
+
   const account: KotLocalStaffAccount = {
     id: generateUuid(),
     businessId: bucket.businessId,
     name,
     username: candidate,
-    pinOrPassword: pin,
+    pinSalt,
+    pinHash,
     role: input.role,
     servantBillingStyle: input.servantBillingStyle ?? 'touch',
     assignedDisplayIds,
@@ -1059,19 +1105,25 @@ export function updateKotLocalStaffAccount(
 ): KotBusinessBucket {
   return {
     ...bucket,
-    staffAccounts: (bucket.staffAccounts ?? []).map((acc) =>
-      acc.id === accountId
-        ? {
-            ...acc,
-            ...patch,
-            name: patch.name !== undefined ? patch.name.trim() || acc.name : acc.name,
-            pinOrPassword:
-              patch.pinOrPassword !== undefined
-                ? patch.pinOrPassword.trim() || acc.pinOrPassword
-                : acc.pinOrPassword,
-          }
-        : acc,
-    ),
+    staffAccounts: (bucket.staffAccounts ?? []).map((acc) => {
+      if (acc.id !== accountId) return acc;
+      let pinSalt = acc.pinSalt;
+      let pinHash = acc.pinHash;
+      if (patch.pinOrPassword && patch.pinOrPassword.trim().length >= 3) {
+        const hashed = createSaltedPinHashRecord(patch.pinOrPassword.trim());
+        pinSalt = hashed.pinSalt;
+        pinHash = hashed.pinHash;
+      }
+      const next: KotLocalStaffAccount = {
+        ...acc,
+        ...patch,
+        name: patch.name !== undefined ? patch.name.trim() || acc.name : acc.name,
+        pinSalt,
+        pinHash,
+      };
+      delete next.pinOrPassword;
+      return next;
+    }),
   };
 }
 
@@ -1085,9 +1137,33 @@ export function deleteKotLocalStaffAccount(
   };
 }
 
+export function isKotStoreLoginAllowed(
+  store: StoreRecord,
+  referenceDate: Date | string = new Date(),
+): { allowed: boolean; reason?: string } {
+  if (!isAddonCompleted('kot_scheduler') || !store.enabledAddons.includes('kot_scheduler')) {
+    return { allowed: false, reason: 'Restaurant KOT add-on is not enabled for this store.' };
+  }
+  if (!isLicenceUsableForNewBills(store.licence, referenceDate)) {
+    return {
+      allowed: false,
+      reason: 'Store licence is expired or suspended. Renew licence to use KOT terminals.',
+    };
+  }
+  const addonRec = (store.addOns ?? []).find((a) => a.addOnId === 'kot_scheduler');
+  if (addonRec && deriveAddOnStatus(addonRec.endDate, referenceDate) === 'Expired') {
+    return {
+      allowed: false,
+      reason: 'Restaurant KOT add-on has expired. Renew add-on in Company Console.',
+    };
+  }
+  return { allowed: true };
+}
+
 export interface KotLocalAuthResult {
   ok: boolean;
   error?: string;
+  blockedReason?: 'licence_expired' | 'invalid_credentials' | 'addon_disabled';
   storeId?: string;
   businessId?: string;
   account?: KotLocalStaffAccount;
@@ -1100,21 +1176,45 @@ export function authenticateKotLocalStaff(params: {
   storage?: StorageLike;
   bucketsByBusinessId?: Record<string, KotBusinessBucket>;
   preferredBusinessId?: string;
+  preferredStoreId?: string;
+  shopEmail?: string;
+  referenceDate?: Date | string;
 }): KotLocalAuthResult {
   const idClean = params.identifier.trim().toLowerCase();
   const pinClean = params.pinOrPassword.trim();
   if (!idClean || !pinClean) {
-    return { ok: false, error: 'Enter staff Name/ID and Password/PIN.' };
+    return {
+      ok: false,
+      blockedReason: 'invalid_credentials',
+      error: 'Enter staff Name/ID and Password/PIN.',
+    };
   }
 
-  for (const store of params.stores) {
-    if (!store.enabledAddons.includes('kot_scheduler') || !isAddonCompleted('kot_scheduler')) {
-      continue;
+  const refDate = params.referenceDate ?? new Date();
+  const shopEmailNorm = params.shopEmail ? normalizeEmail(params.shopEmail) : '';
+
+  const candidateStores = params.stores.filter((store) => {
+    if (params.preferredStoreId && store.id !== params.preferredStoreId) return false;
+    if (shopEmailNorm) {
+      const ownerMatches = normalizeEmail(store.ownerEmail) === shopEmailNorm;
+      const userMatches = store.users.some(
+        (u) => u.active && normalizeEmail(u.email) === shopEmailNorm,
+      );
+      if (!ownerMatches && !userMatches) return false;
     }
-    for (const unit of store.businessUnits) {
-      if (params.preferredBusinessId && unit.businessId !== params.preferredBusinessId) {
-        continue;
-      }
+    return true;
+  });
+
+  // Sort preferredStore/business first for deterministic non-colliding lookup
+  for (const store of candidateStores) {
+    const units = params.preferredBusinessId
+      ? store.businessUnits.filter((u) => u.businessId === params.preferredBusinessId)
+      : store.businessUnits;
+    if (units.length === 0) continue;
+
+    const licenceCheck = isKotStoreLoginAllowed(store, refDate);
+
+    for (const unit of units) {
       const bucket =
         params.bucketsByBusinessId?.[unit.businessId] ??
         loadKotBucket(unit.businessId, params.storage);
@@ -1124,9 +1224,18 @@ export function authenticateKotLocalStaff(params: {
           acc.businessId === unit.businessId &&
           (acc.username.toLowerCase() === idClean ||
             acc.name.trim().toLowerCase() === idClean) &&
-          acc.pinOrPassword === pinClean,
+          verifyStaffPinSync(pinClean, acc),
       );
       if (match) {
+        if (!licenceCheck.allowed) {
+          return {
+            ok: false,
+            blockedReason: 'licence_expired',
+            storeId: store.id,
+            businessId: unit.businessId,
+            error: licenceCheck.reason || 'Store licence expired or inactive.',
+          };
+        }
         return {
           ok: true,
           storeId: store.id,
@@ -1139,6 +1248,7 @@ export function authenticateKotLocalStaff(params: {
 
   return {
     ok: false,
+    blockedReason: 'invalid_credentials',
     error: 'Invalid Name/Username or Password/PIN (or Restaurant KOT is disabled for store).',
   };
 }
@@ -1207,6 +1317,7 @@ export function openTableSeat(
   seatNumber: number,
   actorName: string,
   nowIso: string = new Date().toISOString(),
+  orderType: KotOrderType = 'dine_in',
 ): { ok: boolean; error?: string; bucket: KotBusinessBucket; session?: KotTableSeatSession } {
   const tableCfg = bucket.tablePlates.find(
     (t) => t.tableNumber.toLowerCase() === tableNumber.trim().toLowerCase(),
@@ -1234,6 +1345,8 @@ export function openTableSeat(
     seatLabel,
     plateColorName: tableCfg.plateColorName,
     plateColorHex: tableCfg.plateColorHex,
+    tokenNumber: tableCfg.tokenNumber ?? tableCfg.tableNumber,
+    orderType,
     status: 'open',
     openedAt: nowIso,
     openedBy: actorName,
@@ -1271,6 +1384,7 @@ export function sendSeatOrderToKitchen(
     tableNumber: string;
     seatNumber: number;
     lines: CreateKotOrderLineInput[];
+    orderType?: KotOrderType;
     customerNotes?: string;
     actorName: string;
     servantName?: string;
@@ -1291,6 +1405,7 @@ export function sendSeatOrderToKitchen(
     params.seatNumber,
     params.actorName,
     nowIso,
+    params.orderType ?? 'dine_in',
   );
   if (!openedRes.ok || !openedRes.session) {
     return { ok: false, error: openedRes.error, bucket };
@@ -1298,6 +1413,7 @@ export function sendSeatOrderToKitchen(
 
   let nextBucket = openedRes.bucket;
   const seat = openedRes.session;
+  const stockDeductedOnKot = Boolean(bucket.settings.deductStockOnKot);
 
   const nextSeqBefore = nextBucket.kotSeq;
   try {
@@ -1310,9 +1426,12 @@ export function sendSeatOrderToKitchen(
         seatLabel: seat.seatLabel,
         plateColorName: seat.plateColorName,
         plateColorHex: seat.plateColorHex,
+        tokenNumber: seat.tokenNumber,
+        orderType: params.orderType ?? seat.orderType ?? 'dine_in',
         customerNotes: params.customerNotes,
         createdBy: params.actorName,
         servantName: params.servantName ?? params.actorName,
+        stockDeductedOnKot,
         lines: params.lines,
       },
       nowIso,
@@ -1339,12 +1458,14 @@ export function sendSeatOrderToKitchen(
     const rate = dish.rate ?? 60;
     const taxRate = dish.taxRate ?? 5;
     const noteClean = line.note?.trim() || undefined;
+    const modsKey = (line.modifiers ?? []).join('|');
 
     const existingIdx = updatedOrders.findIndex(
       (o) =>
         o.dishId === dish.id &&
         o.rate === rate &&
-        (o.note ?? '') === (noteClean ?? ''),
+        (o.note ?? '') === (noteClean ?? '') &&
+        (o.modifiers ?? []).join('|') === modsKey,
     );
     if (existingIdx >= 0) {
       const prev = updatedOrders[existingIdx];
@@ -1352,6 +1473,7 @@ export function sendSeatOrderToKitchen(
         ...prev,
         qty: prev.qty + line.qty,
         kotNumbers: Array.from(new Set([...prev.kotNumbers, createdTicket.kotNumber])),
+        stockDeductedOnKot: prev.stockDeductedOnKot || stockDeductedOnKot,
       };
     } else {
       updatedOrders.push({
@@ -1363,13 +1485,16 @@ export function sendSeatOrderToKitchen(
         rate,
         taxRate,
         note: noteClean,
+        modifiers: line.modifiers?.filter(Boolean),
         kotNumbers: [createdTicket.kotNumber],
+        stockDeductedOnKot,
       });
     }
   }
 
   const nextSeatSession: KotTableSeatSession = {
     ...seat,
+    orderType: params.orderType ?? seat.orderType ?? 'dine_in',
     status: 'open',
     orders: updatedOrders,
   };
@@ -1411,12 +1536,13 @@ export function buildHeldBillFromSeatOrders(params: {
     unit: 'plate',
     taxRate: ord.taxRate,
     discountPercent: 0,
-    gstMode: 'exclusive',
   }));
 
   const kotList = Array.from(
     new Set(params.seatSession.orders.flatMap((o) => o.kotNumbers)),
   ).join(', ');
+
+  const stockDeductedOnKot = params.seatSession.orders.some((o) => Boolean(o.stockDeductedOnKot));
 
   return {
     id: generateUuid(),
@@ -1436,8 +1562,10 @@ export function buildHeldBillFromSeatOrders(params: {
     billDiscount: { type: 'percent', value: 0 },
     taxEnabled: params.taxEnabled ?? true,
     roundOffEnabled: params.roundOffEnabled ?? true,
+    stockDeductedOnKot,
     note: [
       `Table Seat: ${params.seatSession.seatLabel} (${params.seatSession.plateColorName} plate)`,
+      params.seatSession.tokenNumber ? `Token: ${params.seatSession.tokenNumber}` : '',
       kotList ? `KOTs: ${kotList}` : '',
       params.customerNotes ? `Note: ${params.customerNotes}` : '',
     ]
@@ -1621,5 +1749,852 @@ export function triggerShortcutStartByNumber(
     error: started.error,
     matchedItem: target,
     bucket: started.bucket,
+  };
+}
+
+// =========================================================================
+// ADVISORY SCHEDULER OVERRIDES (SKIP, OVERRIDE, LATER WAITING LIST)
+// =========================================================================
+
+export function skipSchedulerSuggestion(
+  bucket: KotBusinessBucket,
+  suggestionId: string,
+  actorName: string,
+  nowIso: string = new Date().toISOString(),
+): KotBusinessBucket {
+  const skipped = Array.from(new Set([...(bucket.skippedSuggestionIds ?? []), suggestionId]));
+  return {
+    ...bucket,
+    skippedSuggestionIds: skipped,
+    auditLogs: [
+      {
+        id: generateUuid(),
+        timestamp: nowIso,
+        actor: actorName,
+        action: 'scheduler_skipped',
+        detail: `Skipped advisory suggestion ${suggestionId}`,
+      },
+      ...bucket.auditLogs.slice(0, 199),
+    ],
+  };
+}
+
+export function overrideSchedulerSuggestion(
+  bucket: KotBusinessBucket,
+  suggestion: KotBatchSuggestion,
+  actorName: string,
+  manualCookId?: string,
+  nowIso: string = new Date().toISOString(),
+): { ok: boolean; error?: string; bucket: KotBusinessBucket; batch?: KotActiveBatch } {
+  // Remove from skipped/waiting-list overrides and force batch start cleanly if slots or override permitted
+  const itemIds = new Set(suggestion.entries.map((e) => e.ticketItemId));
+  const cleanedBucket: KotBusinessBucket = {
+    ...bucket,
+    skippedSuggestionIds: (bucket.skippedSuggestionIds ?? []).filter((id) => id !== suggestion.id),
+    waitingListItemIds: (bucket.waitingListItemIds ?? []).filter((id) => !itemIds.has(id)),
+  };
+
+  // Bypass priority advisory: if slots available, start via standard startKotBatch; otherwise assign emergency slot with overridden flag
+  const usage = getCooktopSlotUsage(cleanedBucket, suggestion.cooktopId);
+  if (usage.freeSlots >= suggestion.slotsNeeded) {
+    const res = startKotBatch(cleanedBucket, suggestion, actorName, manualCookId, nowIso);
+    if (!res.ok) return res;
+    return {
+      ...res,
+      bucket: {
+        ...res.bucket,
+        activeBatches: res.bucket.activeBatches.map((b) =>
+          b.id === res.batch?.id ? { ...b, overridden: true } : b,
+        ),
+        auditLogs: [
+          {
+            id: generateUuid(),
+            timestamp: nowIso,
+            actor: actorName,
+            action: 'scheduler_override',
+            detail: `Scheduler override started "${suggestion.summaryLabel}"`,
+          },
+          ...res.bucket.auditLogs.slice(0, 199),
+        ],
+      },
+    };
+  }
+
+  // Force override start even when burners are busy (marked overridden: true)
+  const assignedCook = assignBalancedCook(cleanedBucket, suggestion.displayId, manualCookId);
+  const entryMap = new Map(suggestion.entries.map((e) => [e.ticketItemId, e]));
+  const batch: KotActiveBatch = {
+    id: generateUuid(),
+    businessId: cleanedBucket.businessId,
+    cooktopId: suggestion.cooktopId,
+    displayId: suggestion.displayId,
+    cookId: assignedCook?.id,
+    cookName: assignedCook?.name,
+    lockedSlots: suggestion.slotsNeeded,
+    startedAt: nowIso,
+    label: suggestion.summaryLabel,
+    overridden: true,
+    items: suggestion.entries.map((e) => ({
+      ticketId: e.ticketId,
+      kotNumber: e.kotNumber,
+      ticketItemId: e.ticketItemId,
+      dishId: e.dishId,
+      dishName: e.dishName,
+      tableNumber: e.tableNumber,
+      plateColorName: e.plateColorName,
+      plateColorHex: e.plateColorHex,
+      batchQty: e.suggestedQty,
+    })),
+  };
+
+  return {
+    ok: true,
+    batch,
+    bucket: {
+      ...cleanedBucket,
+      tickets: cleanedBucket.tickets.map((t) => ({
+        ...t,
+        items: t.items.map((item) =>
+          entryMap.has(item.id)
+            ? {
+                ...item,
+                status: 'in_progress' as const,
+                assignedCookId: assignedCook?.id,
+                assignedCookName: assignedCook?.name,
+                startedAt: nowIso,
+              }
+            : item,
+        ),
+      })),
+      activeBatches: [batch, ...cleanedBucket.activeBatches],
+      auditLogs: [
+        {
+          id: generateUuid(),
+          timestamp: nowIso,
+          actor: actorName,
+          action: 'scheduler_override',
+          detail: `Force-overrode busy cooktop for "${suggestion.summaryLabel}"`,
+        },
+        ...cleanedBucket.auditLogs.slice(0, 199),
+      ],
+    },
+  };
+}
+
+export function moveKotItemToWaitingList(
+  bucket: KotBusinessBucket,
+  ticketItemId: string,
+  actorName: string,
+  nowIso: string = new Date().toISOString(),
+): KotBusinessBucket {
+  const waitingList = Array.from(new Set([...(bucket.waitingListItemIds ?? []), ticketItemId]));
+  return {
+    ...bucket,
+    waitingListItemIds: waitingList,
+    auditLogs: [
+      {
+        id: generateUuid(),
+        timestamp: nowIso,
+        actor: actorName,
+        action: 'waiting_list_moved',
+        detail: `Moved item ${ticketItemId} to Later Waiting List`,
+      },
+      ...bucket.auditLogs.slice(0, 199),
+    ],
+  };
+}
+
+export function restoreKotItemFromWaitingList(
+  bucket: KotBusinessBucket,
+  ticketItemId: string,
+  actorName: string,
+  nowIso: string = new Date().toISOString(),
+): KotBusinessBucket {
+  return {
+    ...bucket,
+    waitingListItemIds: (bucket.waitingListItemIds ?? []).filter((id) => id !== ticketItemId),
+    skippedSuggestionIds: (bucket.skippedSuggestionIds ?? []).filter(
+      (id) => id !== `sug-${ticketItemId}`,
+    ),
+    auditLogs: [
+      {
+        id: generateUuid(),
+        timestamp: nowIso,
+        actor: actorName,
+        action: 'waiting_list_restored',
+        detail: `Restored item ${ticketItemId} from Later Waiting List`,
+      },
+      ...bucket.auditLogs.slice(0, 199),
+    ],
+  };
+}
+
+// =========================================================================
+// MENU COOK-TIME ONBOARDING & VALIDATION + DEDUCT STOCK ON KOT TOGGLE
+// =========================================================================
+
+const VALID_KOT_CATEGORIES: readonly KotDishCategory[] = [
+  'Starters',
+  'Main',
+  'Side',
+  'Gravy',
+  'Pre-Cooked',
+];
+
+export interface ValidatedDishInput {
+  productId?: string;
+  name: string;
+  shortCode?: string;
+  category?: string;
+  cookTimeSec?: number;
+  prepBufferSec?: number;
+  station?: string;
+  cooktopId?: string;
+  batchUnitsPerSlot?: number;
+  rate?: number;
+  taxRate?: number;
+  printerName?: string;
+}
+
+export function createValidatedDishMaster(
+  input: ValidatedDishInput,
+): { ok: boolean; error?: string; dish?: KotDishMaster } {
+  const name = (input.name || '').trim();
+  if (!name) {
+    return { ok: false, error: 'Dish name is required.' };
+  }
+  if (!input.category || !VALID_KOT_CATEGORIES.includes(input.category as KotDishCategory)) {
+    return {
+      ok: false,
+      error: 'Dish category (Starters, Main, Side, Gravy, Pre-Cooked) is required.',
+    };
+  }
+  const cookTimeSec = Number(input.cookTimeSec);
+  if (!Number.isFinite(cookTimeSec) || cookTimeSec <= 0) {
+    return {
+      ok: false,
+      error: 'Cook time (cook_time_sec > 0) is required for every new menu item.',
+    };
+  }
+  const shortCode = (input.shortCode || name.slice(0, 6)).trim().toUpperCase();
+  const cat = input.category as KotDishCategory;
+  const station = (input.station || (cat === 'Starters' ? 'Starters' : cat === 'Side' ? 'Side' : 'Main')).trim();
+  return {
+    ok: true,
+    dish: {
+      id: generateUuid(),
+      productId: input.productId,
+      name,
+      shortCode,
+      category: cat,
+      rate: Math.max(0, Number(input.rate ?? 60) || 60),
+      taxRate: Math.max(0, Number(input.taxRate ?? 5) || 5),
+      cookTimeSec: Math.round(cookTimeSec),
+      prepBufferSec: Math.max(0, Number(input.prepBufferSec ?? 15) || 15),
+      station,
+      cooktopId: input.cooktopId || (cat === 'Starters' ? 'cooktop-starter' : cat === 'Side' ? 'cooktop-side' : 'cooktop-tawa'),
+      batchUnitsPerSlot: Math.max(1, Number(input.batchUnitsPerSlot ?? 2) || 2),
+      printerName: input.printerName,
+    },
+  };
+}
+
+export function findUnconfiguredMenuDishes(
+  bucket: KotBusinessBucket,
+  catalogProducts: Product[] = [],
+): Product[] {
+  return catalogProducts.filter((prod) => {
+    if (prod.sellable === false) return false;
+    const configured = bucket.dishes.find(
+      (d) =>
+        (d.productId && d.productId === prod.id) ||
+        d.shortCode.toLowerCase() === prod.shortcutCode.toLowerCase() ||
+        d.name.toLowerCase() === prod.name.toLowerCase(),
+    );
+    if (!configured) return true;
+    return !VALID_KOT_CATEGORIES.includes(configured.category) || configured.cookTimeSec <= 0;
+  });
+}
+
+/**
+ * Applies stock deduction for KOT lines ONLY when `bucket.settings.deductStockOnKot === true`
+ * (default OFF — when OFF, final bill save handles stock deduction untouched).
+ */
+export function deductStockForKotLines(params: {
+  bucket: KotBusinessBucket;
+  ticket: KotTicket;
+  items: ManagedProduct[];
+  movements: StockMovement[];
+  actorName: string;
+}): {
+  deducted: boolean;
+  items: ManagedProduct[];
+  movements: StockMovement[];
+} {
+  if (!params.bucket.settings.deductStockOnKot) {
+    return {
+      deducted: false,
+      items: params.items,
+      movements: params.movements,
+    };
+  }
+
+  const cartLines: CartItem[] = [];
+  for (const kotItem of params.ticket.items) {
+    if (kotItem.status === 'cancelled' || kotItem.qty <= 0) continue;
+    const dish = params.bucket.dishes.find((d) => d.id === kotItem.dishId);
+    const matchedProd = params.items.find(
+      (p) =>
+        (dish?.productId && p.id === dish.productId) ||
+        p.shortcutCode.toLowerCase() === kotItem.shortCode.toLowerCase() ||
+        p.name.toLowerCase() === kotItem.dishName.toLowerCase(),
+    );
+    if (!matchedProd) continue;
+    cartLines.push({
+      productId: matchedProd.id,
+      plu: matchedProd.plu,
+      shortcutCode: matchedProd.shortcutCode,
+      sku: matchedProd.sku,
+      barcode: matchedProd.barcode,
+      name: matchedProd.name,
+      shortName: matchedProd.shortName,
+      categoryId: matchedProd.categoryId,
+      qty: kotItem.qty,
+      rate: matchedProd.price,
+      unit: matchedProd.unit,
+      taxRate: matchedProd.taxRate,
+      discountPercent: 0,
+    });
+  }
+
+  if (cartLines.length === 0) {
+    return { deducted: false, items: params.items, movements: params.movements };
+  }
+
+  const syntheticBill: CompletedBill = {
+    id: params.ticket.id,
+    businessId: params.bucket.businessId,
+    invoiceNumber: params.ticket.kotNumber,
+    createdAt: params.ticket.createdAt,
+    customer: {
+      id: `kot-${params.ticket.tableNumber}`,
+      name: params.ticket.tableLabel,
+      phone: '',
+      type: 'Retail',
+    },
+    items: cartLines,
+    summary: {
+      itemCount: cartLines.length,
+      totalQty: cartLines.reduce((s, c) => s + c.qty, 0),
+      subtotal: 0,
+      lineDiscountTotal: 0,
+      billDiscountAmount: 0,
+      taxableTotal: 0,
+      taxTotal: 0,
+      rawGrandTotal: 0,
+      roundOff: 0,
+      grandTotal: 0,
+    },
+    billDiscount: { type: 'percent', value: 0 },
+    taxEnabled: false,
+    paymentMethod: 'Cash',
+    amountTendered: 0,
+    changeDue: 0,
+    note: `KOT stock deduction (${params.ticket.kotNumber})`,
+    modeUsed: 'touch',
+    status: 'Confirmed',
+  };
+
+  const res = confirmInvoiceWithStockAtomic({
+    businessId: params.bucket.businessId,
+    bill: syntheticBill,
+    items: params.items,
+    movements: params.movements,
+    featureFlags: {
+      presetType: 'restaurant',
+      enableRawMaterials: true,
+      enableRecipes: true,
+      enablePortionVariants: true,
+      enableServices: false,
+      allowNegativeStock: true,
+      outOfStockBehavior: 'warn',
+      stockDeductionTrigger: 'bill_save',
+      defaultRecipeMarginType: 'percent',
+      defaultRecipeMarginValue: 30,
+      ocrProvider: 'tesseract',
+      purchasePricingMode: 'margin',
+      voiceGeminiFallbackEnabled: false,
+    },
+    actorName: params.actorName,
+  });
+
+  return {
+    deducted: true,
+    items: res.items,
+    movements: res.movements,
+  };
+}
+
+// =========================================================================
+// HOTEL-GRADE KOT FEATURES: WAIT TIMER, VOID, TRANSFER, MERGE, SPLIT, PRINT
+// =========================================================================
+
+export interface KotWaitTimerState {
+  elapsedSec: number;
+  elapsedMinutes: number;
+  band: KotWaitTimerBand; // green: 0-5m, amber: 5-10m, red: 10m+
+  label: string;
+}
+
+export function getKotWaitTimerState(
+  createdAtIso?: string,
+  nowMs: number = Date.now(),
+): KotWaitTimerState {
+  if (!createdAtIso) {
+    return { elapsedSec: 0, elapsedMinutes: 0, band: 'green', label: '0m' };
+  }
+  const parsedMs = Date.parse(createdAtIso);
+  const elapsedSec = Number.isFinite(parsedMs)
+    ? Math.max(0, Math.floor((nowMs - parsedMs) / 1000))
+    : 0;
+  const elapsedMinutes = Math.floor(elapsedSec / 60);
+  const remSec = elapsedSec % 60;
+  const band: KotWaitTimerBand =
+    elapsedSec < 300 ? 'green' : elapsedSec < 600 ? 'amber' : 'red';
+  return {
+    elapsedSec,
+    elapsedMinutes,
+    band,
+    label: elapsedMinutes > 0 ? `${elapsedMinutes}m ${remSec}s` : `${remSec}s`,
+  };
+}
+
+const VOID_ALLOWED_ROLES: readonly string[] = ['super_admin', 'admin', 'kitchen_master'];
+
+/**
+ * Cancels / voids a whole KOT ticket or a single KOT item after sending,
+ * requires reason & permitted role, releases active cooktop batch slots, and writes audit log.
+ */
+export function voidKotTicketOrItem(
+  bucket: KotBusinessBucket,
+  params: {
+    ticketId: string;
+    itemId?: string;
+    reason: string;
+    actorRole: PlatformRole | KotStaffRole;
+    actorName: string;
+    nowIso?: string;
+  },
+): { ok: boolean; error?: string; bucket: KotBusinessBucket } {
+  const cleanReason = (params.reason || '').trim();
+  if (!VOID_ALLOWED_ROLES.includes(params.actorRole)) {
+    return {
+      ok: false,
+      error: `Role "${params.actorRole}" is not permitted to void KOTs after sending.`,
+      bucket,
+    };
+  }
+  if (!cleanReason) {
+    return { ok: false, error: 'Void reason is required.', bucket };
+  }
+
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const targetTicket = bucket.tickets.find((t) => t.id === params.ticketId);
+  if (!targetTicket) {
+    return { ok: false, error: 'KOT ticket not found.', bucket };
+  }
+
+  const voidedItemIds = new Set<string>();
+  const nextTickets = bucket.tickets.map((t) => {
+    if (t.id !== params.ticketId) return t;
+    const wholeTicket = !params.itemId;
+    const nextItems = t.items.map((item) => {
+      if (wholeTicket || item.id === params.itemId) {
+        if (item.status !== 'cancelled') voidedItemIds.add(item.id);
+        return {
+          ...item,
+          status: 'cancelled' as const,
+          voidReason: cleanReason,
+          voidedBy: params.actorName,
+          voidedAt: nowIso,
+        };
+      }
+      return item;
+    });
+    const allCancelled = nextItems.every((i) => i.status === 'cancelled');
+    return {
+      ...t,
+      voided: wholeTicket || allCancelled,
+      voidReason: wholeTicket || allCancelled ? cleanReason : t.voidReason,
+      voidedBy: wholeTicket || allCancelled ? params.actorName : t.voidedBy,
+      voidedAt: wholeTicket || allCancelled ? nowIso : t.voidedAt,
+      items: nextItems,
+    };
+  });
+
+  // Release any active batch locks containing voided items
+  const nextBatches = bucket.activeBatches.map((b) => {
+    if (b.doneAt) return b;
+    const remainingBatchItems = b.items.filter((i) => !voidedItemIds.has(i.ticketItemId));
+    if (remainingBatchItems.length === 0) {
+      return { ...b, doneAt: nowIso };
+    }
+    return { ...b, items: remainingBatchItems };
+  });
+
+  // Deduct voided items from seat session accumulated orders if present
+  const targetItemsList = targetTicket.items.filter((i) => voidedItemIds.has(i.id));
+  const nextSessions = (bucket.seatSessions ?? []).map((sess) => {
+    if (
+      sess.tableNumber !== targetTicket.tableNumber ||
+      (targetTicket.seatNumber !== undefined && sess.seatNumber !== targetTicket.seatNumber)
+    ) {
+      return sess;
+    }
+    const reducedOrders = sess.orders
+      .map((ord) => {
+        if (!ord.kotNumbers.includes(targetTicket.kotNumber)) return ord;
+        const voidQty = targetItemsList
+          .filter((vi) => vi.dishId === ord.dishId)
+          .reduce((s, vi) => s + vi.qty, 0);
+        if (voidQty <= 0) return ord;
+        return { ...ord, qty: Math.max(0, ord.qty - voidQty) };
+      })
+      .filter((ord) => ord.qty > 0);
+    return { ...sess, orders: reducedOrders };
+  });
+
+  return {
+    ok: true,
+    bucket: {
+      ...bucket,
+      tickets: nextTickets,
+      activeBatches: nextBatches,
+      seatSessions: nextSessions,
+      waitingListItemIds: (bucket.waitingListItemIds ?? []).filter((id) => !voidedItemIds.has(id)),
+      auditLogs: [
+        {
+          id: generateUuid(),
+          timestamp: nowIso,
+          actor: params.actorName,
+          action: 'kot_voided',
+          detail: params.itemId
+            ? `Voided item in ${targetTicket.kotNumber}: ${cleanReason}`
+            : `Voided entire ${targetTicket.kotNumber} (${targetTicket.tableLabel}): ${cleanReason}`,
+        },
+        ...bucket.auditLogs.slice(0, 199),
+      ],
+    },
+  };
+}
+
+export function transferSeatOrders(
+  bucket: KotBusinessBucket,
+  params: {
+    fromTable: string;
+    fromSeat: number;
+    toTable: string;
+    toSeat: number;
+    actorName: string;
+    nowIso?: string;
+  },
+): { ok: boolean; error?: string; bucket: KotBusinessBucket } {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const fromKey = getSeatKey(params.fromTable, params.fromSeat);
+  const toKey = getSeatKey(params.toTable, params.toSeat);
+  if (fromKey === toKey) {
+    return { ok: false, error: 'Source and destination seats are identical.', bucket };
+  }
+
+  const fromSess = (bucket.seatSessions ?? []).find((s) => s.seatKey === fromKey);
+  if (!fromSess || fromSess.status !== 'open') {
+    return { ok: false, error: `Source seat ${params.fromTable}-${params.fromSeat} is not open.`, bucket };
+  }
+  const destOpened = openTableSeat(bucket, params.toTable, params.toSeat, params.actorName, nowIso);
+  if (!destOpened.ok || !destOpened.session) {
+    return { ok: false, error: destOpened.error, bucket };
+  }
+
+  const targetCfg = bucket.tablePlates.find(
+    (t) => t.tableNumber.toLowerCase() === params.toTable.trim().toLowerCase(),
+  )!;
+  const targetSess = destOpened.session;
+  const mergedOrders: KotSeatOrderItem[] = [...targetSess.orders];
+  for (const ord of fromSess.orders) {
+    const idx = mergedOrders.findIndex(
+      (m) => m.dishId === ord.dishId && m.rate === ord.rate && (m.note ?? '') === (ord.note ?? ''),
+    );
+    if (idx >= 0) {
+      mergedOrders[idx] = {
+        ...mergedOrders[idx],
+        qty: mergedOrders[idx].qty + ord.qty,
+        kotNumbers: Array.from(new Set([...mergedOrders[idx].kotNumbers, ...ord.kotNumbers])),
+      };
+    } else {
+      mergedOrders.push(ord);
+    }
+  }
+
+  const nextSessions = (destOpened.bucket.seatSessions ?? [])
+    .filter((s) => s.seatKey !== fromKey)
+    .map((s) => (s.seatKey === toKey ? { ...s, status: 'open' as const, orders: mergedOrders } : s));
+
+  const nextTickets = destOpened.bucket.tickets.map((t) =>
+    t.tableNumber === fromSess.tableNumber && t.seatNumber === fromSess.seatNumber
+      ? {
+          ...t,
+          tableNumber: targetCfg.tableNumber,
+          seatNumber: params.toSeat,
+          seatLabel: `${targetCfg.tableNumber}-${params.toSeat}`,
+          tableLabel: `${targetCfg.tableLabel} (${targetCfg.tableNumber}-${params.toSeat})`,
+          plateColorName: targetCfg.plateColorName,
+          plateColorHex: targetCfg.plateColorHex,
+          tokenNumber: targetCfg.tokenNumber ?? targetCfg.tableNumber,
+        }
+      : t,
+  );
+
+  return {
+    ok: true,
+    bucket: {
+      ...destOpened.bucket,
+      seatSessions: nextSessions,
+      tickets: nextTickets,
+      auditLogs: [
+        {
+          id: generateUuid(),
+          timestamp: nowIso,
+          actor: params.actorName,
+          action: 'seat_transferred',
+          detail: `Transferred ${fromSess.seatLabel} -> ${targetSess.seatLabel} (${targetCfg.plateColorName} plate)`,
+        },
+        ...destOpened.bucket.auditLogs.slice(0, 199),
+      ],
+    },
+  };
+}
+
+export function mergeSeatOrders(
+  bucket: KotBusinessBucket,
+  params: {
+    sources: { tableNumber: string; seatNumber: number }[];
+    toTable: string;
+    toSeat: number;
+    actorName: string;
+    nowIso?: string;
+  },
+): { ok: boolean; error?: string; bucket: KotBusinessBucket } {
+  let working = bucket;
+  for (const src of params.sources) {
+    if (
+      src.tableNumber.toUpperCase() === params.toTable.toUpperCase() &&
+      src.seatNumber === params.toSeat
+    ) {
+      continue;
+    }
+    const res = transferSeatOrders(working, {
+      fromTable: src.tableNumber,
+      fromSeat: src.seatNumber,
+      toTable: params.toTable,
+      toSeat: params.toSeat,
+      actorName: params.actorName,
+      nowIso: params.nowIso,
+    });
+    if (res.ok) working = res.bucket;
+  }
+  return { ok: true, bucket: working };
+}
+
+export function closeTableAllSeatsToCashierHold(
+  bucket: KotBusinessBucket,
+  params: {
+    tableNumber: string;
+    splitMode: 'per_seat' | 'combined_table';
+    actorName: string;
+    taxEnabled?: boolean;
+    roundOffEnabled?: boolean;
+    nowIso?: string;
+  },
+): { ok: boolean; error?: string; bucket: KotBusinessBucket; heldBills: HeldBill[] } {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const matchingSeats = (bucket.seatSessions ?? []).filter(
+    (s) =>
+      s.tableNumber.toLowerCase() === params.tableNumber.trim().toLowerCase() &&
+      s.status === 'open' &&
+      s.orders.length > 0,
+  );
+  if (matchingSeats.length === 0) {
+    return {
+      ok: false,
+      error: `No open orders on ${params.tableNumber} to send to Cashier Hold Line.`,
+      bucket,
+      heldBills: [],
+    };
+  }
+
+  if (params.splitMode === 'per_seat') {
+    let working = bucket;
+    const heldBills: HeldBill[] = [];
+    for (const s of matchingSeats) {
+      const res = closeTableSeatToCashierHold(working, {
+        tableNumber: s.tableNumber,
+        seatNumber: s.seatNumber,
+        actorName: params.actorName,
+        taxEnabled: params.taxEnabled,
+        roundOffEnabled: params.roundOffEnabled,
+        nowIso,
+      });
+      if (res.ok && res.heldBill) {
+        working = res.bucket;
+        heldBills.push(res.heldBill);
+      }
+    }
+    return { ok: true, bucket: working, heldBills };
+  }
+
+  // Combined table bill
+  const mergedOrders: KotSeatOrderItem[] = [];
+  for (const sess of matchingSeats) {
+    for (const ord of sess.orders) {
+      const idx = mergedOrders.findIndex(
+        (m) => m.dishId === ord.dishId && m.rate === ord.rate && (m.note ?? '') === (ord.note ?? ''),
+      );
+      if (idx >= 0) {
+        mergedOrders[idx] = {
+          ...mergedOrders[idx],
+          qty: mergedOrders[idx].qty + ord.qty,
+          kotNumbers: Array.from(new Set([...mergedOrders[idx].kotNumbers, ...ord.kotNumbers])),
+        };
+      } else {
+        mergedOrders.push({ ...ord });
+      }
+    }
+  }
+  const combinedSession: KotTableSeatSession = {
+    ...matchingSeats[0],
+    seatLabel: `${matchingSeats[0].tableNumber}-ALL`,
+    orders: mergedOrders,
+  };
+  const heldBill = buildHeldBillFromSeatOrders({
+    businessId: bucket.businessId,
+    seatSession: combinedSession,
+    taxEnabled: params.taxEnabled,
+    roundOffEnabled: params.roundOffEnabled,
+  });
+  const closedKeys = new Set(matchingSeats.map((s) => s.seatKey));
+  return {
+    ok: true,
+    heldBills: [heldBill],
+    bucket: {
+      ...bucket,
+      seatSessions: (bucket.seatSessions ?? []).filter((s) => !closedKeys.has(s.seatKey)),
+      auditLogs: [
+        {
+          id: generateUuid(),
+          timestamp: nowIso,
+          actor: params.actorName,
+          action: 'seat_closed_to_cashier',
+          detail: `Closed combined table ${matchingSeats[0].tableLabel} (${matchingSeats.length} seats) -> Cashier Hold Line`,
+        },
+        ...bucket.auditLogs.slice(0, 199),
+      ],
+    },
+  };
+}
+
+export function toggleSeatBillRequest(
+  bucket: KotBusinessBucket,
+  params: {
+    tableNumber: string;
+    seatNumber: number;
+    requested: boolean;
+    actorName: string;
+    nowIso?: string;
+  },
+): KotBusinessBucket {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const key = getSeatKey(params.tableNumber, params.seatNumber);
+  return {
+    ...bucket,
+    seatSessions: (bucket.seatSessions ?? []).map((s) =>
+      s.seatKey === key
+        ? {
+            ...s,
+            billRequested: params.requested,
+            billRequestedAt: params.requested ? nowIso : undefined,
+          }
+        : s,
+    ),
+    auditLogs: [
+      {
+        id: generateUuid(),
+        timestamp: nowIso,
+        actor: params.actorName,
+        action: 'bill_requested',
+        detail: `${params.tableNumber}-${params.seatNumber} ${params.requested ? 'requested bill' : 'cleared bill request'}`,
+      },
+      ...bucket.auditLogs.slice(0, 199),
+    ],
+  };
+}
+
+export interface KotPrinterRouteChunk {
+  printerName: string;
+  ticketNumber: string;
+  items: KotTicketItem[];
+  text: string;
+}
+
+export function getPrinterRoutingForTicket(
+  ticket: KotTicket,
+  bucket: KotBusinessBucket,
+): KotPrinterRouteChunk[] {
+  const byPrinter = new Map<string, KotTicketItem[]>();
+  const printers = bucket.settings.stationPrinters ?? {};
+  for (const item of ticket.items) {
+    if (item.status === 'cancelled') continue;
+    const printer =
+      item.printerName ||
+      printers[item.category] ||
+      printers[item.station] ||
+      bucket.settings.defaultKitchenPrinter ||
+      'Main Kitchen Printer';
+    const list = byPrinter.get(printer) ?? [];
+    list.push(item);
+    byPrinter.set(printer, list);
+  }
+
+  return Array.from(byPrinter.entries()).map(([printerName, items]) => ({
+    printerName,
+    ticketNumber: ticket.kotNumber,
+    items,
+    text: formatSortedPaperKot({ ...ticket, items }).text,
+  }));
+}
+
+export function markKotTicketReprinted(
+  bucket: KotBusinessBucket,
+  ticketId: string,
+  actorName: string,
+  nowIso: string = new Date().toISOString(),
+): KotBusinessBucket {
+  const target = bucket.tickets.find((t) => t.id === ticketId);
+  if (!target) return bucket;
+  const nextCount = (target.reprintCount ?? 0) + 1;
+  return {
+    ...bucket,
+    tickets: bucket.tickets.map((t) =>
+      t.id === ticketId ? { ...t, reprintCount: nextCount } : t,
+    ),
+    auditLogs: [
+      {
+        id: generateUuid(),
+        timestamp: nowIso,
+        actor: actorName,
+        action: 'kot_reprinted',
+        detail: `Reprinted ${target.kotNumber} (#${nextCount})`,
+      },
+      ...bucket.auditLogs.slice(0, 199),
+    ],
   };
 }

@@ -1,6 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowRightLeft,
+  Bell,
   CheckCircle2,
+  Clock,
   CornerDownLeft,
   Delete,
   LogOut,
@@ -10,24 +14,30 @@ import {
   Send,
   Trash2,
   UtensilsCrossed,
+  X,
 } from 'lucide-react';
-import { Product } from '../../types/billing';
+import { HeldBill, Product } from '../../types/billing';
 import {
   KotBusinessBucket,
   KotDishCategory,
   KotDishMaster,
   KotLocalStaffAccount,
+  KotOrderType,
+  KotTicket,
 } from '../../types/kot';
 import { formatCurrency } from '../../utils/billing';
 import {
+  closeTableAllSeatsToCashierHold,
   closeTableSeatToCashierHold,
   getEffectiveDishesWithRates,
+  getKotWaitTimerState,
   getSeatKey,
   getTableSeatSlots,
   openTableSeat,
   sendSeatOrderToKitchen,
+  toggleSeatBillRequest,
+  transferSeatOrders,
 } from '../../utils/kotScheduler';
-import { HeldBill } from '../../types/billing';
 
 interface TableServantViewProps {
   businessName: string;
@@ -38,6 +48,7 @@ interface TableServantViewProps {
   writable: boolean;
   readOnlyReason?: string;
   onUpdateBucket: (next: KotBusinessBucket) => void;
+  onKotCreatedForStock?: (ticket: KotTicket, updatedBucket: KotBusinessBucket) => void;
   onSendSeatToCashierHold: (heldBill: HeldBill, closedSeatLabel: string) => void;
   onSignOut: () => void;
   onNotify?: (msg: string) => void;
@@ -52,6 +63,15 @@ const ALL_CATEGORIES: ('All' | KotDishCategory)[] = [
   'Pre-Cooked',
 ];
 
+const QUICK_MODIFIERS = ['Less spicy', 'No onion', 'Extra crisp', 'No sugar'];
+
+interface DraftOrderLine {
+  dishId: string;
+  qty: number;
+  note: string;
+  modifiers: string[];
+}
+
 export const TableServantView: React.FC<TableServantViewProps> = ({
   businessName,
   isWithGst,
@@ -61,6 +81,7 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
   writable,
   readOnlyReason,
   onUpdateBucket,
+  onKotCreatedForStock,
   onSendSeatToCashierHold,
   onSignOut,
   onNotify,
@@ -74,16 +95,36 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
     () => bucket.tablePlates[0]?.tableNumber ?? 'T1',
   );
   const [selectedSeatNum, setSelectedSeatNum] = useState<number>(1);
+  const [orderType, setOrderType] = useState<KotOrderType>('dine_in');
   const [selectedCategory, setSelectedCategory] = useState<'All' | KotDishCategory>('All');
   const [customerNotes, setCustomerNotes] = useState<string>('');
-  const [draftLines, setDraftLines] = useState<{ dishId: string; qty: number; note: string }[]>([]);
+  const [draftLines, setDraftLines] = useState<DraftOrderLine[]>([]);
   const [statusAlert, setStatusAlert] = useState<string | null>(null);
 
-  // Numeric/Machine mode local state (PLU/shortCode -> Qty)
+  // Close warning confirmation dialog state (Seat OR Combined Table Split)
+  const [closeConfirmMode, setCloseConfirmMode] = useState<
+    null | { kind: 'seat' } | { kind: 'table_split' | 'table_combined' }
+  >(null);
+
+  // Transfer seat modal state
+  const [transferModalOpen, setTransferModalOpen] = useState(false);
+  const [transferTargetTable, setTransferTargetTable] = useState<string>(
+    () => bucket.tablePlates[1]?.tableNumber ?? bucket.tablePlates[0]?.tableNumber ?? 'T1',
+  );
+  const [transferTargetSeat, setTransferTargetSeat] = useState<number>(1);
+
+  // Numeric/Machine mode local state
   const [machineStage, setMachineStage] = useState<'CODE' | 'QTY'>('CODE');
   const [machineCodeInput, setMachineCodeInput] = useState<string>('');
   const [machineQtyInput, setMachineQtyInput] = useState<string>('');
   const [machineSelectedDish, setMachineSelectedDish] = useState<KotDishMaster | null>(null);
+
+  // Live timer refresh (10s)
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 10000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const selectedTable = useMemo(
     () =>
@@ -106,6 +147,22 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
     [bucket.seatSessions, activeSeatKey],
   );
 
+  const openSeatsOnSelectedTable = useMemo(
+    () =>
+      (bucket.seatSessions ?? []).filter(
+        (s) => s.tableNumber === selectedTable?.tableNumber && s.status === 'open',
+      ),
+    [bucket.seatSessions, selectedTable?.tableNumber],
+  );
+
+  const seatWaitTimer = useMemo(
+    () =>
+      activeSeatSession?.openedAt
+        ? getKotWaitTimerState(activeSeatSession.openedAt, nowMs)
+        : null,
+    [activeSeatSession?.openedAt, nowMs],
+  );
+
   const filteredDishes = useMemo(
     () =>
       selectedCategory === 'All'
@@ -123,8 +180,21 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
         return prev.map((l, i) => (i === idx ? { ...l, qty: nextQty } : l));
       }
       if (qtyDelta <= 0) return prev;
-      return [...prev, { dishId: dish.id, qty: qtyDelta, note: '' }];
+      return [...prev, { dishId: dish.id, qty: qtyDelta, note: '', modifiers: [] }];
     });
+  };
+
+  const toggleDraftModifier = (dishId: string, mod: string) => {
+    setDraftLines((prev) =>
+      prev.map((l) => {
+        if (l.dishId !== dishId) return l;
+        const exists = l.modifiers.includes(mod);
+        return {
+          ...l,
+          modifiers: exists ? l.modifiers.filter((m) => m !== mod) : [...l.modifiers, mod],
+        };
+      }),
+    );
   };
 
   const draftTotal = useMemo(() => {
@@ -141,7 +211,14 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
 
   const handleOpenSeatNow = () => {
     if (!selectedTable || !writable) return;
-    const res = openTableSeat(bucket, selectedTable.tableNumber, selectedSeatNum, account.name);
+    const res = openTableSeat(
+      bucket,
+      selectedTable.tableNumber,
+      selectedSeatNum,
+      account.name,
+      new Date().toISOString(),
+      orderType,
+    );
     if (!res.ok) {
       setStatusAlert(res.error || 'Could not open seat.');
       return;
@@ -164,46 +241,93 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
       tableNumber: selectedTable.tableNumber,
       seatNumber: selectedSeatNum,
       lines: draftLines,
+      orderType,
       customerNotes,
       actorName: account.name,
       servantName: account.name,
       catalogProducts,
     });
-    if (!res.ok) {
+    if (!res.ok || !res.ticket) {
       setStatusAlert(res.error || 'Failed to send KOT.');
       return;
     }
     setStatusAlert(null);
     onUpdateBucket(res.bucket);
+    onKotCreatedForStock?.(res.ticket, res.bucket);
     setDraftLines([]);
     setCustomerNotes('');
     onNotify?.(
-      `Sent ${res.ticket?.kotNumber} for ${selectedTable.tableNumber}-${selectedSeatNum} (${selectedTable.plateColorName} plate) to Kitchen`,
+      `Sent ${res.ticket.kotNumber} for ${selectedTable.tableNumber}-${selectedSeatNum} (${selectedTable.plateColorName} plate) to Kitchen`,
     );
   };
 
-  const handleCloseSeatAndSendToCashier = () => {
-    if (!writable) {
-      setStatusAlert(readOnlyReason || 'Restaurant KOT is currently read-only.');
+  const handleConfirmCloseAction = () => {
+    if (!writable || !selectedTable || !closeConfirmMode) return;
+    if (closeConfirmMode.kind === 'seat') {
+      const res = closeTableSeatToCashierHold(bucket, {
+        tableNumber: selectedTable.tableNumber,
+        seatNumber: selectedSeatNum,
+        actorName: account.name,
+      });
+      if (!res.ok || !res.heldBill || !res.closedSeatLabel) {
+        setStatusAlert(res.error || 'Unable to close seat.');
+        setCloseConfirmMode(null);
+        return;
+      }
+      setStatusAlert(null);
+      onUpdateBucket(res.bucket);
+      onSendSeatToCashierHold(res.heldBill, res.closedSeatLabel);
+      setCloseConfirmMode(null);
+      setDraftLines([]);
+      onNotify?.(`Closed ${res.closedSeatLabel} & pushed bill to Cashier Hold Line`);
       return;
     }
-    if (!selectedTable) return;
-    const res = closeTableSeatToCashierHold(bucket, {
+
+    const splitMode =
+      closeConfirmMode.kind === 'table_split' ? 'per_seat' : 'combined_table';
+    const res = closeTableAllSeatsToCashierHold(bucket, {
       tableNumber: selectedTable.tableNumber,
-      seatNumber: selectedSeatNum,
+      splitMode,
       actorName: account.name,
     });
-    if (!res.ok || !res.heldBill || !res.closedSeatLabel) {
-      setStatusAlert(res.error || 'Unable to close seat.');
+    if (!res.ok || res.heldBills.length === 0) {
+      setStatusAlert(res.error || 'Unable to close table.');
+      setCloseConfirmMode(null);
       return;
     }
     setStatusAlert(null);
     onUpdateBucket(res.bucket);
-    onSendSeatToCashierHold(res.heldBill, res.closedSeatLabel);
-    onNotify?.(`Closed ${res.closedSeatLabel} — sent complete order to Cashier Hold Line`);
+    for (const hb of res.heldBills) {
+      onSendSeatToCashierHold(hb, hb.label);
+    }
+    setCloseConfirmMode(null);
+    setDraftLines([]);
+    onNotify?.(
+      `Closed ${selectedTable.tableLabel} (${res.heldBills.length} Hold Bill(s) sent to Cashier)`,
+    );
   };
 
-  // Numeric/Machine mode keypad handlers
+  const handleTransferSeat = () => {
+    if (!writable || !selectedTable) return;
+    const res = transferSeatOrders(bucket, {
+      fromTable: selectedTable.tableNumber,
+      fromSeat: selectedSeatNum,
+      toTable: transferTargetTable,
+      toSeat: transferTargetSeat,
+      actorName: account.name,
+    });
+    if (!res.ok) {
+      setStatusAlert(res.error || 'Seat transfer failed.');
+      return;
+    }
+    setStatusAlert(null);
+    onUpdateBucket(res.bucket);
+    setSelectedTableNum(transferTargetTable);
+    setSelectedSeatNum(transferTargetSeat);
+    setTransferModalOpen(false);
+    onNotify?.(`Transferred to ${transferTargetTable}-${transferTargetSeat}`);
+  };
+
   const handleNumericDigit = (digit: string) => {
     if (machineStage === 'CODE') {
       setMachineCodeInput((prev) => `${prev}${digit}`.slice(0, 6));
@@ -240,12 +364,19 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
     }
   };
 
+  const timerTone =
+    seatWaitTimer?.band === 'red'
+      ? 'bg-rose-100 border-rose-300 text-rose-800'
+      : seatWaitTimer?.band === 'amber'
+        ? 'bg-amber-100 border-amber-300 text-amber-900'
+        : 'bg-emerald-100 border-emerald-300 text-emerald-800';
+
   return (
     <div
       data-testid="table-servant-view"
       className="h-[100dvh] h-dvh overflow-hidden flex flex-col bg-[#F6F7F9] text-slate-900"
     >
-      {/* Clean Dedicated Servant Header (No Billing / Payment / Admin Links) */}
+      {/* Header */}
       <header className="shrink-0 bg-white border-b border-slate-200 px-3 sm:px-5 min-h-12 py-1.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <div className="w-8 h-8 rounded-lg bg-orange-600 text-white flex items-center justify-center shrink-0">
@@ -269,17 +400,44 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          data-testid="servant-signout-btn"
-          onClick={onSignOut}
-          aria-label="Sign out"
-          title="Sign out"
-          className="shrink-0 h-8 px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-        >
-          <LogOut className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden sm:inline">Sign out</span>
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {/* Order Type Selector: Dine-in | Parcel | Delivery */}
+          <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5">
+            {(
+              [
+                { id: 'dine_in', label: 'Dine-in' },
+                { id: 'parcel', label: 'Parcel' },
+                { id: 'delivery', label: 'Delivery' },
+              ] as { id: KotOrderType; label: string }[]
+            ).map((ot) => (
+              <button
+                key={ot.id}
+                type="button"
+                data-testid={`servant-ordertype-${ot.id}`}
+                onClick={() => setOrderType(ot.id)}
+                className={`h-7 px-2 rounded-md text-[11px] font-bold cursor-pointer ${
+                  orderType === ot.id
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {ot.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            data-testid="servant-signout-btn"
+            onClick={onSignOut}
+            aria-label="Sign out"
+            title="Sign out"
+            className="shrink-0 h-8 px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+          >
+            <LogOut className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden sm:inline">Sign out</span>
+          </button>
+        </div>
       </header>
 
       {statusAlert && (
@@ -299,21 +457,22 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
         </div>
       )}
 
-      {/* Main Split Body */}
+      {/* Main Layout */}
       <div className="flex-1 min-h-0 max-w-[1600px] w-full mx-auto p-2 sm:p-3 grid grid-cols-1 lg:grid-cols-12 gap-2.5 overflow-hidden">
-        {/* Left: Table/Seat Bar + Menu Items (Touch OR Numeric) */}
+        {/* Left: Table + Seat Selector at top + Menu (Touch or Numeric) */}
         <div className="lg:col-span-8 min-h-0 flex flex-col gap-2 overflow-hidden">
-          {/* Table + Per-Seat Slots Strip */}
           <div className="shrink-0 bg-white border border-slate-200 rounded-xl p-2.5 space-y-2">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mr-1">
-                Tables:
-              </span>
               {bucket.tablePlates.map((t) => {
                 const active = t.tableNumber === selectedTable?.tableNumber;
-                const openSeatsCount = (bucket.seatSessions ?? []).filter(
+                const openSeats = (bucket.seatSessions ?? []).filter(
                   (s) => s.tableNumber === t.tableNumber && s.status === 'open',
-                ).length;
+                );
+                const oldestOpen = openSeats.reduce<string | undefined>((earliest, s) => {
+                  if (!s.openedAt) return earliest;
+                  return !earliest || s.openedAt < earliest ? s.openedAt : earliest;
+                }, undefined);
+                const tblTimer = oldestOpen ? getKotWaitTimerState(oldestOpen, nowMs) : null;
                 return (
                   <button
                     key={t.tableNumber}
@@ -334,9 +493,21 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
                       style={{ backgroundColor: t.plateColorHex }}
                     />
                     <span>{t.tableLabel}</span>
-                    {openSeatsCount > 0 && (
-                      <span className="px-1 py-0.2 rounded bg-emerald-600 text-white text-[10px]">
-                        {openSeatsCount} open
+                    {t.tokenNumber && (
+                      <span className="font-mono text-[10px] opacity-75">#{t.tokenNumber}</span>
+                    )}
+                    {openSeats.length > 0 && tblTimer && (
+                      <span
+                        data-testid={`table-timer-dot-${t.tableNumber}`}
+                        className={`px-1 rounded text-[9.5px] font-mono font-extrabold ${
+                          tblTimer.band === 'red'
+                            ? 'bg-rose-600 text-white'
+                            : tblTimer.band === 'amber'
+                              ? 'bg-amber-500 text-slate-950'
+                              : 'bg-emerald-600 text-white'
+                        }`}
+                      >
+                        {openSeats.length}·{tblTimer.elapsedMinutes}m
                       </span>
                     )}
                   </button>
@@ -344,12 +515,11 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
               })}
             </div>
 
-            {/* Per-Seat Slots (1..N) */}
             {selectedTable && (
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-100">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-[11px] font-bold text-slate-600 mr-1">
-                    Seats ({selectedTable.plateColorName} Plate):
+                    {selectedTable.plateColorName} · {selectedTable.tokenNumber || selectedTable.tableNumber}:
                   </span>
                   {seatSlots.map((slot) => {
                     const sess = (bucket.seatSessions ?? []).find(
@@ -371,13 +541,14 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
                               : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                         }`}
                       >
-                        {slot.seatLabel} {isOpen ? '● Open' : ''}
+                        {slot.seatLabel}
+                        {sess?.billRequested ? ' 🔔' : isOpen ? ' ●' : ''}
                       </button>
                     );
                   })}
                 </div>
 
-                {activeSeatSession?.status !== 'open' && (
+                {activeSeatSession?.status !== 'open' ? (
                   <button
                     type="button"
                     disabled={!writable}
@@ -387,12 +558,45 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
                   >
                     Open {selectedTable.tableNumber}-{selectedSeatNum}
                   </button>
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!writable}
+                      onClick={() => setTransferModalOpen(true)}
+                      className="h-7 px-2 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      <ArrowRightLeft className="w-3 h-3" />
+                      <span>Transfer</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!writable}
+                      onClick={() =>
+                        onUpdateBucket(
+                          toggleSeatBillRequest(bucket, {
+                            tableNumber: selectedTable.tableNumber,
+                            seatNumber: selectedSeatNum,
+                            requested: !activeSeatSession.billRequested,
+                            actorName: account.name,
+                          }),
+                        )
+                      }
+                      className={`h-7 px-2 rounded-md border text-[11px] font-semibold flex items-center gap-1 cursor-pointer ${
+                        activeSeatSession.billRequested
+                          ? 'bg-amber-100 border-amber-400 text-amber-950'
+                          : 'bg-white border-slate-300 text-slate-700'
+                      }`}
+                    >
+                      <Bell className="w-3 h-3" />
+                      <span>{activeSeatSession.billRequested ? 'Bill Requested' : 'Request Bill'}</span>
+                    </button>
+                  </div>
                 )}
               </div>
             )}
           </div>
 
-          {/* TOUCH MODE MENU */}
           {account.servantBillingStyle === 'touch' ? (
             <div className="flex-1 min-h-0 bg-white border border-slate-200 rounded-xl p-2.5 flex flex-col gap-2 overflow-hidden">
               <div className="shrink-0 flex flex-wrap items-center gap-1.5">
@@ -449,7 +653,6 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
               </div>
             </div>
           ) : (
-            /* NUMERIC / MACHINE MODE MENU + KEYPAD */
             <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-12 gap-2.5 overflow-hidden">
               <div className="xl:col-span-6 min-h-0 flex flex-col gap-2 overflow-y-auto ks-scroll-y">
                 <div className="bg-slate-900 text-white rounded-xl p-3 border border-slate-800 space-y-1.5 shrink-0">
@@ -463,7 +666,7 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
                     <span className="text-xs text-slate-300 truncate">
                       {machineStage === 'QTY' && machineSelectedDish
                         ? `${machineSelectedDish.name} (${formatCurrency(machineSelectedDish.rate ?? 0)})`
-                        : 'Type dish index # (e.g. 1..7) then ENTER'}
+                        : 'Type dish index # then ENTER'}
                     </span>
                     <span
                       data-testid="servant-numeric-display"
@@ -569,43 +772,40 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
           )}
         </div>
 
-        {/* Right: Current Seat Order & "Send to Kitchen" + Close Seat to Cashier */}
+        {/* Right: Running Bill + Streamlined Draft List (NO redundant qty column) */}
         <aside className="lg:col-span-4 min-h-0 bg-white border border-slate-200 rounded-xl flex flex-col overflow-hidden">
           <div className="shrink-0 px-3.5 py-2.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <div className="text-xs font-extrabold text-slate-900 truncate">
-                Seat {selectedTable?.tableNumber}-{selectedSeatNum} ·{' '}
-                {selectedTable?.plateColorName} Plate
+              <div className="text-xs font-extrabold text-slate-900 truncate flex items-center gap-1.5">
+                <span>
+                  {selectedTable?.tableNumber}-{selectedSeatNum} · {selectedTable?.plateColorName}
+                </span>
+                {seatWaitTimer && (
+                  <span
+                    data-testid="servant-seat-wait-timer"
+                    className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] font-mono font-bold ${timerTone}`}
+                  >
+                    <Clock className="w-2.5 h-2.5" />
+                    {seatWaitTimer.label}
+                  </span>
+                )}
               </div>
               <div className="text-[11px] text-slate-500">
-                Status:{' '}
-                <strong
-                  className={
-                    activeSeatSession?.status === 'open' ? 'text-emerald-700' : 'text-slate-600'
-                  }
-                >
-                  {activeSeatSession?.status === 'open'
-                    ? `Open (${activeSeatSession.orders.length} item(s) sent)`
-                    : 'Idle — sends auto-open'}
-                </strong>
+                {activeSeatSession?.status === 'open'
+                  ? `Running Bill: ${formatCurrency(runningSeatTotal)}`
+                  : 'Seat Idle'}
               </div>
             </div>
-            {activeSeatSession?.status === 'open' && (
-              <span className="font-mono text-xs font-extrabold text-emerald-700">
-                {formatCurrency(runningSeatTotal)}
-              </span>
-            )}
           </div>
 
           <div className="flex-1 min-h-0 overflow-y-auto ks-scroll-y p-3 space-y-3">
-            {/* Previously Sent Orders for this Seat (Reorders stay attached here!) */}
             {activeSeatSession && activeSeatSession.orders.length > 0 && (
               <div
                 data-testid="servant-running-seat-orders"
                 className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-2.5 space-y-1.5"
               >
                 <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-900">
-                  Already Sent to Kitchen (Seat {activeSeatSession.seatLabel})
+                  Sent to Kitchen (Running Bill · {activeSeatSession.seatLabel})
                 </div>
                 {activeSeatSession.orders.map((ord, idx) => (
                   <div
@@ -613,10 +813,12 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
                     className="flex items-center justify-between gap-2 text-xs"
                   >
                     <span className="text-slate-800 truncate">
-                      <strong>{ord.qty}×</strong> {ord.name}{' '}
-                      <span className="font-mono text-[10px] text-slate-500">
-                        ({ord.kotNumbers.join(', ')})
-                      </span>
+                      <strong>{ord.qty}×</strong> {ord.name}
+                      {ord.modifiers && ord.modifiers.length > 0 && (
+                        <span className="text-[10px] text-amber-800 ml-1">
+                          [{ord.modifiers.join(', ')}]
+                        </span>
+                      )}
                     </span>
                     <span className="font-mono font-bold text-slate-900 shrink-0">
                       {formatCurrency(ord.rate * ord.qty)}
@@ -626,10 +828,9 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
               </div>
             )}
 
-            {/* New Batch Draft */}
             <div className="space-y-1.5">
               <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                Current Batch Draft ({draftLines.length})
+                Next Batch Draft ({draftLines.length})
               </div>
               {draftLines.length === 0 ? (
                 <p className="text-xs text-slate-400 py-4 text-center border border-dashed border-slate-200 rounded-lg">
@@ -641,42 +842,77 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
                     const dish = dishes.find((d) => d.id === line.dishId);
                     if (!dish) return null;
                     return (
-                      <div
-                        key={line.dishId}
-                        className="px-2.5 py-2 flex items-center justify-between gap-2 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <div className="font-semibold text-slate-900 truncate">{dish.name}</div>
-                          <div className="font-mono text-[11px] text-slate-500">
-                            {formatCurrency(dish.rate ?? 0)} × {line.qty}
+                      <div key={line.dishId} className="p-2.5 space-y-1.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-slate-900 truncate">{dish.name}</div>
+                            <div className="font-mono text-[11px] text-blue-700 font-bold">
+                              {formatCurrency((dish.rate ?? 0) * line.qty)}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => addDishToDraft(dish, -1)}
+                              className="w-6 h-6 rounded border border-slate-200 flex items-center justify-center cursor-pointer"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                            <span className="font-mono font-bold w-6 text-center">{line.qty}</span>
+                            <button
+                              type="button"
+                              onClick={() => addDishToDraft(dish, 1)}
+                              className="w-6 h-6 rounded border border-slate-200 flex items-center justify-center cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDraftLines((prev) =>
+                                  prev.filter((l) => l.dishId !== line.dishId),
+                                )
+                              }
+                              aria-label={`Remove ${dish.name}`}
+                              className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
                           </div>
                         </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => addDishToDraft(dish, -1)}
-                            className="w-6 h-6 rounded border border-slate-200 flex items-center justify-center cursor-pointer"
-                          >
-                            <Minus className="w-3 h-3" />
-                          </button>
-                          <span className="font-mono font-bold w-6 text-center">{line.qty}</span>
-                          <button
-                            type="button"
-                            onClick={() => addDishToDraft(dish, 1)}
-                            className="w-6 h-6 rounded border border-slate-200 flex items-center justify-center cursor-pointer"
-                          >
-                            <Plus className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDraftLines((prev) => prev.filter((l) => l.dishId !== line.dishId))
+
+                        {/* Per-item Modifiers & Special Note */}
+                        <div className="flex flex-wrap items-center gap-1">
+                          {QUICK_MODIFIERS.map((mod) => {
+                            const active = line.modifiers.includes(mod);
+                            return (
+                              <button
+                                key={mod}
+                                type="button"
+                                onClick={() => toggleDraftModifier(dish.id, mod)}
+                                className={`px-1.5 py-0.5 rounded text-[10px] border cursor-pointer ${
+                                  active
+                                    ? 'bg-amber-600 border-amber-600 text-white font-bold'
+                                    : 'bg-slate-50 border-slate-200 text-slate-600'
+                                }`}
+                              >
+                                {mod}
+                              </button>
+                            );
+                          })}
+                          <input
+                            type="text"
+                            value={line.note}
+                            onChange={(e) =>
+                              setDraftLines((prev) =>
+                                prev.map((l) =>
+                                  l.dishId === dish.id ? { ...l, note: e.target.value } : l,
+                                ),
+                              )
                             }
-                            aria-label={`Remove ${dish.name}`}
-                            className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                            placeholder="Item note..."
+                            className="h-6 flex-1 min-w-[90px] px-1.5 rounded border border-slate-200 text-[11px]"
+                          />
                         </div>
                       </div>
                     );
@@ -687,19 +923,18 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
 
             <div>
               <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                Kitchen / Customer Notes
+                Kitchen / Table Notes
               </label>
               <input
                 type="text"
                 value={customerNotes}
                 onChange={(e) => setCustomerNotes(e.target.value)}
-                placeholder="e.g. Less spice, Crispy, No onion..."
+                placeholder="Order note..."
                 className="w-full h-8 px-2.5 rounded-lg border border-slate-300 text-xs"
               />
             </div>
           </div>
 
-          {/* Primary Actions: Send to Kitchen + Close Seat to Cashier Hold Line */}
           <div className="shrink-0 p-3 border-t border-slate-200 bg-slate-50 space-y-2">
             <div className="flex items-center justify-between text-xs font-bold text-slate-700">
               <span>Batch Est. Total</span>
@@ -717,19 +952,153 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
               <span>Send to Kitchen</span>
             </button>
 
-            <button
-              type="button"
-              disabled={!writable || !activeSeatSession || activeSeatSession.orders.length === 0}
-              data-testid="servant-close-seat-btn"
-              onClick={handleCloseSeatAndSendToCashier}
-              className="w-full h-9 rounded-xl border border-emerald-700 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>Close Seat &amp; Send to Cashier Hold Line</span>
-            </button>
+            <div className="grid grid-cols-1 gap-1.5">
+              <button
+                type="button"
+                disabled={!writable || !activeSeatSession || activeSeatSession.orders.length === 0}
+                data-testid="servant-close-seat-btn"
+                onClick={() => setCloseConfirmMode({ kind: 'seat' })}
+                className="w-full h-9 rounded-xl border border-emerald-700 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Close Seat &amp; Send to Cashier Hold Line</span>
+              </button>
+
+              {openSeatsOnSelectedTable.length > 1 && (
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!writable}
+                    onClick={() => setCloseConfirmMode({ kind: 'table_split' })}
+                    className="h-8 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-bold cursor-pointer"
+                  >
+                    Split Table ({openSeatsOnSelectedTable.length})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!writable}
+                    onClick={() => setCloseConfirmMode({ kind: 'table_combined' })}
+                    className="h-8 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-bold cursor-pointer"
+                  >
+                    Close All Combined
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </aside>
       </div>
+
+      {/* Warning Confirmation Modal before Closing Seat / Table */}
+      {closeConfirmMode && selectedTable && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-testid="servant-close-confirm-dialog"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+        >
+          <div className="bg-white rounded-2xl border border-amber-300 max-w-md w-full p-4 space-y-3 shadow-xl">
+            <div className="flex items-start gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900">
+                  {closeConfirmMode.kind === 'seat'
+                    ? `Close Seat ${selectedTable.tableNumber}-${selectedSeatNum}?`
+                    : `Close ${selectedTable.tableLabel} Orders?`}
+                </h3>
+                <p className="text-xs text-slate-600 mt-1">
+                  This will clear the active order state on this{' '}
+                  {closeConfirmMode.kind === 'seat' ? 'seat' : 'table'}, reset it for the next
+                  customer, and push the complete bill to the Cashier Hold Line.
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                data-testid="servant-close-cancel-btn"
+                onClick={() => setCloseConfirmMode(null)}
+                className="h-8 px-3 rounded-lg border border-slate-300 text-xs font-semibold cursor-pointer"
+              >
+                Keep Open
+              </button>
+              <button
+                type="button"
+                data-testid="servant-close-confirm-btn"
+                onClick={handleConfirmCloseAction}
+                className="h-8 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold cursor-pointer"
+              >
+                Confirm Close &amp; Send to Cashier
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Transfer Seat Modal */}
+      {transferModalOpen && selectedTable && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4"
+        >
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-sm w-full p-4 space-y-3 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold">
+                Transfer Seat {selectedTable.tableNumber}-{selectedSeatNum}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setTransferModalOpen(false)}
+                className="p-1 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                value={transferTargetTable}
+                onChange={(e) => setTransferTargetTable(e.target.value)}
+                className="h-9 px-2 rounded-lg border border-slate-300 text-xs bg-white"
+              >
+                {bucket.tablePlates.map((t) => (
+                  <option key={t.tableNumber} value={t.tableNumber}>
+                    {t.tableLabel} ({t.plateColorName})
+                  </option>
+                ))}
+              </select>
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={transferTargetSeat}
+                onChange={(e) =>
+                  setTransferTargetSeat(Math.max(1, parseInt(e.target.value, 10) || 1))
+                }
+                className="h-9 px-2 rounded-lg border border-slate-300 text-xs font-mono"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setTransferModalOpen(false)}
+                className="h-8 px-3 rounded-lg border border-slate-300 text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleTransferSeat}
+                className="h-8 px-3 rounded-lg bg-slate-900 text-white text-xs font-bold cursor-pointer"
+              >
+                Move Orders
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -2,15 +2,20 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRightLeft,
+  Ban,
   Check,
   CheckCircle2,
   ChefHat,
+  Clock,
+  FastForward,
   Flame,
   Gamepad2,
   Layers,
   LogOut,
+  Pause,
   Play,
   Printer,
+  RotateCcw,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -29,14 +34,21 @@ import {
   buildSmartScheduleSuggestions,
   completeKotBatch,
   completeKotTicketItem,
-  formatSortedPaperKot,
   getAllCooktopUsages,
+  getKotWaitTimerState,
+  getPrinterRoutingForTicket,
+  markKotTicketReprinted,
+  moveKotItemToWaitingList,
+  overrideSchedulerSuggestion,
   pullKotItemToDisplay,
   resolveKitchenMasterDisplaySetup,
+  restoreKotItemFromWaitingList,
+  skipSchedulerSuggestion,
   startKotBatch,
   startKotTicketItem,
   triggerShortcutStartByNumber,
   verifyTicketExpo,
+  voidKotTicketOrItem,
 } from '../../utils/kotScheduler';
 
 interface KitchenMasterViewProps {
@@ -51,14 +63,6 @@ interface KitchenMasterViewProps {
   onNotify?: (msg: string) => void;
 }
 
-/**
- * Focused Kitchen Master KDS View:
- * - Shows ONLY incoming table order lists, cooktop batches, and display selection controls.
- * - Hides item rates, cash/billing/checkout controls, and Master Setup.
- * - When multi-display interchange is enabled, displays Main Display large + 2nd Display as
- *   a clickable compact side panel that swaps cleanly with Main.
- * - Visible number shortcuts (1, 2, 3...) + Enter start cooking immediately without mouse.
- */
 export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
   businessName,
   isWithGst,
@@ -77,7 +81,11 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
 
   const [activeDisplayIds, setActiveDisplayIds] = useState<string[]>(initialDisplayIds);
   const [primaryDisplayId, setPrimaryDisplayId] = useState<string>(
-    () => bucket.settings.primaryDisplayId || initialDisplayIds[0] || bucket.displays[0]?.id || 'disp-main',
+    () =>
+      bucket.settings.primaryDisplayId ||
+      initialDisplayIds[0] ||
+      bucket.displays[0]?.id ||
+      'disp-main',
   );
   const [secondaryDisplayId, setSecondaryDisplayId] = useState<string | undefined>(
     () => bucket.settings.secondaryDisplayId || initialDisplayIds[1],
@@ -88,6 +96,13 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
   const [inlineWarning, setInlineWarning] = useState<string | null>(null);
   const [paperKotTicket, setPaperKotTicket] = useState<KotTicket | null>(null);
   const [expoPlateInputByTicket, setExpoPlateInputByTicket] = useState<Record<string, string>>({});
+  const [voidModalTarget, setVoidModalTarget] = useState<{
+    ticketId: string;
+    kotNumber: string;
+    itemId?: string;
+    itemName?: string;
+  } | null>(null);
+  const [voidReasonInput, setVoidReasonInput] = useState('');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
@@ -118,6 +133,21 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
         : [],
     [bucket, displayLayout.secondaryDisplay],
   );
+
+  const waitingListItems = useMemo(() => {
+    const waitSet = new Set(bucket.waitingListItemIds ?? []);
+    if (waitSet.size === 0) return [];
+    const list: { ticket: KotTicket; item: KotTicket['items'][number] }[] = [];
+    for (const t of bucket.tickets) {
+      if (t.voided) continue;
+      for (const item of t.items) {
+        if (waitSet.has(item.id) && item.status === 'pending') {
+          list.push({ ticket: t, item });
+        }
+      }
+    }
+    return list;
+  }, [bucket.tickets, bucket.waitingListItemIds]);
 
   const cooktopUsages = useMemo(() => getAllCooktopUsages(bucket), [bucket]);
   const suggestions = useMemo(
@@ -170,6 +200,18 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
     onNotify?.(`Started ${sug.summaryLabel}`);
   };
 
+  const handleOverrideSuggestion = (sug: KotBatchSuggestion) => {
+    if (!writable) return;
+    const res = overrideSchedulerSuggestion(bucket, sug, account.name);
+    if (!res.ok) {
+      setInlineWarning(res.error || 'Override failed.');
+      return;
+    }
+    setInlineWarning(null);
+    onUpdateBucket(res.bucket);
+    onNotify?.(`Scheduler override started: ${sug.summaryLabel}`);
+  };
+
   const handleDoneBatch = (batchId: string) => {
     if (!writable) return;
     const res = completeKotBatch(bucket, batchId, account.name);
@@ -204,7 +246,27 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
     }
   };
 
-  // Numeric shortcut listener (e.g. press "1" then "Enter" -> immediately Start cooking shortcut #1!)
+  const handleSubmitVoid = () => {
+    if (!voidModalTarget || !writable) return;
+    const res = voidKotTicketOrItem(bucket, {
+      ticketId: voidModalTarget.ticketId,
+      itemId: voidModalTarget.itemId,
+      reason: voidReasonInput,
+      actorRole: 'kitchen_master',
+      actorName: account.name,
+    });
+    if (!res.ok) {
+      setInlineWarning(res.error || 'Void failed.');
+      return;
+    }
+    setInlineWarning(null);
+    onUpdateBucket(res.bucket);
+    setVoidModalTarget(null);
+    setVoidReasonInput('');
+    onNotify?.(`Voided ${voidModalTarget.kotNumber}`);
+  };
+
+  // Numeric shortcut listener (1, 2, 3... + Enter -> Start cooking)
   const shortcutStateRef = useRef({
     bucket,
     mainDisplayId: displayLayout.mainDisplay.id,
@@ -227,7 +289,6 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || targetEl?.isContentEditable) {
         return;
       }
-
       if (/^[0-9]$/.test(e.key)) {
         e.preventDefault();
         setShortcutBuffer((prev) => `${prev}${e.key}`.slice(0, 3));
@@ -243,7 +304,6 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
         setShortcutBuffer('');
         return;
       }
-
       if (e.key === 'Enter') {
         const snap = shortcutStateRef.current;
         if (snap.shortcutBuffer) {
@@ -270,7 +330,6 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
           return;
         }
       }
-
       const mapped = mapKeyboardEventToKotAction(e);
       if (mapped === 'SWAP_DISPLAYS') {
         e.preventDefault();
@@ -281,7 +340,6 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   });
 
-  // Gamepad polling hook when unparked
   const prevGamepadRef = useRef<boolean[]>([]);
   useEffect(() => {
     if (!joystickListening) {
@@ -315,9 +373,9 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
     return () => window.cancelAnimationFrame(rafId);
   });
 
-  // Group Main Display items by Ticket for clear Kitchen Display Cards (no rates/billing!)
   const mainTicketsWithItems = useMemo(() => {
     return bucket.tickets
+      .filter((t) => !t.voided)
       .map((t) => ({
         ticket: t,
         rows: mainQueue.filter((q) => q.ticket.id === t.id),
@@ -325,9 +383,9 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
       .filter((g) => g.rows.length > 0);
   }, [bucket.tickets, mainQueue]);
 
-  const formattedPaperKot = useMemo(
-    () => (paperKotTicket ? formatSortedPaperKot(paperKotTicket) : null),
-    [paperKotTicket],
+  const routedPrintChunks = useMemo(
+    () => (paperKotTicket ? getPrinterRoutingForTicket(paperKotTicket, bucket) : []),
+    [paperKotTicket, bucket],
   );
 
   return (
@@ -335,7 +393,7 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
       data-testid="kitchen-master-view"
       className="h-[100dvh] h-dvh overflow-hidden flex flex-col bg-[#F6F7F9] text-slate-900"
     >
-      {/* Focused Header (Incoming Displays + Shortcuts + Sign Out — No Rates/Billing/Master Setup) */}
+      {/* Header */}
       <header className="shrink-0 bg-slate-900 text-white border-b border-slate-800 px-3 sm:px-5 min-h-12 py-1.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <div className="w-8 h-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
@@ -400,13 +458,13 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
         </div>
       </header>
 
-      {/* Keyboard Shortcut Buffer + Cooktop Slot Strip */}
+      {/* Shortcut Strip & Slot Capacity */}
       <div className="shrink-0 bg-white border-b border-slate-200 px-3 sm:px-5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-2 flex-wrap">
           <span className="text-[11px] text-slate-600">
-            Shortcuts: Type <strong className="font-mono text-slate-900">1, 2, 3...</strong> +{' '}
-            <strong className="font-mono text-slate-900">Enter</strong> to Start immediately ·{' '}
-            <strong className="font-mono text-slate-900">S</strong> Swap Main / 2nd Display
+            Type <strong className="font-mono text-slate-900">1, 2, 3...</strong> +{' '}
+            <strong className="font-mono text-slate-900">Enter</strong> to Start ·{' '}
+            <strong className="font-mono text-slate-900">S</strong> Swap Displays
           </span>
           {shortcutBuffer && (
             <span
@@ -454,9 +512,8 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
         </div>
       )}
 
-      {/* Main Content: Single Display OR Main Display + Click-to-Swap Mini 2nd Display */}
+      {/* Main Display + Optional Compact Mini 2nd Display */}
       <div className="flex-1 min-h-0 max-w-[1600px] w-full mx-auto p-2 sm:p-3 grid grid-cols-1 lg:grid-cols-12 gap-3 overflow-hidden">
-        {/* MAIN DISPLAY (Large Primary Pane) */}
         <section
           data-testid="kitchen-main-display"
           aria-label={`Main Display: ${displayLayout.mainDisplay.name}`}
@@ -472,48 +529,78 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
               </h2>
             </div>
             <span className="font-mono text-xs text-slate-500 font-semibold">
-              {mainQueue.length} active item(s)
+              {mainQueue.length} active · {waitingListItems.length} waiting
             </span>
           </div>
 
-          {/* Smart Batch Suggestions for Main Display */}
+          {/* Advisory Smart Batch Suggestions (Start / Skip / Override) */}
           {suggestions.length > 0 && (
             <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2 shrink-0">
               <div className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 text-amber-600" />
-                <span>Smart Batch Suggestions</span>
+                <span>Advisory Batch Suggestions (Skip / Override Supported)</span>
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                 {suggestions.map((sug) => (
                   <div
                     key={sug.id}
-                    className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 flex items-center justify-between gap-2"
+                    data-testid={`kitchen-sug-${sug.id}`}
+                    className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 space-y-2"
                   >
-                    <div className="min-w-0">
-                      <div className="text-xs font-bold text-slate-900 truncate">
-                        {sug.summaryLabel}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-900 truncate">
+                          {sug.summaryLabel}
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {sug.cooktopName} · Locks {sug.slotsNeeded} slot
+                          {sug.nextWaveLabel ? ` · ${sug.nextWaveLabel}` : ''}
+                        </div>
                       </div>
-                      <div className="text-[11px] text-slate-500">
-                        {sug.cooktopName} · Locks {sug.slotsNeeded} slot
-                        {sug.nextWaveLabel ? ` · ${sug.nextWaveLabel}` : ''}
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={!writable || !sug.canStartNow}
+                          onClick={() => handleStartBatch(sug)}
+                          className="h-7 px-2 rounded bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Play className="w-3 h-3" />
+                          <span>Start</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!writable}
+                          data-testid={`kitchen-skip-${sug.id}`}
+                          onClick={() =>
+                            onUpdateBucket(
+                              skipSchedulerSuggestion(bucket, sug.id, account.name),
+                            )
+                          }
+                          title="Skip advisory suggestion"
+                          className="h-7 px-2 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                        >
+                          <FastForward className="w-3 h-3" />
+                          <span>Skip</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!writable}
+                          data-testid={`kitchen-override-${sug.id}`}
+                          onClick={() => handleOverrideSuggestion(sug)}
+                          title="Force override priority/capacity"
+                          className="h-7 px-2 rounded border border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-950 text-[11px] font-bold cursor-pointer"
+                        >
+                          Override
+                        </button>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      disabled={!writable || !sug.canStartNow}
-                      onClick={() => handleStartBatch(sug)}
-                      className="h-7 px-2.5 rounded bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 text-white text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
-                    >
-                      <Play className="w-3 h-3" />
-                      <span>Start</span>
-                    </button>
                   </div>
                 ))}
               </div>
             </div>
           )}
 
-          {/* In-Progress Batches */}
+          {/* Active Running Batches */}
           {activeBatches.length > 0 && (
             <div className="bg-white border border-emerald-200 rounded-xl p-3 space-y-2 shrink-0">
               <div className="text-xs font-bold text-emerald-900 flex items-center gap-1.5">
@@ -528,7 +615,7 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
                   >
                     <div className="min-w-0">
                       <div className="text-xs font-extrabold text-slate-900 truncate">
-                        {b.label}
+                        {b.label} {b.overridden ? '· [OVERRIDDEN]' : ''}
                       </div>
                       <div className="text-[11px] text-slate-600">
                         {b.cookName || 'Kitchen'} · {b.lockedSlots} slot(s) locked
@@ -558,36 +645,82 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
               {mainTicketsWithItems.map(({ ticket, rows }) => {
                 const expoVal = expoPlateInputByTicket[ticket.id] ?? ticket.plateColorName;
+                const timer = getKotWaitTimerState(ticket.createdAt, nowMs);
+                const timerClass =
+                  timer.band === 'red'
+                    ? 'bg-rose-600 text-white'
+                    : timer.band === 'amber'
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'bg-emerald-600 text-white';
                 return (
                   <div
                     key={ticket.id}
                     data-testid={`kitchen-ticket-card-${ticket.kotNumber}`}
                     className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col"
                   >
-                    <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
+                    <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                         <span className="font-mono text-xs font-extrabold text-slate-900">
                           {ticket.kotNumber}
                         </span>
-                        <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white text-[11px] font-bold">
+                        <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white text-[10.5px] font-bold">
                           {ticket.tableLabel}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 text-[10px] font-bold uppercase">
+                          {(ticket.orderType ?? 'dine_in').replace('_', '-')}
                         </span>
                         <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border border-slate-300 bg-white text-[10.5px] font-bold">
                           <span
                             className="w-2 h-2 rounded-full"
                             style={{ backgroundColor: ticket.plateColorHex }}
                           />
-                          <span>{ticket.plateColorName}</span>
+                          <span>
+                            {ticket.plateColorName} / #{ticket.tokenNumber || ticket.tableNumber}
+                          </span>
+                        </span>
+                        <span
+                          data-testid={`kitchen-wait-timer-${ticket.kotNumber}`}
+                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded font-mono text-[10px] font-extrabold ${timerClass}`}
+                        >
+                          <Clock className="w-2.5 h-2.5" />
+                          {timer.label}
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => setPaperKotTicket(ticket)}
-                        className="h-6 px-2 rounded border border-slate-300 bg-white text-[10.5px] font-semibold flex items-center gap-1 cursor-pointer"
-                      >
-                        <Printer className="w-3 h-3" />
-                        <span>Print</span>
-                      </button>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const updated = markKotTicketReprinted(bucket, ticket.id, account.name);
+                            onUpdateBucket(updated);
+                            const fresh =
+                              updated.tickets.find((t) => t.id === ticket.id) ?? ticket;
+                            setPaperKotTicket(fresh);
+                          }}
+                          className="h-6 px-2 rounded border border-slate-300 bg-white text-[10.5px] font-semibold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Printer className="w-3 h-3" />
+                          <span>
+                            {ticket.reprintCount && ticket.reprintCount > 0 ? 'Reprint' : 'Print'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!writable}
+                          data-testid={`kitchen-void-ticket-${ticket.kotNumber}`}
+                          onClick={() =>
+                            setVoidModalTarget({
+                              ticketId: ticket.id,
+                              kotNumber: ticket.kotNumber,
+                            })
+                          }
+                          title="Void / Cancel KOT"
+                          className="h-6 px-1.5 rounded border border-rose-200 bg-rose-50 text-rose-700 text-[10.5px] font-bold flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <Ban className="w-3 h-3" />
+                          <span>Void</span>
+                        </button>
+                      </div>
                     </div>
 
                     {ticket.customerNotes && (
@@ -618,32 +751,54 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
                                 {item.qty}× {item.dishName}
                               </div>
                               <div className="text-[10.5px] text-slate-500">
-                                {item.category} · ~{item.cookTimeSec}s
+                                {item.category} · ~{item.cookTimeSec}s ·{' '}
+                                {item.printerName || item.station}
                                 {item.assignedCookName ? ` · ${item.assignedCookName}` : ''}
                               </div>
+                              {(item.note || (item.modifiers && item.modifiers.length > 0)) && (
+                                <div className="text-[10.5px] font-semibold text-amber-800">
+                                  {[...(item.modifiers ?? []), item.note].filter(Boolean).join(' · ')}
+                                </div>
+                              )}
                             </div>
                           </div>
 
                           <div className="flex items-center gap-1 shrink-0">
                             {item.status === 'pending' && (
-                              <button
-                                type="button"
-                                disabled={!writable}
-                                data-testid={`kitchen-start-btn-${item.id}`}
-                                onClick={() => {
-                                  const res = startKotTicketItem(
-                                    bucket,
-                                    ticket.id,
-                                    item.id,
-                                    account.name,
-                                  );
-                                  if (!res.ok) setInlineWarning(res.error || 'Cannot start');
-                                  else onUpdateBucket(res.bucket);
-                                }}
-                                className="h-7 px-2 rounded bg-blue-700 text-white text-[11px] font-bold cursor-pointer"
-                              >
-                                OK / Start
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={!writable}
+                                  data-testid={`kitchen-wait-btn-${item.id}`}
+                                  onClick={() =>
+                                    onUpdateBucket(
+                                      moveKotItemToWaitingList(bucket, item.id, account.name),
+                                    )
+                                  }
+                                  title="Move to Later Waiting List"
+                                  className="h-7 px-1.5 rounded border border-slate-300 bg-white text-slate-600 text-[10.5px] font-semibold cursor-pointer"
+                                >
+                                  <Pause className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!writable}
+                                  data-testid={`kitchen-start-btn-${item.id}`}
+                                  onClick={() => {
+                                    const res = startKotTicketItem(
+                                      bucket,
+                                      ticket.id,
+                                      item.id,
+                                      account.name,
+                                    );
+                                    if (!res.ok) setInlineWarning(res.error || 'Cannot start');
+                                    else onUpdateBucket(res.bucket);
+                                  }}
+                                  className="h-7 px-2 rounded bg-blue-700 text-white text-[11px] font-bold cursor-pointer"
+                                >
+                                  OK / Start
+                                </button>
+                              </>
                             )}
                             <button
                               type="button"
@@ -668,7 +823,6 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
                       ))}
                     </div>
 
-                    {/* Expo Plate Colour Verification */}
                     <div className="px-3 py-1.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2 text-[11px]">
                       <div className="flex items-center gap-1">
                         <span className="font-semibold text-slate-600">Expo:</span>
@@ -715,9 +869,47 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
               })}
             </div>
           )}
+
+          {/* Later Waiting List Drawer */}
+          {waitingListItems.length > 0 && (
+            <section
+              data-testid="kitchen-waiting-list-panel"
+              className="bg-amber-50/70 border border-amber-300 rounded-xl p-3 space-y-2 shrink-0"
+            >
+              <div className="text-xs font-bold text-amber-950">
+                Later / Waiting List ({waitingListItems.length})
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {waitingListItems.map(({ ticket, item }) => (
+                  <div
+                    key={item.id}
+                    className="rounded-lg bg-white border border-amber-200 p-2 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <span className="truncate font-semibold">
+                      {ticket.kotNumber} ({ticket.tableLabel}): {item.qty}× {item.dishName}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!writable}
+                      data-testid={`kitchen-restore-wait-${item.id}`}
+                      onClick={() =>
+                        onUpdateBucket(
+                          restoreKotItemFromWaitingList(bucket, item.id, account.name),
+                        )
+                      }
+                      className="h-6 px-2 rounded bg-amber-600 text-white text-[10.5px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Restore</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
         </section>
 
-        {/* COMPACT MINI 2ND DISPLAY (Click anywhere on header or swap button to Swap <-> Main Display) */}
+        {/* MINI 2ND DISPLAY (Click to Swap with Main) */}
         {displayLayout.mode === 'dual_interchange' && displayLayout.secondaryDisplay && (
           <aside
             data-testid="kitchen-mini-second-display"
@@ -796,17 +988,61 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
         )}
       </div>
 
-      {/* Sorted Paper KOT Print Modal */}
-      {formattedPaperKot && (
+      {/* Void / Cancel Modal */}
+      {voidModalTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-testid="kitchen-void-dialog"
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+        >
+          <div className="bg-white rounded-2xl border border-rose-200 max-w-sm w-full p-4 space-y-3 shadow-xl">
+            <h3 className="text-sm font-bold text-slate-900">
+              Void / Cancel {voidModalTarget.kotNumber}
+            </h3>
+            <input
+              type="text"
+              data-testid="kitchen-void-reason-input"
+              value={voidReasonInput}
+              onChange={(e) => setVoidReasonInput(e.target.value)}
+              placeholder="Required void reason (e.g. Guest cancelled)"
+              className="w-full h-9 px-2.5 rounded-lg border border-slate-300 text-xs"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setVoidModalTarget(null);
+                  setVoidReasonInput('');
+                }}
+                className="h-8 px-3 rounded-lg border border-slate-300 text-xs font-semibold cursor-pointer"
+              >
+                Keep
+              </button>
+              <button
+                type="button"
+                data-testid="kitchen-void-confirm-btn"
+                onClick={handleSubmitVoid}
+                className="h-8 px-3 rounded-lg bg-rose-600 text-white text-xs font-bold cursor-pointer"
+              >
+                Confirm Void
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Printer-Routed KOT Print Modal */}
+      {paperKotTicket && (
         <div
           role="dialog"
           aria-modal="true"
           className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
         >
-          <div className="bg-white rounded-2xl border border-slate-200 max-w-sm w-full p-4 space-y-3 shadow-xl">
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-4 space-y-3 shadow-xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-slate-900">
-                Paper KOT · {formattedPaperKot.kotNumber}
+                Routed Kitchen Tickets · {paperKotTicket.kotNumber}
               </h3>
               <button
                 type="button"
@@ -816,9 +1052,18 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <pre className="p-3 rounded-xl bg-slate-950 text-slate-100 font-mono text-[11px] whitespace-pre overflow-x-auto">
-              {formattedPaperKot.text}
-            </pre>
+            <div className="space-y-3">
+              {routedPrintChunks.map((chunk) => (
+                <div key={chunk.printerName} className="space-y-1">
+                  <div className="text-[11px] font-bold text-blue-800 uppercase">
+                    Printer Route: {chunk.printerName}
+                  </div>
+                  <pre className="p-3 rounded-xl bg-slate-950 text-slate-100 font-mono text-[11px] whitespace-pre overflow-x-auto">
+                    {chunk.text}
+                  </pre>
+                </div>
+              ))}
+            </div>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
@@ -832,7 +1077,7 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
                 onClick={() => window.print()}
                 className="h-8 px-3 rounded-lg bg-blue-700 text-white text-xs font-bold cursor-pointer"
               >
-                Print KOT
+                Print Routed KOTs
               </button>
             </div>
           </div>

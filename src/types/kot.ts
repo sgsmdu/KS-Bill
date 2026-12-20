@@ -9,6 +9,10 @@ export type KotStationType = 'Main' | 'Side' | 'Starters';
 
 export type KotItemStatus = 'pending' | 'in_progress' | 'done' | 'cancelled';
 
+export type KotOrderType = 'dine_in' | 'parcel' | 'delivery';
+
+export type KotWaitTimerBand = 'green' | 'amber' | 'red';
+
 export interface KotDishMaster {
   id: string;
   productId?: string;
@@ -19,9 +23,10 @@ export interface KotDishMaster {
   taxRate?: number;
   cookTimeSec: number; // cook_time_sec
   prepBufferSec: number; // prep_buffer_sec
-  station: string; // Primary station (e.g. 'Main', 'Side', 'Starters')
+  station: string; // Primary station (e.g. 'Main', 'Side', 'Starters', 'Tandoor', 'Juice')
   cooktopId: string;
   batchUnitsPerSlot: number; // batch_units_per_slot (e.g. 2 dosas / slot)
+  printerName?: string; // Optional category/item-specific kitchen printer
 }
 
 export interface KotCooktopConfig {
@@ -53,6 +58,7 @@ export interface TablePlateColorConfig {
   seatCount?: number; // Capacity 1..N (e.g., A-1..A-6); defaults to 4 if unset
   plateColorName: string;
   plateColorHex: string;
+  tokenNumber?: string; // Admin-editable Table-Number Token (e.g., TOK-01)
 }
 
 export type KotStaffRole = 'table_servant' | 'kitchen_master';
@@ -63,7 +69,10 @@ export interface KotLocalStaffAccount {
   businessId: string;
   name: string;
   username: string;
-  pinOrPassword: string;
+  pinSalt: string; // Per-record cryptographic salt
+  pinHash: string; // Salted SHA-256 hash (`sha256$<salt>$<hex>`)
+  /** Deprecated legacy field — cleared when saved; used only for one-time migration on load. */
+  pinOrPassword?: string;
   role: KotStaffRole;
   servantBillingStyle: KotServantBillingStyle;
   assignedDisplayIds: string[]; // Empty or subset -> all or specific Kitchen Master displays
@@ -80,7 +89,9 @@ export interface KotSeatOrderItem {
   rate: number;
   taxRate: number;
   note?: string;
+  modifiers?: string[];
   kotNumbers: string[];
+  stockDeductedOnKot?: boolean;
 }
 
 export interface KotTableSeatSession {
@@ -91,7 +102,11 @@ export interface KotTableSeatSession {
   seatLabel: string; // e.g., `T1-1` or `A-2`
   plateColorName: string;
   plateColorHex: string;
+  tokenNumber?: string;
+  orderType?: KotOrderType;
   status: 'idle' | 'open';
+  billRequested?: boolean;
+  billRequestedAt?: string;
   openedAt?: string;
   openedBy?: string;
   orders: KotSeatOrderItem[];
@@ -117,24 +132,37 @@ export interface KotTicketItem {
   assignedCookName?: string;
   pulledFromDisplayId?: string;
   note?: string;
+  modifiers?: string[];
+  printerName?: string;
   startedAt?: string;
   doneAt?: string;
+  voidReason?: string;
+  voidedBy?: string;
+  voidedAt?: string;
 }
 
 export interface KotTicket {
   id: string;
   businessId: string;
   kotNumber: string;
+  orderType: KotOrderType;
   tableNumber: string;
   tableLabel: string;
   seatNumber?: number;
   seatLabel?: string;
   plateColorName: string;
   plateColorHex: string;
+  tokenNumber?: string;
   customerNotes: string;
   createdAt: string;
   createdBy: string;
   servantName?: string;
+  stockDeductedOnKot?: boolean;
+  reprintCount?: number;
+  voided?: boolean;
+  voidReason?: string;
+  voidedBy?: string;
+  voidedAt?: string;
   items: KotTicketItem[];
   expoVerified?: boolean;
   expoVerifiedAt?: string;
@@ -153,6 +181,7 @@ export interface KotActiveBatch {
   startedAt: string;
   doneAt?: string;
   label: string;
+  overridden?: boolean;
   items: {
     ticketId: string;
     kotNumber: string;
@@ -203,6 +232,9 @@ export interface KotSchedulerSettings {
   enableDisplayInterchange?: boolean;
   primaryDisplayId?: string;
   secondaryDisplayId?: string;
+  deductStockOnKot: boolean; // Default OFF; final bill save deducts unless enabled
+  defaultKitchenPrinter?: string;
+  stationPrinters?: Record<string, string>; // Category/station -> Printer name (Tandoor, Juice, Main Kitchen)
 }
 
 export interface KotAuditEntry {
@@ -211,9 +243,15 @@ export interface KotAuditEntry {
   actor: string;
   action:
     | 'kot_created'
+    | 'kot_reprinted'
+    | 'kot_voided'
     | 'batch_started'
     | 'batch_done'
     | 'item_done'
+    | 'scheduler_skipped'
+    | 'scheduler_override'
+    | 'waiting_list_moved'
+    | 'waiting_list_restored'
     | 'take_order'
     | 'take_order_blocked'
     | 'expo_verified'
@@ -221,6 +259,9 @@ export interface KotAuditEntry {
     | 'settings_updated'
     | 'staff_created'
     | 'seat_opened'
+    | 'seat_transferred'
+    | 'seat_merged'
+    | 'bill_requested'
     | 'seat_closed_to_cashier';
   detail: string;
 }
@@ -236,6 +277,8 @@ export interface KotBusinessBucket {
   tablePlates: TablePlateColorConfig[];
   staffAccounts: KotLocalStaffAccount[];
   seatSessions: KotTableSeatSession[];
+  skippedSuggestionIds: string[];
+  waitingListItemIds: string[];
   tickets: KotTicket[];
   activeBatches: KotActiveBatch[];
   auditLogs: KotAuditEntry[];

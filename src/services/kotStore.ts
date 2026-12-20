@@ -1,8 +1,27 @@
-import { KotBusinessBucket } from '../types/kot';
+import { KotBusinessBucket, KotLocalStaffAccount } from '../types/kot';
+import { createSaltedPinHashRecord } from '../utils/kotCrypto';
 import { StorageLike } from './platformStore';
 
 export const KOT_BUCKET_KEY_PREFIX = 'ks_billing_kot_v1';
 export const KOT_STAFF_SESSION_STORAGE_KEY = 'ks_billing_kot_staff_session_v1';
+
+function migrateStaffAccountSecrets(raw: KotLocalStaffAccount): KotLocalStaffAccount {
+  // Never keep plain-text PIN/password in persisted records
+  if (raw.pinSalt && raw.pinHash) {
+    const cleaned = { ...raw };
+    delete cleaned.pinOrPassword;
+    return cleaned;
+  }
+  const secret = (raw.pinOrPassword || '0000').trim();
+  const { pinSalt, pinHash } = createSaltedPinHashRecord(secret);
+  const cleaned: KotLocalStaffAccount = {
+    ...raw,
+    pinSalt,
+    pinHash,
+  };
+  delete cleaned.pinOrPassword;
+  return cleaned;
+}
 
 export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
   return {
@@ -15,6 +34,15 @@ export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
       enableDisplayInterchange: true,
       primaryDisplayId: 'disp-main',
       secondaryDisplayId: 'disp-side',
+      deductStockOnKot: false, // Default OFF: stock deducts at final bill save unless enabled
+      defaultKitchenPrinter: 'Main Kitchen Printer',
+      stationPrinters: {
+        Starters: 'Tandoor Printer',
+        Main: 'Main Kitchen Printer',
+        Side: 'Juice & Side Printer',
+        Gravy: 'Main Kitchen Printer',
+        'Pre-Cooked': 'Main Kitchen Printer',
+      },
     },
     cooktops: [
       {
@@ -161,13 +189,15 @@ export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
       },
     ],
     tablePlates: [
-      { tableNumber: 'T1', tableLabel: 'Table 1', seatCount: 4, plateColorName: 'Blue', plateColorHex: '#2563EB' },
-      { tableNumber: 'T2', tableLabel: 'Table 2', seatCount: 4, plateColorName: 'Red', plateColorHex: '#DC2626' },
-      { tableNumber: 'T3', tableLabel: 'Table 3', seatCount: 4, plateColorName: 'Green', plateColorHex: '#16A34A' },
-      { tableNumber: 'T4', tableLabel: 'Table 4', seatCount: 4, plateColorName: 'Yellow', plateColorHex: '#CA8A04' },
+      { tableNumber: 'T1', tableLabel: 'Table 1', seatCount: 4, plateColorName: 'Blue', plateColorHex: '#2563EB', tokenNumber: 'TOK-01' },
+      { tableNumber: 'T2', tableLabel: 'Table 2', seatCount: 4, plateColorName: 'Red', plateColorHex: '#DC2626', tokenNumber: 'TOK-02' },
+      { tableNumber: 'T3', tableLabel: 'Table 3', seatCount: 4, plateColorName: 'Green', plateColorHex: '#16A34A', tokenNumber: 'TOK-03' },
+      { tableNumber: 'T4', tableLabel: 'Table 4', seatCount: 4, plateColorName: 'Yellow', plateColorHex: '#CA8A04', tokenNumber: 'TOK-04' },
     ],
     staffAccounts: [],
     seatSessions: [],
+    skippedSuggestionIds: [],
+    waitingListItemIds: [],
     tickets: [],
     activeBatches: [],
     auditLogs: [],
@@ -191,18 +221,37 @@ export function loadKotBucket(
       ...defaults,
       ...parsed,
       businessId,
-      settings: { ...defaults.settings, ...(parsed.settings ?? {}) },
+      settings: {
+        ...defaults.settings,
+        ...(parsed.settings ?? {}),
+        deductStockOnKot: Boolean(parsed.settings?.deductStockOnKot ?? false),
+        stationPrinters: {
+          ...defaults.settings.stationPrinters,
+          ...(parsed.settings?.stationPrinters ?? {}),
+        },
+      },
       dishes: Array.isArray(parsed.dishes) && parsed.dishes.length > 0 ? parsed.dishes : defaults.dishes,
       cooktops: Array.isArray(parsed.cooktops) && parsed.cooktops.length > 0 ? parsed.cooktops : defaults.cooktops,
       cooks: Array.isArray(parsed.cooks) && parsed.cooks.length > 0 ? parsed.cooks : defaults.cooks,
       displays: Array.isArray(parsed.displays) && parsed.displays.length > 0 ? parsed.displays : defaults.displays,
       tablePlates: Array.isArray(parsed.tablePlates) ? parsed.tablePlates : defaults.tablePlates,
       staffAccounts: Array.isArray(parsed.staffAccounts)
-        ? parsed.staffAccounts.filter((a) => a.businessId === businessId)
+        ? parsed.staffAccounts
+            .filter((a) => a.businessId === businessId)
+            .map(migrateStaffAccountSecrets)
         : [],
       seatSessions: Array.isArray(parsed.seatSessions) ? parsed.seatSessions : [],
+      skippedSuggestionIds: Array.isArray(parsed.skippedSuggestionIds)
+        ? parsed.skippedSuggestionIds
+        : [],
+      waitingListItemIds: Array.isArray(parsed.waitingListItemIds)
+        ? parsed.waitingListItemIds
+        : [],
       tickets: Array.isArray(parsed.tickets)
-        ? parsed.tickets.filter((t) => t.businessId === businessId)
+        ? parsed.tickets.filter((t) => t.businessId === businessId).map((t) => ({
+            ...t,
+            orderType: t.orderType ?? 'dine_in',
+          }))
         : [],
       activeBatches: Array.isArray(parsed.activeBatches)
         ? parsed.activeBatches.filter((b) => b.businessId === businessId)
@@ -224,8 +273,12 @@ export function saveKotBucket(
     const scoped: KotBusinessBucket = {
       ...bucket,
       businessId,
-      staffAccounts: (bucket.staffAccounts ?? []).map((a) => ({ ...a, businessId })),
+      staffAccounts: (bucket.staffAccounts ?? [])
+        .map((a) => ({ ...a, businessId }))
+        .map(migrateStaffAccountSecrets),
       seatSessions: bucket.seatSessions ?? [],
+      skippedSuggestionIds: bucket.skippedSuggestionIds ?? [],
+      waitingListItemIds: bucket.waitingListItemIds ?? [],
       tickets: bucket.tickets.map((t) => ({ ...t, businessId })),
       activeBatches: bucket.activeBatches.map((b) => ({ ...b, businessId })),
     };

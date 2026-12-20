@@ -12,6 +12,7 @@ import {
   Plus,
   Printer,
   Settings2,
+  ShieldCheck,
   Sparkles,
   Trash2,
   UserPlus,
@@ -19,25 +20,25 @@ import {
   UtensilsCrossed,
   X,
 } from 'lucide-react';
-import { CartItem } from '../../types/billing';
+import { CartItem, Product } from '../../types/billing';
 import { ManagedProduct } from '../../types/inventory';
 import {
   KotBatchSuggestion,
   KotBusinessBucket,
   KotDishCategory,
-  KotDishMaster,
   KotLocalStaffAccount,
   KotServantBillingStyle,
   KotStaffRole,
   KotTicket,
 } from '../../types/kot';
-import { generateUuid } from '../../utils/money';
 import {
   buildSmartScheduleSuggestions,
   completeKotBatch,
   createKotLocalStaffAccount,
   createKotTicketFromOrder,
+  createValidatedDishMaster,
   deleteKotLocalStaffAccount,
+  findUnconfiguredMenuDishes,
   formatSortedPaperKot,
   getAllCooktopUsages,
   startKotBatch,
@@ -57,6 +58,7 @@ interface KotSchedulerModuleProps {
   readOnlyReason?: string;
   actorName: string;
   onUpdateBucket: (next: KotBusinessBucket) => void;
+  onKotCreatedForStock?: (ticket: KotTicket, updatedBucket: KotBusinessBucket) => void;
   onLaunchStaffTerminal?: (account: KotLocalStaffAccount) => void;
   onNotify?: (msg: string) => void;
 }
@@ -76,10 +78,12 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
   isWithGst,
   bucket,
   currentCart = [],
+  catalogProducts = [],
   writable,
   readOnlyReason,
   actorName,
   onUpdateBucket,
+  onKotCreatedForStock,
   onLaunchStaffTerminal,
   onNotify,
 }) => {
@@ -97,7 +101,12 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
     bucket.displays.map((d) => d.id),
   );
 
-  // Master Setup: New Dish form
+  // Menu Onboarding draft map (productId -> { category, cookTimeSec })
+  const [onboardingDrafts, setOnboardingDrafts] = useState<
+    Record<string, { category: KotDishCategory; cookTimeSec: string }>
+  >({});
+
+  // Master Setup: New Dish form (validated category + cook_time_sec > 0 required)
   const [newDishName, setNewDishName] = useState('');
   const [newDishCode, setNewDishCode] = useState('');
   const [newDishCategory, setNewDishCategory] = useState<KotDishCategory>('Main');
@@ -110,12 +119,13 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
   );
   const [newDishBatchUnits, setNewDishBatchUnits] = useState('2');
 
-  // Master Setup: Table + Seat Capacity + Plate Colour form
+  // Master Setup: Table + Seat Capacity + Plate Colour + Table-Number Token
   const [newTableNumInput, setNewTableNumInput] = useState('');
   const [newTableLabelInput, setNewTableLabelInput] = useState('');
   const [newTableSeatsInput, setNewTableSeatsInput] = useState('4');
   const [newTableColorName, setNewTableColorName] = useState('Purple');
   const [newTableColorHex, setNewTableColorHex] = useState('#9333EA');
+  const [newTableTokenInput, setNewTableTokenInput] = useState('');
 
   // Quick Admin Test KOT Ticket
   const [quickTableNumber, setQuickTableNumber] = useState<string>(
@@ -125,6 +135,10 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
   const [quickDishId, setQuickDishId] = useState<string>(() => bucket.dishes[0]?.id ?? '');
   const [quickQty, setQuickQty] = useState('2');
 
+  const unconfiguredMenuItems = useMemo(
+    () => findUnconfiguredMenuDishes(bucket, catalogProducts as Product[]),
+    [bucket, catalogProducts],
+  );
   const cooktopUsages = useMemo(() => getAllCooktopUsages(bucket), [bucket]);
   const suggestions = useMemo(() => buildSmartScheduleSuggestions(bucket), [bucket]);
   const activeBatches = useMemo(
@@ -170,28 +184,55 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
     );
   };
 
-  const handleAddDishMaster = () => {
-    if (!writable || !newDishName.trim()) return;
-    const dish: KotDishMaster = {
-      id: generateUuid(),
-      name: newDishName.trim(),
-      shortCode: (newDishCode.trim() || newDishName.trim().slice(0, 6)).toUpperCase(),
-      category: newDishCategory,
-      rate: Math.max(0, parseFloat(newDishRate) || 60),
-      taxRate: 5,
-      cookTimeSec: Math.max(10, parseInt(newDishCookSec, 10) || 120),
-      prepBufferSec: Math.max(0, parseInt(newDishPrepSec, 10) || 15),
-      station: newDishStation.trim() || 'Main',
-      cooktopId: newDishCooktopId,
-      batchUnitsPerSlot: Math.max(1, parseInt(newDishBatchUnits, 10) || 1),
-    };
+  const handleSaveOnboardedDish = (prod: Product) => {
+    if (!writable) return;
+    const draft = onboardingDrafts[prod.id] ?? { category: 'Main', cookTimeSec: '120' };
+    const validated = createValidatedDishMaster({
+      productId: prod.id,
+      name: prod.shortName || prod.name,
+      shortCode: prod.shortcutCode,
+      category: draft.category,
+      cookTimeSec: parseInt(draft.cookTimeSec, 10),
+      rate: prod.price,
+      taxRate: prod.taxRate,
+    });
+    if (!validated.ok || !validated.dish) {
+      setInlineWarning(validated.error || 'Set category and cook_time_sec > 0.');
+      return;
+    }
+    setInlineWarning(null);
     onUpdateBucket({
       ...bucket,
-      dishes: [...bucket.dishes, dish],
+      dishes: [...bucket.dishes, validated.dish],
+    });
+    onNotify?.(`Configured KOT cook time for ${validated.dish.name}`);
+  };
+
+  const handleAddDishMaster = () => {
+    if (!writable) return;
+    const res = createValidatedDishMaster({
+      name: newDishName,
+      shortCode: newDishCode,
+      category: newDishCategory,
+      rate: parseFloat(newDishRate) || 60,
+      cookTimeSec: parseInt(newDishCookSec, 10),
+      prepBufferSec: parseInt(newDishPrepSec, 10) || 15,
+      station: newDishStation,
+      cooktopId: newDishCooktopId,
+      batchUnitsPerSlot: parseInt(newDishBatchUnits, 10) || 2,
+    });
+    if (!res.ok || !res.dish) {
+      setInlineWarning(res.error || 'Dish validation failed.');
+      return;
+    }
+    setInlineWarning(null);
+    onUpdateBucket({
+      ...bucket,
+      dishes: [...bucket.dishes, res.dish],
     });
     setNewDishName('');
     setNewDishCode('');
-    onNotify?.(`Added dish: ${dish.name}`);
+    onNotify?.(`Added dish: ${res.dish.name}`);
   };
 
   const handleAddOrUpdateTablePlate = () => {
@@ -207,6 +248,7 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
       seatCount,
       plateColorName: newTableColorName.trim(),
       plateColorHex: newTableColorHex || '#9333EA',
+      tokenNumber: newTableTokenInput.trim() || `TOK-${tableNum}`,
     };
     const nextTables =
       existingIdx >= 0
@@ -218,7 +260,8 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
     });
     setNewTableNumInput('');
     setNewTableLabelInput('');
-    onNotify?.(`Saved ${record.tableLabel} (${seatCount} seats · ${record.plateColorName} plate)`);
+    setNewTableTokenInput('');
+    onNotify?.(`Saved ${record.tableLabel} (${seatCount} seats · ${record.plateColorName} / ${record.tokenNumber})`);
   };
 
   const handleStartSuggestion = (sug: KotBatchSuggestion) => {
@@ -248,9 +291,12 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
         tableNumber: quickTableNumber,
         customerNotes: quickNotes,
         createdBy: actorName,
+        stockDeductedOnKot: bucket.settings.deductStockOnKot,
         lines: [{ dishId: quickDishId, qty: Math.max(1, parseInt(quickQty, 10) || 1) }],
       });
       onUpdateBucket(next);
+      const created = next.tickets[next.tickets.length - 1];
+      if (created) onKotCreatedForStock?.(created, next);
       setQuickNotes('');
       setInlineWarning(null);
       onNotify?.('Test KOT sent to Kitchen Displays');
@@ -285,7 +331,7 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
             </span>
           </div>
           <p className="text-xs text-slate-500 mt-1">
-            Unlimited Table Servant &amp; Kitchen Master local accounts · Seat Capacity (1..N) · Plate Colours · Multi-Display Interchange
+            Salted-PIN sub-accounts · Cook-time onboarding · Deduct stock toggle · Tokens &amp; Kitchen Printer Routing
           </p>
         </div>
 
@@ -336,6 +382,77 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
         </div>
       )}
 
+      {/* Menu Cook-Time Onboarding Prompt */}
+      {unconfiguredMenuItems.length > 0 && (
+        <div
+          data-testid="kot-menu-onboarding-banner"
+          className="bg-amber-50 border border-amber-300 rounded-xl p-4 space-y-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-extrabold text-amber-950 flex items-center gap-1.5">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>
+                Menu Cook-Time Onboarding ({unconfiguredMenuItems.length} menu item(s) missing KOT category or cook_time_sec)
+              </span>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {unconfiguredMenuItems.slice(0, 6).map((prod) => {
+              const dft = onboardingDrafts[prod.id] ?? { category: 'Main' as KotDishCategory, cookTimeSec: '120' };
+              return (
+                <div
+                  key={prod.id}
+                  className="rounded-lg bg-white border border-amber-200 p-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <span className="font-bold text-slate-900 truncate">
+                    {prod.shortName || prod.name}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={dft.category}
+                      onChange={(e) =>
+                        setOnboardingDrafts((p) => ({
+                          ...p,
+                          [prod.id]: { ...dft, category: e.target.value as KotDishCategory },
+                        }))
+                      }
+                      className="h-7 px-1.5 rounded border border-slate-300 text-[11px] bg-white"
+                    >
+                      {DISH_CATEGORIES.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="number"
+                      min={5}
+                      value={dft.cookTimeSec}
+                      onChange={(e) =>
+                        setOnboardingDrafts((p) => ({
+                          ...p,
+                          [prod.id]: { ...dft, cookTimeSec: e.target.value },
+                        }))
+                      }
+                      title="cook_time_sec"
+                      className="w-16 h-7 px-1.5 rounded border border-slate-300 font-mono text-[11px]"
+                    />
+                    <button
+                      type="button"
+                      disabled={!writable}
+                      onClick={() => handleSaveOnboardedDish(prod as Product)}
+                      className="h-7 px-2.5 rounded bg-slate-900 text-white text-[11px] font-bold cursor-pointer"
+                    >
+                      Configure
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {inlineWarning && (
         <div
           role="alert"
@@ -353,7 +470,7 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
         </div>
       )}
 
-      {/* TAB 1: UNLIMITED LOCAL SUB-ACCOUNTS (TABLE SERVANT & KITCHEN MASTER) */}
+      {/* TAB 1: UNLIMITED LOCAL SUB-ACCOUNTS (SALTED SHA-256 HASHED) */}
       {activeTab === 'staff' && (
         <div className="space-y-4">
           <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
@@ -362,8 +479,9 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                 <UserPlus className="w-4 h-4 text-blue-700" />
                 <span>Create Unlimited Local Sub-Account ({businessName})</span>
               </h2>
-              <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold">
-                Unlimited Servants &amp; Kitchen Masters (No seat cap)
+              <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold flex items-center gap-1">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Salted SHA-256 Protected · Unlimited Staff</span>
               </span>
             </div>
 
@@ -404,12 +522,12 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                   Password / PIN (min 3 chars)
                 </label>
                 <input
-                  type="text"
+                  type="password"
                   data-testid="kot-new-staff-pin"
                   disabled={!writable}
                   value={staffPin}
                   onChange={(e) => setStaffPin(e.target.value)}
-                  placeholder="e.g. 1234"
+                  placeholder="Enter secret PIN"
                   className="w-full h-9 px-2.5 rounded-lg border border-slate-300 text-xs font-mono"
                 />
               </div>
@@ -480,7 +598,6 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
             </div>
           </section>
 
-          {/* Table Servants & Kitchen Masters Lists */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600">
@@ -505,11 +622,9 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                             (@{acc.username})
                           </span>
                         </div>
-                        <div className="text-[11px] text-slate-500 font-mono flex items-center gap-1.5 mt-0.5">
+                        <div className="text-[11px] text-emerald-700 font-semibold flex items-center gap-1 mt-0.5">
                           <KeyRound className="w-3 h-3" />
-                          <span>PIN: {acc.pinOrPassword}</span>
-                          <span>·</span>
-                          <span>{acc.active ? 'Active' : 'Disabled'}</span>
+                          <span>Salted Hash Protected · {acc.active ? 'Active' : 'Disabled'}</span>
                         </div>
                       </div>
 
@@ -584,11 +699,9 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                             (@{acc.username})
                           </span>
                         </div>
-                        <div className="text-[11px] text-slate-500 font-mono flex items-center gap-1.5 mt-0.5">
+                        <div className="text-[11px] text-emerald-700 font-semibold flex items-center gap-1 mt-0.5">
                           <KeyRound className="w-3 h-3" />
-                          <span>PIN: {acc.pinOrPassword}</span>
-                          <span>·</span>
-                          <span>{acc.assignedDisplayIds.length} displays</span>
+                          <span>Salted Hash Protected · {acc.assignedDisplayIds.length} displays</span>
                         </div>
                       </div>
 
@@ -625,16 +738,15 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
         </div>
       )}
 
-      {/* TAB 2: MASTER SETUP */}
+      {/* TAB 2: MASTER SETUP (STOCK TOGGLE, PRINTER ROUTING, DISPLAYS, TABLES/TOKENS, DISHES) */}
       {activeTab === 'master' && (
         <div className="space-y-4">
-          {/* Cooktops, Cooks & Display Interchange Mapping */}
           <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
             <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">
-              Cooks, Cooktop Capacity &amp; Display Interchange Mapping
+              Cooks, Stock Deduction Toggle, Printer Routing &amp; Display Interchange
             </h2>
 
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Number of Cooks ({bucket.settings.numberOfCooks})
@@ -684,23 +796,6 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                   <input
                     type="checkbox"
                     disabled={!writable}
-                    checked={bucket.settings.autoBalanceCooks}
-                    onChange={(e) =>
-                      onUpdateBucket({
-                        ...bucket,
-                        settings: { ...bucket.settings, autoBalanceCooks: e.target.checked },
-                      })
-                    }
-                  />
-                  <span>Auto-Balance Cooks</span>
-                </label>
-              </div>
-
-              <div className="flex items-end">
-                <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer pb-1.5">
-                  <input
-                    type="checkbox"
-                    disabled={!writable}
                     checked={bucket.settings.enableDisplayInterchange !== false}
                     onChange={(e) =>
                       onUpdateBucket({
@@ -715,6 +810,56 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                   <span>Main + Mini 2nd Display Swap</span>
                 </label>
               </div>
+
+              <div className="flex items-end">
+                <label className="inline-flex items-center gap-2 text-xs font-bold text-blue-900 cursor-pointer pb-1.5">
+                  <input
+                    type="checkbox"
+                    data-testid="kot-deduct-stock-toggle"
+                    disabled={!writable}
+                    checked={Boolean(bucket.settings.deductStockOnKot)}
+                    onChange={(e) =>
+                      onUpdateBucket({
+                        ...bucket,
+                        settings: {
+                          ...bucket.settings,
+                          deductStockOnKot: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                  <span>Deduct Stock on KOT (Default OFF)</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Category-wise Kitchen Printer Routing */}
+            <div className="grid grid-cols-1 sm:grid-cols-5 gap-2 pt-2 border-t border-slate-100">
+              {DISH_CATEGORIES.map((cat) => (
+                <div key={cat}>
+                  <label className="block text-[10.5px] font-semibold text-slate-600 mb-1">
+                    {cat} Printer
+                  </label>
+                  <input
+                    type="text"
+                    disabled={!writable}
+                    value={bucket.settings.stationPrinters?.[cat] ?? 'Main Kitchen Printer'}
+                    onChange={(e) =>
+                      onUpdateBucket({
+                        ...bucket,
+                        settings: {
+                          ...bucket.settings,
+                          stationPrinters: {
+                            ...(bucket.settings.stationPrinters ?? {}),
+                            [cat]: e.target.value,
+                          },
+                        },
+                      })
+                    }
+                    className="w-full h-7 px-2 rounded border border-slate-300 text-[11px]"
+                  />
+                </div>
+              ))}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-slate-100">
@@ -758,11 +903,11 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
             </div>
           </section>
 
-          {/* Table Capacity (Seats 1..N) + Editable Plate Colours */}
+          {/* Tables: Seat Capacity (1..N) + Plate Colour + Editable Table-Number Token */}
           <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
             <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
               <Palette className="w-3.5 h-3.5 text-purple-700" />
-              <span>Tables, Per-Table Seat Capacity (1..N) &amp; Plate Colours</span>
+              <span>Tables, Seats (1..N), Plate Colours &amp; Table-Number Tokens</span>
             </h2>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
@@ -804,6 +949,25 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                     />
                   </div>
                   <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-slate-500">Token:</span>
+                    <input
+                      type="text"
+                      disabled={!writable}
+                      value={tp.tokenNumber ?? tp.tableNumber}
+                      onChange={(e) =>
+                        onUpdateBucket({
+                          ...bucket,
+                          tablePlates: bucket.tablePlates.map((item) =>
+                            item.tableNumber === tp.tableNumber
+                              ? { ...item, tokenNumber: e.target.value }
+                              : item,
+                          ),
+                        })
+                      }
+                      className="w-20 h-6 px-1.5 rounded border border-slate-300 font-mono text-xs"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
                     <span className="text-slate-500">
                       Seats ({tp.tableNumber}-1..{tp.tableNumber}-{tp.seatCount ?? 4})
                     </span>
@@ -832,13 +996,13 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
               ))}
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 pt-2 border-t border-slate-100">
+            <div className="grid grid-cols-2 sm:grid-cols-7 gap-2 pt-2 border-t border-slate-100">
               <input
                 type="text"
                 disabled={!writable}
                 value={newTableNumInput}
                 onChange={(e) => setNewTableNumInput(e.target.value)}
-                placeholder="Code (e.g. A or T5)"
+                placeholder="Code (A / T5)"
                 className="h-8 px-2 rounded-lg border border-slate-300 text-xs"
               />
               <input
@@ -848,6 +1012,14 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                 onChange={(e) => setNewTableLabelInput(e.target.value)}
                 placeholder="Label (Table A)"
                 className="h-8 px-2 rounded-lg border border-slate-300 text-xs"
+              />
+              <input
+                type="text"
+                disabled={!writable}
+                value={newTableTokenInput}
+                onChange={(e) => setNewTableTokenInput(e.target.value)}
+                placeholder="Token (TOK-05)"
+                className="h-8 px-2 rounded-lg border border-slate-300 text-xs font-mono"
               />
               <input
                 type="number"
@@ -889,7 +1061,7 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
           {/* Dishes Master */}
           <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
             <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">
-              Dishes Master (Rates, Categories, Cook/Prep Time &amp; Batch Units/Slot)
+              Dishes Master (Category &amp; cook_time_sec Required on New Items)
             </h2>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs border-collapse">
@@ -979,7 +1151,8 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
               />
               <button
                 type="button"
-                disabled={!writable || !newDishName.trim()}
+                disabled={!writable}
+                data-testid="kot-add-dish-btn"
                 onClick={handleAddDishMaster}
                 className="h-8 px-3 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-45 text-white text-xs font-bold cursor-pointer"
               >
@@ -990,7 +1163,7 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
         </div>
       )}
 
-      {/* TAB 3: LIVE OVERVIEW (COOKTOP SLOTS, OPEN SEATS, SMART BATCHES & EXPO) */}
+      {/* TAB 3: LIVE OVERVIEW */}
       {activeTab === 'overview' && (
         <div className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -1002,7 +1175,8 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                 <div>
                   <div className="text-xs font-bold text-slate-900">{usage.name}</div>
                   <div className="text-[11px] text-slate-500">
-                    Open Seats: {openSeats.length} · Station: {usage.station}
+                    Open Seats: {openSeats.length} · Stock on KOT:{' '}
+                    {bucket.settings.deductStockOnKot ? 'ON' : 'OFF'}
                   </div>
                 </div>
                 <div className="text-right font-mono text-xs font-extrabold">
@@ -1012,7 +1186,6 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
             ))}
           </div>
 
-          {/* Quick Admin KOT Entry */}
           <section className="bg-white border border-slate-200 rounded-xl p-3.5 flex flex-wrap items-center gap-2">
             <span className="text-xs font-bold text-slate-700">Quick Admin KOT:</span>
             <select
@@ -1022,7 +1195,7 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
             >
               {bucket.tablePlates.map((t) => (
                 <option key={t.tableNumber} value={t.tableNumber}>
-                  {t.tableLabel} ({t.plateColorName})
+                  {t.tableLabel} ({t.plateColorName} / #{t.tokenNumber ?? t.tableNumber})
                 </option>
               ))}
             </select>
@@ -1060,15 +1233,16 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
               Create KOT
             </button>
             <span className="text-[11px] text-slate-500 ml-auto">
-              Billing Cart items: {currentCart.length}
+              Cart items: {currentCart.length}
             </span>
           </section>
 
-          {/* Suggestions & Active Batches */}
           <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
             <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
               <Sparkles className="w-3.5 h-3.5 text-amber-600" />
-              <span>Scheduler Suggestions ({suggestions.length}) · Active Batches ({activeBatches.length})</span>
+              <span>
+                Scheduler Suggestions ({suggestions.length}) · Active Batches ({activeBatches.length})
+              </span>
             </h2>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
               {suggestions.map((sug) => (
@@ -1119,7 +1293,6 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
             </div>
           </section>
 
-          {/* Tickets Expo & Paper KOT Print */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
             {[...bucket.tickets].reverse().map((ticket) => {
               const expoVal = expoPlateInputByTicket[ticket.id] ?? ticket.plateColorName;
@@ -1130,7 +1303,9 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                 >
                   <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
                     <span className="font-mono text-xs font-bold">
-                      {ticket.kotNumber} · {ticket.tableLabel} ({ticket.plateColorName})
+                      {ticket.kotNumber} · {ticket.tableLabel} ({ticket.plateColorName} / #
+                      {ticket.tokenNumber || ticket.tableNumber})
+                      {ticket.voided ? ' [VOID]' : ''}
                     </span>
                     <button
                       type="button"
@@ -1184,7 +1359,6 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
         </div>
       )}
 
-      {/* Paper KOT Print Modal */}
       {formattedPaperKot && (
         <div
           role="dialog"
