@@ -10,6 +10,7 @@ import {
   Settings,
   ShieldCheck,
   Users,
+  UtensilsCrossed,
   Wallet,
 } from 'lucide-react';
 import { BusinessInvoiceConfig } from '../types/adminSettings';
@@ -60,6 +61,13 @@ const ALL_NAV_ITEMS: {
     shortLabel: 'Quotes',
     testId: 'nav-quotations',
     icon: FileText,
+  },
+  {
+    id: 'kot',
+    label: 'Kitchen & KOT',
+    shortLabel: 'KOT',
+    testId: 'nav-kot',
+    icon: UtensilsCrossed,
   },
   {
     id: 'customers',
@@ -135,14 +143,14 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F7F9] text-slate-900 overflow-x-clip">
       <header className="sticky top-0 z-30 bg-white border-b border-slate-200">
-        <div className="max-w-[1600px] mx-auto px-3 sm:px-5 h-12 sm:h-14 flex items-center justify-between gap-2 sm:gap-4">
+        <div className="max-w-[1600px] mx-auto px-2.5 sm:px-5 min-h-12 sm:min-h-14 py-1 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3">
           {/* Left: Back to Billing + Brand */}
-          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 shrink-0">
             <button
               type="button"
               data-testid="workspace-back-to-billing"
               onClick={() => onNavigate('billing')}
-              className="h-8 sm:h-9 px-2.5 sm:px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              className="h-8 sm:h-9 px-2.5 sm:px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
               <ArrowLeft className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span>Billing</span>
@@ -200,7 +208,7 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
           </nav>
 
           {/* Right: Super Admin Toggle + Plan Status + Business Switcher + Role + Sign out */}
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 min-w-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 min-w-0 flex-wrap justify-end">
             {platformRole === 'super_admin' && onSwitchToConsole && (
               <div
                 data-testid="super-admin-mode-toggle"
@@ -294,12 +302,13 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
             {onSignOut && (
               <button
                 type="button"
+                data-testid="workspace-signout-btn"
                 onClick={onSignOut}
                 title="Sign out"
                 aria-label="Sign out"
-                className="h-8 sm:h-9 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                className="shrink-0 h-8 sm:h-9 px-2 sm:px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
-                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                <LogOut className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 <span className="hidden xl:inline">Sign out</span>
               </button>
             )}

@@ -40,7 +40,16 @@ import { InventoryModule } from './components/inventory/InventoryModule';
 import { MoneyFlowModule } from './components/moneyFlow/MoneyFlowModule';
 import { PartnerModule } from './components/partner/PartnerModule';
 import { QuotationModule } from './components/quotations/QuotationModule';
+import { KotSchedulerModule } from './components/kot/KotSchedulerModule';
 import { VoiceBillingModal } from './components/voice/VoiceBillingModal';
+import { playPaymentSuccessChime, playWarningTone } from './utils/soundCues';
+import {
+  BILLING_ZERO_SCROLL_CART_RAIL_CLASS,
+  BILLING_ZERO_SCROLL_GRID_CLASS,
+  BILLING_ZERO_SCROLL_MAIN_CLASS,
+  BILLING_ZERO_SCROLL_SECTION_CLASS,
+  BILLING_ZERO_SCROLL_SHELL_CLASS,
+} from './utils/viewportLayout';
 import {
   loadMoneyFlowBucket,
   saveMoneyFlowBucket,
@@ -53,6 +62,11 @@ import {
   loadQuotationsForBusiness,
   saveQuotationsForBusiness,
 } from './services/quotationStore';
+import {
+  loadKotBucket,
+  saveKotBucket,
+} from './services/kotStore';
+import { KotBusinessBucket } from './types/kot';
 import { MoneyFlowBusinessBucket } from './types/moneyFlow';
 import { PartnerBusinessBucket } from './types/partner';
 import { QuotationRecord } from './types/quotation';
@@ -70,7 +84,7 @@ import {
   saveBusinessDirectoryBucket,
   savePlatformState,
 } from './services/platformStore';
-import { AdminSettingsStore, AdminSettingsTab } from './types/adminSettings';
+import { AdminSettingsStore, AdminSettingsTab, TallyLedgerMapping } from './types/adminSettings';
 import { AuthSessionSource, PlatformState, StoreUser } from './types/platform';
 import {
   CASH_BILL_CUSTOMER,
@@ -498,6 +512,9 @@ export default function App() {
   const [quotations, setQuotations] = useState<QuotationRecord[]>(
     () => loadQuotationsForBusiness(activeBusinessConfig.businessId),
   );
+  const [kotBucket, setKotBucket] = useState<KotBusinessBucket>(
+    () => loadKotBucket(activeBusinessConfig.businessId),
+  );
   const [convertingQuotation, setConvertingQuotation] = useState<{
     id: string;
     quotationNumber: string;
@@ -647,12 +664,14 @@ export default function App() {
     const mfBucket = loadMoneyFlowBucket(targetBusinessId);
     const ptnBucket = loadPartnerBucket(targetBusinessId);
     const quoteList = loadQuotationsForBusiness(targetBusinessId);
+    const nextKot = loadKotBucket(targetBusinessId);
     setCustomerRecords(dirBucket.customers);
     setCustomerLedger(dirBucket.customerLedger);
     setAuditLogs(dirBucket.auditLogs);
     setMoneyFlowBucket(mfBucket);
     setPartnerBucket(ptnBucket);
     setQuotations(quoteList);
+    setKotBucket(nextKot);
     setConvertingQuotation(null);
     setManagedProducts(items);
     setStockMovements(movements);
@@ -1042,6 +1061,14 @@ export default function App() {
     [activeBusinessId],
   );
 
+  const handleUpdateKotBucket = useCallback(
+    (next: KotBusinessBucket) => {
+      setKotBucket(next);
+      saveKotBucket(activeBusinessId, next);
+    },
+    [activeBusinessId],
+  );
+
   const handleConvertQuotationToBillDraft = useCallback(
     (quotation: QuotationRecord) => {
       const draft = prepareBillDraftFromQuotation(quotation);
@@ -1298,6 +1325,7 @@ export default function App() {
   const handleCompletePayment = useCallback(
     (paymentMethod: PaymentMethod, amountTendered: number) => {
       if (!planBanner.canCreateNewBills) {
+        playWarningTone(Boolean(activeBusinessConfig.device.soundFeedback));
         showToast(
           'Licence expired or suspended — renew to save new bills. Existing data remains viewable and exportable.',
         );
@@ -1399,6 +1427,7 @@ export default function App() {
           }
         } catch (err) {
           if (err instanceof InsufficientStockError) {
+            playWarningTone(Boolean(activeBusinessConfig.device.soundFeedback));
             showToast(err.message);
             return;
           }
@@ -1468,6 +1497,7 @@ export default function App() {
         handleUpdateQuotations(nextQuotes);
       }
 
+      playPaymentSuccessChime(Boolean(activeBusinessConfig.device.soundFeedback));
       setCheckoutOpen(false);
       setMobileCartOpen(false);
       setActiveReceipt(finalCompletedBill);
@@ -3184,6 +3214,7 @@ export default function App() {
           platformRole={effectiveShopRole}
           platformStoreRecord={activeStore}
           onUpdateStoreUsers={handleUpdateStoreUsers}
+          onSignOut={handleSignOut}
         />
         <OfflineIndicator />
         {blockingStorageModal}
@@ -3194,6 +3225,7 @@ export default function App() {
   if (
     safeShopView === 'products' ||
     safeShopView === 'quotations' ||
+    safeShopView === 'kot' ||
     safeShopView === 'customers' ||
     safeShopView === 'vendors' ||
     safeShopView === 'money_flow' ||
@@ -3416,9 +3448,29 @@ export default function App() {
             />
           )}
 
+          {safeShopView === 'kot' && (
+            <KotSchedulerModule
+              businessId={activeBusinessId}
+              businessName={activeBusinessConfig.businessName}
+              isWithGst={
+                activeStore?.businessUnits.find((b) => b.businessId === activeBusinessId)
+                  ?.gstType === 'with_gst'
+              }
+              bucket={kotBucket}
+              currentCart={cart}
+              catalogProducts={managedProducts}
+              writable={isStoreAddOnWritable(activeStore, 'kot_scheduler').writable}
+              readOnlyReason={isStoreAddOnWritable(activeStore, 'kot_scheduler').reason}
+              actorName={actorName}
+              onUpdateBucket={handleUpdateKotBucket}
+              onNotify={showToast}
+            />
+          )}
+
           {safeShopView === 'exports' && (
             <ExportsComplianceModule
               actorRole={effectiveShopRole}
+              actorName={actorName}
               enabledAddons={activeStore?.enabledAddons ?? []}
               businessConfig={activeBusinessConfig}
               gstType={
@@ -3427,11 +3479,43 @@ export default function App() {
               }
               items={managedProducts}
               customers={customerRecords}
+              customerLedger={customerLedger}
               vendors={vendorRecords}
               invoices={recentBills}
               purchaseBills={purchaseBills}
               getCurrentBackupInput={getCurrentBusinessBackupInput}
               onApplyRestoredBackup={handleApplyRestoredBackup}
+              onSaveTallyLedgerMapping={(mapping: TallyLedgerMapping) => {
+                const updatedBiz = {
+                  ...activeBusinessConfig,
+                  tallyLedgerMapping: mapping,
+                  updatedAt: new Date().toISOString(),
+                };
+                handleSaveAdminSettings({
+                  ...adminSettings,
+                  businesses: {
+                    ...adminSettings.businesses,
+                    [activeBusinessId]: updatedBiz,
+                  },
+                });
+              }}
+              onToggleEinvoiceApplicable={(enabled: boolean) => {
+                const updatedBiz = {
+                  ...activeBusinessConfig,
+                  featureFlags: {
+                    ...activeBusinessConfig.featureFlags,
+                    einvoiceApplicable: enabled,
+                  },
+                  updatedAt: new Date().toISOString(),
+                };
+                handleSaveAdminSettings({
+                  ...adminSettings,
+                  businesses: {
+                    ...adminSettings.businesses,
+                    [activeBusinessId]: updatedBiz,
+                  },
+                });
+              }}
               onNotify={showToast}
             />
           )}
@@ -3463,6 +3547,7 @@ export default function App() {
 
   const handleAttemptOpenCheckout = () => {
     if (!planBanner.canCreateNewBills) {
+      playWarningTone(Boolean(activeBusinessConfig.device.soundFeedback));
       showToast(
         `Licence ${planBanner.status} — Renew to save new bills. Old bills & reports remain viewable and exportable.`,
       );
@@ -3472,7 +3557,10 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F6F7F9] text-slate-900">
+    <div
+      data-testid="billing-zero-scroll-shell"
+      className={BILLING_ZERO_SCROLL_SHELL_CLASS}
+    >
       <BillingHeader
         mode={mode}
         onModeChange={(nextMode) => setMode(nextMode)}
@@ -3524,7 +3612,7 @@ export default function App() {
       />
 
       {/* Main Responsive Billing Workspace */}
-      <main className="flex-1 max-w-[1600px] w-full mx-auto px-2 sm:px-5 py-2 sm:py-3.5 pb-16 lg:pb-4">
+      <main className={BILLING_ZERO_SCROLL_MAIN_CLASS}>
         <MobileModeSwitcher
           mode={mode}
           onModeChange={(nextMode) => setMode(nextMode)}
@@ -3603,7 +3691,7 @@ export default function App() {
 
         {/* Compact Non-Sticky Hybrid Status & Voice Quick Strip (read-only status in shop app) */}
         <div
-          className={`mb-2.5 px-2.5 sm:px-3 py-1.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${hybridBannerTone}`}
+          className={`shrink-0 mb-1.5 sm:mb-2 px-2.5 sm:px-3 py-1 rounded-xl border flex items-center justify-between gap-2 ${hybridBannerTone}`}
         >
           <div
             data-testid="billing-hybrid-status-btn"
@@ -3639,29 +3727,29 @@ export default function App() {
                 type="button"
                 data-testid="billing-voice-cta"
                 onClick={() => setVoiceModalOpen(true)}
-                className="h-7 px-2.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                className="h-7 px-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                title="Voice Billing · Tamil / EN / Tanglish"
+                aria-label="Voice Billing"
               >
                 <Mic className="w-3 h-3" aria-hidden="true" />
-                <span>Voice Billing</span>
-                <span className="hidden md:inline text-blue-100 font-normal">
-                  · Tamil / EN / Tanglish
-                </span>
+                <span>Voice</span>
               </button>
             </div>
           )}
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        <div className={BILLING_ZERO_SCROLL_GRID_CLASS}>
           {/* Primary Billing Canvas (8 cols on desktop) */}
           <section
             aria-label={`${mode} billing workspace`}
-            className="lg:col-span-8 xl:col-span-8 min-w-0"
+            className={BILLING_ZERO_SCROLL_SECTION_CLASS}
           >
             {mode === 'touch' && (
               <TouchBillingView
                 categories={CATEGORIES}
                 products={activeBillingProducts}
                 cart={cart}
+                soundEnabled={Boolean(activeBusinessConfig.device.soundFeedback)}
                 onSelectOrAddProduct={handleTouchSelectOrAdd}
                 onSetProductQty={(productId, qty) => handleUpdateQty(productId, qty)}
                 onRemoveProductWithUndo={(productId) => handleRemoveItem(productId)}
@@ -3673,6 +3761,7 @@ export default function App() {
                 products={activeBillingProducts}
                 cart={cart}
                 taxEnabled={taxEnabled}
+                soundEnabled={Boolean(activeBusinessConfig.device.soundFeedback)}
                 outOfStockBehavior={
                   effectiveFeatureFlags.outOfStockBehavior ??
                   (effectiveFeatureFlags.allowNegativeStock ? 'warn' : 'block')
@@ -3695,6 +3784,7 @@ export default function App() {
                 products={activeBillingProducts}
                 cart={cart}
                 taxEnabled={taxEnabled}
+                soundEnabled={Boolean(activeBusinessConfig.device.soundFeedback)}
                 onAddProduct={handleAddProduct}
                 onUpdateQty={handleUpdateQty}
                 onRemoveItem={handleRemoveItem}
@@ -3704,12 +3794,14 @@ export default function App() {
             {mode === 'scan' && (
               <ScanBillingView
                 products={activeBillingProducts}
+                soundEnabled={Boolean(activeBusinessConfig.device.soundFeedback)}
                 onAddProduct={handleAddProduct}
                 onAddUnknownBarcodeProduct={(barcode) => {
                   if (canAccessShopView(authSession.role, 'products', activeStore?.enabledAddons ?? [])) {
                     setPendingBarcodeForAdd(barcode);
                     setActiveView('products');
                   } else {
+                    playWarningTone(Boolean(activeBusinessConfig.device.soundFeedback));
                     showToast('Product management is not enabled for your role/store.');
                   }
                 }}
@@ -3718,7 +3810,7 @@ export default function App() {
           </section>
 
           {/* Desktop Right Cart Rail (4 cols) */}
-          <div className="hidden lg:block lg:col-span-4 xl:col-span-4 lg:sticky lg:top-[72px] lg:h-[calc(100vh-88px)]">
+          <div className={BILLING_ZERO_SCROLL_CART_RAIL_CLASS}>
             <CartPanel
               invoiceNumber={invoiceNumber}
               customer={selectedCustomer}

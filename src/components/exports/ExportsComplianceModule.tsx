@@ -1,8 +1,8 @@
 import React from 'react';
 import { FileSpreadsheet, Lock } from 'lucide-react';
-import { BusinessInvoiceConfig } from '../../types/adminSettings';
+import { BusinessInvoiceConfig, TallyLedgerMapping } from '../../types/adminSettings';
 import { CompletedBill } from '../../types/billing';
-import { CustomerRecord, VendorRecord } from '../../types/directory';
+import { CustomerLedgerEntry, CustomerRecord, VendorRecord } from '../../types/directory';
 import { ManagedProduct, PurchaseBill } from '../../types/inventory';
 import { AddonId, PlatformRole } from '../../types/platform';
 import {
@@ -22,16 +22,20 @@ import { TallyExportPanel } from '../admin/TallyExportPanel';
 
 interface ExportsComplianceModuleProps {
   actorRole: PlatformRole;
+  actorName?: string;
   enabledAddons: AddonId[];
   businessConfig: BusinessInvoiceConfig;
   gstType: 'with_gst' | 'without_gst';
   items: ManagedProduct[];
   customers: CustomerRecord[];
+  customerLedger?: CustomerLedgerEntry[];
   vendors: VendorRecord[];
   invoices: CompletedBill[];
   purchaseBills: PurchaseBill[];
   getCurrentBackupInput?: () => BusinessBackupStateInput | null;
   onApplyRestoredBackup?: (payload: KsBusinessBackupPayload) => void;
+  onSaveTallyLedgerMapping?: (mapping: TallyLedgerMapping) => void;
+  onToggleEinvoiceApplicable?: (enabled: boolean) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -47,16 +51,20 @@ const DisabledModuleNotice: React.FC<{ title: string }> = ({ title }) => (
 
 export const ExportsComplianceModule: React.FC<ExportsComplianceModuleProps> = ({
   actorRole,
+  actorName = 'Shop Admin',
   enabledAddons,
   businessConfig,
   gstType,
   items,
   customers,
+  customerLedger = [],
   vendors,
   invoices,
   purchaseBills,
   getCurrentBackupInput,
   onApplyRestoredBackup,
+  onSaveTallyLedgerMapping,
+  onToggleEinvoiceApplicable,
   onNotify,
 }) => {
   const gstAllowed = isGstFilingAllowed(actorRole, enabledAddons);
@@ -82,10 +90,13 @@ export const ExportsComplianceModule: React.FC<ExportsComplianceModuleProps> = (
       {gstAllowed ? (
         <GstFilingPanel
           actorRole={actorRole}
+          actorName={actorName}
           businessConfig={businessConfig}
           invoices={invoices}
           purchaseBills={purchaseBills}
           items={items}
+          customerLedger={customerLedger}
+          customers={customers}
           onNotify={onNotify}
         />
       ) : (
@@ -95,10 +106,12 @@ export const ExportsComplianceModule: React.FC<ExportsComplianceModuleProps> = (
       {ewayAllowed ? (
         <EwayEinvoicePanel
           actorRole={actorRole}
+          actorName={actorName}
           businessConfig={businessConfig}
           gstType={gstType}
           invoices={invoices}
           items={items}
+          onToggleEinvoiceApplicable={onToggleEinvoiceApplicable}
           onNotify={onNotify}
         />
       ) : (
@@ -108,6 +121,7 @@ export const ExportsComplianceModule: React.FC<ExportsComplianceModuleProps> = (
       {tallyAllowed ? (
         <TallyExportPanel
           actorRole={actorRole}
+          actorName={actorName}
           enabledAddons={enabledAddons}
           businessConfig={businessConfig}
           gstType={gstType}
@@ -116,6 +130,7 @@ export const ExportsComplianceModule: React.FC<ExportsComplianceModuleProps> = (
           vendors={vendors}
           invoices={invoices}
           purchaseBills={purchaseBills}
+          onSaveLedgerMapping={onSaveTallyLedgerMapping}
           onNotify={onNotify}
         />
       ) : (
@@ -125,6 +140,7 @@ export const ExportsComplianceModule: React.FC<ExportsComplianceModuleProps> = (
       {backupAllowed && getCurrentBackupInput && onApplyRestoredBackup ? (
         <DatabaseBackupPanel
           actorRole={actorRole}
+          actorName={actorName}
           getCurrentBackupInput={getCurrentBackupInput}
           onApplyRestoredBackup={onApplyRestoredBackup}
           onNotify={onNotify}

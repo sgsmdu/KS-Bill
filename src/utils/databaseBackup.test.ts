@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createInitialPlatformState } from '../data/platformSeed';
 import { MemoryStorage } from '../repositories/localBillingRepository';
 import { CompletedBill } from '../types/billing';
@@ -10,9 +11,11 @@ import {
   BUSINESS_BACKUP_SCHEMA,
   BusinessBackupStateInput,
   KsBusinessBackupPayload,
+  computeSha256Hex,
   createBusinessJsonBackup,
   generateBusinessSpreadsheetCsvs,
   inspectBusinessBackupJson,
+  loadBackupAuditLogs,
   loadRecordedBackupTimestamp,
   mergeRestoredBusinessSettings,
   restoreBusinessBackupFromJson,
@@ -382,4 +385,89 @@ test('Restore warns and blocks an older backup timestamp unless explicitly overr
     /Invalid JSON file/i,
   );
   assert.equal(applyCalls, 1);
+});
+
+test('Backup attaches FIPS 180-4 SHA-256 checksum, blocks tampered backups, previews counts, and logs audit trail on export & restore', () => {
+  const mem = new MemoryStorage();
+  const bizId = 'biz-ks-electronics';
+  const ts = '2026-12-20T09:00:00.000Z';
+
+  // Confirm pure TS SHA-256 matches Node.js crypto SHA-256 byte-for-byte
+  const sampleMsg = 'KS Billing GST Export Checksum Test';
+  assert.equal(
+    computeSha256Hex(sampleMsg),
+    createHash('sha256').update(sampleMsg, 'utf8').digest('hex'),
+  );
+
+  const input = makeBackupInput({
+    businessId: bizId,
+    ts,
+    items: [
+      makeProduct(bizId, 'p1', 'Item A', ts),
+      makeProduct(bizId, 'p2', 'Item B', ts),
+    ],
+    invoices: [makeInvoice(bizId, 'INV-900', ts)],
+  });
+
+  const { payload, jsonText } = createBusinessJsonBackup(input, {
+    exportedAt: ts,
+    storage: mem,
+    actorName: 'Anitha Admin',
+    actorRole: 'admin',
+  });
+  assert.equal(payload.checksumAlgorithm, 'SHA-256');
+  assert.equal(payload.checksumSha256.length, 64);
+
+  // Tampered backup data fails SHA-256 verification before restore
+  const tampered = JSON.parse(jsonText) as KsBusinessBackupPayload;
+  tampered.data.items[0].name = 'Tampered Name';
+  const tamperedCheck = inspectBusinessBackupJson({
+    jsonText: JSON.stringify(tampered),
+    activeStoreId: input.store.id,
+    activeBusinessId: bizId,
+    activeBusinessName: 'KS Electronics & Systems',
+    currentState: input,
+    storage: mem,
+  });
+  assert.equal(tamperedCheck.valid, false);
+  assert.equal(tamperedCheck.checksumVerified, false);
+  assert.match(tamperedCheck.error || '', /SHA-256 mismatch/i);
+
+  // CSV export writes audit entry
+  generateBusinessSpreadsheetCsvs({
+    businessId: bizId,
+    businessName: 'KS Electronics & Systems',
+    invoices: input.invoices,
+    items: input.items,
+    customers: input.customers,
+    vendors: input.vendors,
+    actorName: 'Anitha Admin',
+    actorRole: 'admin',
+    recordAudit: true,
+    storage: mem,
+  });
+
+  // Restore verifies checksum, provides preview counts, and logs audit entry
+  const restoreRes = restoreBusinessBackupFromJson(jsonText, {
+    activeStoreId: input.store.id,
+    activeBusinessId: bizId,
+    activeBusinessName: 'KS Electronics & Systems',
+    actorName: 'Anitha Admin',
+    actorRole: 'admin',
+    currentState: input,
+    storage: mem,
+    applyRestoredData: () => {},
+  });
+  assert.equal(restoreRes.restored, true);
+  assert.equal(restoreRes.inspection.checksumVerified, true);
+  assert.equal(restoreRes.inspection.summary?.itemCount, 2);
+  assert.equal(restoreRes.inspection.summary?.invoiceCount, 1);
+
+  const audits = loadBackupAuditLogs(bizId, mem);
+  assert.equal(audits.length, 3); // json export + csv export + restore
+  assert.equal(audits[0].action, 'backup_restore');
+  assert.equal(audits[0].who, 'Anitha Admin');
+  assert.ok(audits[0].scope.includes('2 items'));
+  assert.equal(audits[1].action, 'backup_export_csv');
+  assert.equal(audits[2].action, 'backup_export_json');
 });

@@ -17,7 +17,11 @@ import {
 import { ManagedProduct } from '../types/inventory';
 import { PlatformRole } from '../types/platform';
 import { calculateLineMetrics, round2 } from './billing';
-import { normalizeGstUqc } from './gstReturns';
+import {
+  extractStateCodeFromPos,
+  normalizeGstUqc,
+  requireSupplierStateCode,
+} from './gstReturns';
 import { extractMoneyFlowDateOnly } from './moneyFlowLogic';
 import { escapeTallyXml } from './tallyXml';
 
@@ -44,13 +48,19 @@ function getSupplierGstin(config?: BusinessInvoiceConfig, override?: string): st
     .toUpperCase();
 }
 
-function resolveStateCodeNum(gstin: string | undefined, fallback = 33): number {
+function resolvePartyStateCodeNum(
+  gstin: string | undefined,
+  placeOfSupply: string | undefined,
+  supplierState: number,
+): number {
   const c = (gstin || '').trim().toUpperCase();
   if (/^\d{2}[A-Z0-9]{13}$/.test(c)) {
     const n = parseInt(c.slice(0, 2), 10);
     if (Number.isFinite(n) && n >= 1 && n <= 38) return n;
   }
-  return fallback;
+  const explicit = extractStateCodeFromPos(placeOfSupply);
+  if (explicit) return parseInt(explicit, 10);
+  return supplierState;
 }
 
 function toDdMmYyyySlash(isoDate: string): string {
@@ -114,6 +124,7 @@ export interface EwayExportPrepParams {
   gstType: 'with_gst' | 'without_gst';
   config?: BusinessInvoiceConfig;
   gstinOverride?: string;
+  einvoiceApplicable?: boolean;
   bucket: EwayEinvoiceBusinessBucket;
   invoices: CompletedBill[];
   items: ManagedProduct[];
@@ -126,6 +137,7 @@ export interface EwayExportPrepParams {
 export interface EwayPreExportValidation {
   activeInvoices: CompletedBill[];
   cancelledExcludedCount: number;
+  blockingErrors: EwayValidationWarning[];
   warnings: EwayValidationWarning[];
   requiresAdminVerification: boolean;
 }
@@ -195,18 +207,28 @@ export function validateEwayEinvoiceDraft(
     (inv) => inv.status !== 'Cancelled' && inv.status !== 'Returned',
   );
   const cancelledExcludedCount = inRange.length - activeInvoices.length;
+  const blockingErrors: EwayValidationWarning[] = [];
   const warnings: EwayValidationWarning[] = [];
 
   const supplierGstin = getSupplierGstin(params.config, params.gstinOverride);
+  let supplierState: number | null = null;
   if (params.gstType === 'without_gst' || !isValidGstin(supplierGstin)) {
+    const msg =
+      params.gstType === 'without_gst'
+        ? 'Active business is marked Without-GST (a valid 15-char Shop GSTIN is required to derive state code before exporting).'
+        : 'Shop GSTIN is missing or invalid. Enter a valid 15-character Shop GSTIN to derive the state code before exporting.';
+    blockingErrors.push({
+      id: 'err-supplier-gstin',
+      code: 'MISSING_SUPPLIER_GSTIN',
+      message: msg,
+    });
     warnings.push({
       id: 'warn-supplier-gstin',
       code: 'MISSING_SUPPLIER_GSTIN',
-      message:
-        params.gstType === 'without_gst'
-          ? 'Active business is marked Without-GST (valid 15-char Supplier GSTIN required for NIC upload).'
-          : 'Supplier GSTIN is missing or invalid (expected 15-character GSTIN).',
+      message: msg,
     });
+  } else {
+    supplierState = parseInt(requireSupplierStateCode(supplierGstin), 10);
   }
 
   if (activeInvoices.length === 0) {
@@ -217,13 +239,16 @@ export function validateEwayEinvoiceDraft(
     });
   }
 
-  const supplierState = resolveStateCodeNum(supplierGstin, 33);
+  const effectiveSupplierState = supplierState ?? 0;
 
   for (const inv of activeInvoices) {
     const meta =
       params.bucket.metaByInvoiceNumber[inv.invoiceNumber] ??
       createDefaultInvoiceComplianceMeta(bizId, inv.invoiceNumber);
     const custGstin = (inv.customer?.gstin || '').trim().toUpperCase();
+    const explicitPos = extractStateCodeFromPos(
+      inv.placeOfSupply ?? inv.customer?.placeOfSupply,
+    );
 
     if (custGstin && !isValidGstin(custGstin)) {
       warnings.push({
@@ -232,25 +257,36 @@ export function validateEwayEinvoiceDraft(
         code: 'INVALID_POS_OR_GSTIN',
         message: `${inv.invoiceNumber}: Recipient GSTIN "${custGstin}" is not a valid 15-char GSTIN.`,
       });
-    } else if (!custGstin) {
+    } else if (!custGstin && !explicitPos) {
       warnings.push({
         id: `warn-b2c-pos-${inv.invoiceNumber}`,
         invoiceNumber: inv.invoiceNumber,
         code: 'INVALID_POS_OR_GSTIN',
-        message: `${inv.invoiceNumber}: Unregistered/Cash buyer (no Buyer GSTIN for B2B IRN; defaults POS to ${String(supplierState).padStart(2, '0')}).`,
+        message: `${inv.invoiceNumber}: Missing Place of Supply for unregistered buyer (uses shop state ${supplierState ? String(supplierState).padStart(2, '0') : 'required GSTIN'}).`,
       });
     }
 
-    const buyerState = isValidGstin(custGstin)
-      ? resolveStateCodeNum(custGstin, supplierState)
-      : supplierState;
-    const lines = resolveLineBreakup(inv, productMap, supplierState, buyerState);
+    const buyerState = resolvePartyStateCodeNum(
+      custGstin,
+      inv.placeOfSupply ?? inv.customer?.placeOfSupply,
+      effectiveSupplierState,
+    );
+    const lines = resolveLineBreakup(
+      inv,
+      productMap,
+      effectiveSupplierState,
+      buyerState,
+    );
 
     let missingHsn = false;
+    let zeroTaxRate = false;
     let sumTax = 0;
     for (const l of lines) {
       if (!l.hsn || !/^\d{4,8}$/.test(l.hsn) || !l.uqc) {
         missingHsn = true;
+      }
+      if (l.rate === 0) {
+        zeroTaxRate = true;
       }
       sumTax = round2(sumTax + l.igst + l.cgst + l.sgst);
     }
@@ -260,6 +296,14 @@ export function validateEwayEinvoiceDraft(
         invoiceNumber: inv.invoiceNumber,
         code: 'MISSING_HSN_UQC',
         message: `${inv.invoiceNumber}: One or more items are missing a 4-8 digit HSN code or valid UQC.`,
+      });
+    }
+    if (zeroTaxRate) {
+      warnings.push({
+        id: `warn-zero-${inv.invoiceNumber}`,
+        invoiceNumber: inv.invoiceNumber,
+        code: 'ZERO_TAX_RATE',
+        message: `${inv.invoiceNumber}: Contains 0% tax-rate / tax-disabled item line(s).`,
       });
     }
 
@@ -294,6 +338,7 @@ export function validateEwayEinvoiceDraft(
   return {
     activeInvoices,
     cancelledExcludedCount,
+    blockingErrors,
     warnings,
     requiresAdminVerification: warnings.length > 0,
   };
@@ -305,6 +350,9 @@ function assertExportGate(
 ): void {
   if (params.actorRole === 'cashier' || params.actorRole === 'owner') {
     throw new Error('Only Shop Admin can export E-Way Bill and E-Invoice files.');
+  }
+  if (validation.blockingErrors.length > 0) {
+    throw new Error(validation.blockingErrors[0].message);
   }
   if (validation.requiresAdminVerification && !params.adminVerified) {
     throw new Error(
@@ -322,7 +370,7 @@ export function buildEwayBillExport(params: EwayExportPrepParams): {
 
   const bizId = params.businessId;
   const supplierGstin = getSupplierGstin(params.config, params.gstinOverride);
-  const supplierState = resolveStateCodeNum(supplierGstin, 33);
+  const supplierState = parseInt(requireSupplierStateCode(supplierGstin), 10);
   const productMap = new Map(
     params.items
       .filter((i) => !i.businessId || i.businessId === bizId)
@@ -334,9 +382,11 @@ export function buildEwayBillExport(params: EwayExportPrepParams): {
       params.bucket.metaByInvoiceNumber[inv.invoiceNumber] ??
       createDefaultInvoiceComplianceMeta(bizId, inv.invoiceNumber);
     const custGstin = (inv.customer?.gstin || '').trim().toUpperCase();
-    const buyerState = isValidGstin(custGstin)
-      ? resolveStateCodeNum(custGstin, supplierState)
-      : supplierState;
+    const buyerState = resolvePartyStateCodeNum(
+      custGstin,
+      inv.placeOfSupply ?? inv.customer?.placeOfSupply,
+      supplierState,
+    );
     const isInter = buyerState !== supplierState;
     const lines = resolveLineBreakup(inv, productMap, supplierState, buyerState);
 
@@ -404,16 +454,27 @@ export function buildEwayBillExport(params: EwayExportPrepParams): {
   };
 }
 
+export function isEinvoiceApplicableForBusiness(
+  config?: BusinessInvoiceConfig,
+  override?: boolean,
+): boolean {
+  if (override !== undefined) return override;
+  return Boolean(config?.featureFlags?.einvoiceApplicable);
+}
+
 export function buildEInvoiceExport(params: EwayExportPrepParams): {
   payload: EInvoiceJsonPayload;
   validation: EwayPreExportValidation;
 } {
+  if (!isEinvoiceApplicableForBusiness(params.config, params.einvoiceApplicable)) {
+    throw new Error('E-Invoice is not enabled for this business. Enable "E-invoice applicable" in business settings first.');
+  }
   const validation = validateEwayEinvoiceDraft(params);
   assertExportGate(validation, params);
 
   const bizId = params.businessId;
   const supplierGstin = getSupplierGstin(params.config, params.gstinOverride);
-  const supplierState = resolveStateCodeNum(supplierGstin, 33);
+  const supplierState = parseInt(requireSupplierStateCode(supplierGstin), 10);
   const productMap = new Map(
     params.items
       .filter((i) => !i.businessId || i.businessId === bizId)
@@ -426,7 +487,11 @@ export function buildEInvoiceExport(params: EwayExportPrepParams): {
       createDefaultInvoiceComplianceMeta(bizId, inv.invoiceNumber);
     const custGstin = (inv.customer?.gstin || '').trim().toUpperCase();
     const isB2B = isValidGstin(custGstin);
-    const buyerState = isB2B ? resolveStateCodeNum(custGstin, supplierState) : supplierState;
+    const buyerState = resolvePartyStateCodeNum(
+      custGstin,
+      inv.placeOfSupply ?? inv.customer?.placeOfSupply,
+      supplierState,
+    );
     const lines = resolveLineBreakup(inv, productMap, supplierState, buyerState);
 
     const assVal = round2(lines.reduce((s, l) => s + l.taxable, 0));

@@ -3,12 +3,16 @@ import assert from 'node:assert/strict';
 import { CompletedBill } from '../types/billing';
 import { ManagedProduct, PurchaseBill } from '../types/inventory';
 import {
+  GSTR1_B2CL_THRESHOLD,
+  GSTR1_SCHEMA_VERSION,
+  GSTR3B_SCHEMA_VERSION,
   buildGstr1Report,
   buildGstr3bReport,
   formatFilingPeriodMmYyyy,
   generateGstr1Csv,
   generateGstr3bCsv,
   getMonthDateBounds,
+  validateGstPreExport,
 } from './gstReturns';
 
 function makeItem(params: {
@@ -471,4 +475,181 @@ test('GSTR-3B outward taxable, intra/inter-state split, purchase ITC, and net ta
   assert.equal(rep.payload.tax_pmt.netPayable.samt, 400);
   assert.equal(rep.payload.tax_pmt.netPayable.total, 800);
   assert.equal(rep.payload.tax_pmt.excessItcCredit.iamt, 300);
+});
+
+test('GSTR-1 handles CDNR/CDNUR from returns & notes, B2CL above threshold, schemaVersion constants, and missing Shop GSTIN block', () => {
+  const bizId = 'biz-gst-fixes';
+  const kaShopGstin = '29AABCK7740M1Z4'; // Karnataka state code 29 (NO hardcoded 33)
+
+  const server = makeItem({
+    id: 'it-srv',
+    businessId: bizId,
+    name: 'Rack Server',
+    hsnCode: '8471',
+    unit: 'pcs',
+    taxRate: 18,
+  });
+
+  const missingHsnItem = makeItem({
+    id: 'it-nohsn',
+    businessId: bizId,
+    name: 'Loose Adapter',
+    hsnCode: '',
+    unit: 'pcs',
+    taxRate: 0,
+  });
+
+  // Inter-state B2C above GSTR1_B2CL_THRESHOLD (250,000) -> goes to B2CL
+  const b2clInv = makeBill({
+    businessId: bizId,
+    invoiceNumber: 'INV-B2CL-1',
+    date: '2026-12-05',
+    lines: [{ item: server, rate: 260000, qty: 1 }],
+  });
+  b2clInv.customer.placeOfSupply = '27-Maharashtra';
+
+  // Returned invoice with registered GSTIN -> goes to CDNR
+  const retRegistered = makeBill({
+    businessId: bizId,
+    invoiceNumber: 'INV-RET-REG',
+    date: '2026-12-08',
+    customerGstin: '29AAACT1111A1Z1',
+    status: 'Returned',
+    lines: [{ item: server, rate: 10000, qty: 1 }],
+  });
+
+  // Returned invoice without GSTIN -> goes to CDNUR
+  const retUnregistered = makeBill({
+    businessId: bizId,
+    invoiceNumber: 'INV-RET-UREG',
+    date: '2026-12-09',
+    status: 'Returned',
+    lines: [{ item: server, rate: 5000, qty: 1 }],
+  });
+  retUnregistered.customer.placeOfSupply = '33-Tamil Nadu';
+
+  // Cancelled invoice -> ONLY in doc_issue cancel counts
+  const cancelledInv = makeBill({
+    businessId: bizId,
+    invoiceNumber: 'INV-CANC-1',
+    date: '2026-12-10',
+    status: 'Cancelled',
+    lines: [{ item: server, rate: 9000, qty: 1 }],
+  });
+
+  // Pre-export validation with missing HSN + invalid GSTIN + missing POS + zero tax rate
+  const warnInv = makeBill({
+    businessId: bizId,
+    invoiceNumber: 'INV-WARN',
+    date: '2026-12-11',
+    customerGstin: 'BADGSTIN',
+    taxEnabled: false,
+    lines: [{ item: missingHsnItem, rate: 500, qty: 1 }],
+  });
+
+  // Missing Shop GSTIN MUST block export with clear error (no fallback to 33)
+  assert.throws(
+    () =>
+      buildGstr1Report({
+        businessId: bizId,
+        businessName: 'Bengaluru Tech',
+        gstinOverride: '',
+        invoices: [b2clInv],
+        items: [server],
+        fromDate: '2026-12-01',
+        toDate: '2026-12-31',
+      }),
+    /Shop GSTIN is missing or invalid/i,
+  );
+  assert.throws(
+    () =>
+      buildGstr3bReport({
+        businessId: bizId,
+        businessName: 'Bengaluru Tech',
+        gstinOverride: '',
+        invoices: [b2clInv],
+        purchaseBills: [],
+        items: [server],
+        fromDate: '2026-12-01',
+        toDate: '2026-12-31',
+      }),
+    /Shop GSTIN is missing or invalid/i,
+  );
+
+  // Pre-export validation catches all requested anomalies before download
+  const blockedValidation = validateGstPreExport({
+    businessId: bizId,
+    gstinOverride: '',
+    invoices: [warnInv],
+    items: [missingHsnItem],
+    fromDate: '2026-12-01',
+    toDate: '2026-12-31',
+  });
+  assert.equal(blockedValidation.canExport, false);
+  assert.equal(blockedValidation.blockingErrors.length, 1);
+
+  const warningValidation = validateGstPreExport({
+    businessId: bizId,
+    gstinOverride: kaShopGstin,
+    invoices: [b2clInv, warnInv],
+    items: [server, missingHsnItem],
+    fromDate: '2026-12-01',
+    toDate: '2026-12-31',
+  });
+  assert.equal(warningValidation.canExport, true);
+  assert.equal(warningValidation.supplierStateCode, '29');
+  assert.equal(warningValidation.counts.missingHsn, 1);
+  assert.equal(warningValidation.counts.invalidGstin, 1);
+  assert.equal(warningValidation.counts.zeroTaxRate, 1);
+
+  const rep = buildGstr1Report({
+    businessId: bizId,
+    businessName: 'Bengaluru Tech',
+    gstinOverride: kaShopGstin,
+    b2clThreshold: GSTR1_B2CL_THRESHOLD,
+    invoices: [b2clInv, retRegistered, retUnregistered, cancelledInv],
+    items: [server],
+    fromDate: '2026-12-01',
+    toDate: '2026-12-31',
+    creditDebitNotes: [
+      {
+        noteType: 'D',
+        noteNumber: 'DN-001',
+        date: '2026-12-12',
+        customerGstin: '29AAACT1111A1Z1',
+        taxableAmount: 2000,
+        taxRate: 18,
+      },
+    ],
+  });
+
+  assert.equal(rep.payload.schemaVersion, GSTR1_SCHEMA_VERSION);
+  assert.equal(rep.payload.version, GSTR1_SCHEMA_VERSION);
+  assert.equal(rep.payload.b2cl.length, 1);
+  assert.equal(rep.payload.b2cl[0].pos, '27');
+  assert.equal(rep.payload.b2cl[0].inv[0].inum, 'INV-B2CL-1');
+  assert.equal(rep.summary.b2clInvoiceCount, 1);
+  assert.equal(rep.summary.cdnrCount, 2); // Returned INV-RET-REG + Debit Note DN-001
+  assert.equal(rep.summary.cdnurCount, 1); // Returned INV-RET-UREG
+  assert.equal(rep.summary.cancelledDocCount, 1);
+  assert.ok(!JSON.stringify(rep.payload.b2cl).includes('INV-CANC-1'));
+  assert.ok(!JSON.stringify(rep.payload.b2b).includes('INV-CANC-1'));
+
+  const gstr1Csv = generateGstr1Csv(rep);
+  assert.match(gstr1Csv, /B2CL/);
+  assert.match(gstr1Csv, /CDNR/);
+  assert.match(gstr1Csv, /CDNUR/);
+
+  const rep3b = buildGstr3bReport({
+    businessId: bizId,
+    businessName: 'Bengaluru Tech',
+    gstinOverride: kaShopGstin,
+    invoices: [b2clInv],
+    purchaseBills: [],
+    items: [server],
+    fromDate: '2026-12-01',
+    toDate: '2026-12-31',
+  });
+  assert.equal(rep3b.payload.schemaVersion, GSTR3B_SCHEMA_VERSION);
+  assert.equal(rep3b.payload.sup_details.osup_det.iamt, 46800); // Inter-state 29 -> 27 IGST
 });

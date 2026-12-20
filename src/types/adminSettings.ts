@@ -9,6 +9,18 @@ export type PrintFontSize = 'small' | 'medium' | 'large';
 export type A4ColorTheme = 'slate' | 'blue' | 'emerald';
 export type A4HeaderAlignment = 'left' | 'center' | 'right';
 
+export interface TallyLedgerMapping {
+  sales: string;
+  purchase: string;
+  cgst: string;
+  sgst: string;
+  igst: string;
+  roundOff: string;
+  discount: string;
+  cash: string;
+  bank: string;
+}
+
 export interface DocumentPrintMeta {
   headerTitle: string;
   headerSubtext: string;
@@ -52,6 +64,7 @@ export interface BusinessFeatureFlags {
   ocrProvider: OcrProviderType;
   purchasePricingMode: PricingCalcMode;
   voiceGeminiFallbackEnabled: boolean;
+  einvoiceApplicable?: boolean;
 }
 
 export interface A4TemplateConfig {
@@ -164,6 +177,7 @@ export interface BusinessInvoiceConfig {
   whatsapp: WhatsAppSettingsConfig;
   pdf: PdfDocumentSettingsConfig;
   device: DeviceSettingsConfig;
+  tallyLedgerMapping?: TallyLedgerMapping;
   updatedAt: string;
 }
 

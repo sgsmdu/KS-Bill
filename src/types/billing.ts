@@ -49,6 +49,7 @@ export interface Customer {
   phone: string;
   gstin?: string;
   city?: string;
+  placeOfSupply?: string;
   type: 'Cash Bill' | 'Retail' | 'Business';
 }
 
@@ -154,6 +155,9 @@ export interface CompletedBill {
   status?: CompletedBillStatus;
   cancelledAt?: string;
   cancellationReason?: string;
+  placeOfSupply?: string;
+  originalInvoiceNumber?: string;
+  originalInvoiceDate?: string;
   reissuedFromBillId?: string;
   reissuedFromInvoiceNumber?: string;
   reissuedToInvoiceNumber?: string;

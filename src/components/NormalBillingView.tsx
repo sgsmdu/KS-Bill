@@ -29,11 +29,13 @@ import {
   reduceNormalQtyKey,
   reduceNormalSearchKey,
 } from '../utils/normalBillingSearch';
+import { playWarningTone } from '../utils/soundCues';
 
 interface NormalBillingViewProps {
   products: Product[];
   cart: CartItem[];
   taxEnabled: boolean;
+  soundEnabled?: boolean;
   outOfStockBehavior?: OutOfStockBehavior;
   instantExactAdd?: boolean;
   searchShortcutHint?: string;
@@ -49,6 +51,7 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
   products,
   cart,
   taxEnabled,
+  soundEnabled = true,
   outOfStockBehavior = 'block',
   instantExactAdd = false,
   searchShortcutHint = 'Alt+S',
@@ -161,6 +164,9 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
     });
 
     setFlow(res.state);
+    if (res.state.feedback?.type === 'error') {
+      playWarningTone(soundEnabled);
+    }
     if (res.commit) {
       applyCommitEffect(res.commit);
       focusSearchInputSync();
@@ -178,6 +184,9 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
       outOfStockBehavior,
     });
     setFlow(res.state);
+    if (res.state.feedback?.type === 'error') {
+      playWarningTone(soundEnabled);
+    }
     if (res.commit) {
       applyCommitEffect(res.commit);
       // Synchronous focus back to search box keeps mobile virtual keyboard open
@@ -210,6 +219,7 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
       behavior: outOfStockBehavior,
     });
     if (!stockCheck.allowed) {
+      playWarningTone(soundEnabled);
       setFlow((prev) => ({
         ...prev,
         feedback: { type: 'error', message: stockCheck.blockReason || 'Out of stock.' },
@@ -238,11 +248,14 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
       : null;
 
   return (
-    <div className="flex flex-col gap-3">
+    <div
+      data-testid="normal-billing-view"
+      className="h-full min-h-0 flex flex-col gap-2 overflow-hidden"
+    >
       {/* Fast Keyboard-First Entry Bar */}
       <div
         ref={containerRef}
-        className="bg-white border border-slate-200 rounded-xl p-3 sm:p-4 space-y-2.5"
+        className="shrink-0 bg-white border border-slate-200 rounded-xl p-2.5 sm:p-3.5 space-y-2"
       >
         <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2.5">
           {/* Search Input */}
@@ -590,8 +603,8 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
       </div>
 
       {/* Invoice Line Items Table */}
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
+      <div className="flex-1 min-h-0 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
+        <div className="shrink-0 px-3.5 py-2 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
           <h2 className="text-xs font-bold text-slate-800 tracking-tight">
             Invoice Line Items
           </h2>
@@ -601,17 +614,16 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
         </div>
 
         {cart.length === 0 ? (
-          <div className="px-6 py-10 text-center">
+          <div className="px-4 py-6 text-center flex-1 flex flex-col items-center justify-center">
             <p className="text-sm font-semibold text-slate-800">
               Ready for fast keyboard billing
             </p>
             <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
-              Type a shortcut #, English/Tamil name, barcode, or &ldquo;3*dell&rdquo; above, then
-              press Enter → Qty → Enter.
+              Type shortcut #, name, or barcode above, then press Enter.
             </p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="flex-1 min-h-0 overflow-auto ks-scroll-y">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/40 text-[11px] font-semibold text-slate-500">

@@ -36,7 +36,8 @@ export type AddonId =
   | 'quotation'
   | 'loyalty_crm'
   | 'ecommerce_sync'
-  | 'tally_export';
+  | 'tally_export'
+  | 'kot_scheduler';
 
 export type AddonCatalogStatus = 'completed' | 'build_on_process';
 

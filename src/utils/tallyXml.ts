@@ -1,9 +1,14 @@
-import { BusinessInvoiceConfig } from '../types/adminSettings';
+import { BusinessInvoiceConfig, TallyLedgerMapping } from '../types/adminSettings';
 import { CompletedBill } from '../types/billing';
 import { CustomerRecord, VendorRecord } from '../types/directory';
 import { ManagedProduct, PurchaseBill } from '../types/inventory';
+import { createDefaultTallyLedgerMapping } from './adminSettings';
 import { calculateLineMetrics, round2 } from './billing';
-import { normalizeGstUqc } from './gstReturns';
+import {
+  extractStateCodeFromPos,
+  normalizeGstUqc,
+  requireSupplierStateCode,
+} from './gstReturns';
 import { extractMoneyFlowDateOnly } from './moneyFlowLogic';
 
 export interface TallyExportInput {
@@ -12,6 +17,7 @@ export interface TallyExportInput {
   gstType: 'with_gst' | 'without_gst';
   config?: BusinessInvoiceConfig;
   gstinOverride?: string;
+  ledgerMapping?: Partial<TallyLedgerMapping>;
   items: ManagedProduct[];
   customers: CustomerRecord[];
   vendors: VendorRecord[];
@@ -59,14 +65,40 @@ function toTallyDate(isoDate: string): string {
   return isoDate.replace(/-/g, '').slice(0, 8);
 }
 
+export function resolveTallyLedgerMapping(
+  config?: BusinessInvoiceConfig,
+  override?: Partial<TallyLedgerMapping>,
+): TallyLedgerMapping {
+  const defaults = createDefaultTallyLedgerMapping();
+  const base = config?.tallyLedgerMapping ?? {};
+  const merged = { ...defaults, ...base, ...override };
+  return {
+    sales: merged.sales.trim() || defaults.sales,
+    purchase: merged.purchase.trim() || defaults.purchase,
+    cgst: merged.cgst.trim() || defaults.cgst,
+    sgst: merged.sgst.trim() || defaults.sgst,
+    igst: merged.igst.trim() || defaults.igst,
+    roundOff: merged.roundOff.trim() || defaults.roundOff,
+    discount: merged.discount.trim() || defaults.discount,
+    cash: merged.cash.trim() || defaults.cash,
+    bank: merged.bank.trim() || defaults.bank,
+  };
+}
+
 function isValidGstin(gstin: string | undefined): boolean {
   const c = (gstin || '').trim().toUpperCase();
   return c.length === 15 && /^\d{2}[A-Z0-9]{13}$/.test(c);
 }
 
-function resolveStateCode(gstin: string | undefined, fallback = '33'): string {
+function resolvePartyStateCode(
+  gstin: string | undefined,
+  placeOfSupply: string | undefined,
+  supplierPos: string,
+): string {
   const c = (gstin || '').trim().toUpperCase();
-  return /^\d{2}[A-Z0-9]{13}$/.test(c) ? c.slice(0, 2) : fallback;
+  if (/^\d{2}[A-Z0-9]{13}$/.test(c)) return c.slice(0, 2);
+  const explicit = extractStateCodeFromPos(placeOfSupply);
+  return explicit || supplierPos;
 }
 
 function getSupplierGstin(input: TallyExportInput): string {
@@ -122,9 +154,10 @@ function ledgerBlock(params: {
 export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult {
   const bizId = input.businessId;
   const companyName = input.businessName.trim() || bizId;
-  const supplierGstin = getSupplierGstin(input);
-  const supplierPos = resolveStateCode(supplierGstin, '33');
   const isWithGst = input.gstType === 'with_gst';
+  const supplierGstin = getSupplierGstin(input);
+  const supplierPos = isWithGst ? requireSupplierStateCode(supplierGstin) : '';
+  const mapping = resolveTallyLedgerMapping(input.config, input.ledgerMapping);
 
   // Strict per-business scoping
   const scopedItems = input.items.filter((i) => !i.businessId || i.businessId === bizId);
@@ -207,8 +240,8 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
       custName.toLowerCase() === 'cash bill' && inv.paymentMethod !== 'Credit';
     const partyLedgerName = isCashWalkIn
       ? inv.paymentMethod === 'Cash'
-        ? 'Cash'
-        : 'Bank Account'
+        ? mapping.cash
+        : mapping.bank
       : custName;
 
     if (!isCashWalkIn && !partyLedgerMap.has(`D:${partyLedgerName}`)) {
@@ -220,11 +253,15 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
       });
     }
 
-    const partyPos = isValidGstin(custGstin)
-      ? resolveStateCode(custGstin, supplierPos)
-      : supplierPos;
+    const partyPos = isWithGst
+      ? resolvePartyStateCode(
+          custGstin,
+          inv.placeOfSupply ?? inv.customer?.placeOfSupply,
+          supplierPos,
+        )
+      : '';
     const isInterState =
-      isWithGst && isValidGstin(custGstin) && partyPos !== supplierPos;
+      isWithGst && Boolean(partyPos && supplierPos && partyPos !== supplierPos);
 
     // Normalize lines using bill discount proportion matching calculateBillSummary
     const rawLineMetrics = inv.items.map((line) => ({
@@ -290,6 +327,7 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
     const exactCreditTotal = round2(voucherTaxable + igstAmt + cgstAmt + sgstAmt);
     const roundOffAmt = round2(grandTotal - exactCreditTotal);
     if (Math.abs(roundOffAmt) > 0) hasRoundOff = true;
+    const discountLedgerAmt = round2(inv.summary?.billDiscountAmount ?? 0);
 
     totalSalesAmount = round2(totalSalesAmount + grandTotal);
 
@@ -306,18 +344,30 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
       // Sales Account Credit (positive amount = Credit in Tally XML)
       [
         `          <LEDGERENTRIES.LIST>`,
-        `            <LEDGERNAME>Sales Account</LEDGERNAME>`,
+        `            <LEDGERNAME>${escapeTallyXml(mapping.sales)}</LEDGERNAME>`,
         `            <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>`,
-        `            <AMOUNT>${voucherTaxable.toFixed(2)}</AMOUNT>`,
+        `            <AMOUNT>${round2(voucherTaxable + discountLedgerAmt).toFixed(2)}</AMOUNT>`,
         `          </LEDGERENTRIES.LIST>`,
       ].join('\n'),
     ];
+
+    if (discountLedgerAmt > 0) {
+      ledgerEntries.push(
+        [
+          `          <LEDGERENTRIES.LIST>`,
+          `            <LEDGERNAME>${escapeTallyXml(mapping.discount)}</LEDGERNAME>`,
+          `            <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>`,
+          `            <AMOUNT>-${discountLedgerAmt.toFixed(2)}</AMOUNT>`,
+          `          </LEDGERENTRIES.LIST>`,
+        ].join('\n'),
+      );
+    }
 
     if (igstAmt > 0) {
       ledgerEntries.push(
         [
           `          <LEDGERENTRIES.LIST>`,
-          `            <LEDGERNAME>IGST</LEDGERNAME>`,
+          `            <LEDGERNAME>${escapeTallyXml(mapping.igst)}</LEDGERNAME>`,
           `            <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>`,
           `            <AMOUNT>${igstAmt.toFixed(2)}</AMOUNT>`,
           `          </LEDGERENTRIES.LIST>`,
@@ -328,7 +378,7 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
       ledgerEntries.push(
         [
           `          <LEDGERENTRIES.LIST>`,
-          `            <LEDGERNAME>CGST</LEDGERNAME>`,
+          `            <LEDGERNAME>${escapeTallyXml(mapping.cgst)}</LEDGERNAME>`,
           `            <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>`,
           `            <AMOUNT>${cgstAmt.toFixed(2)}</AMOUNT>`,
           `          </LEDGERENTRIES.LIST>`,
@@ -339,7 +389,7 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
       ledgerEntries.push(
         [
           `          <LEDGERENTRIES.LIST>`,
-          `            <LEDGERNAME>SGST</LEDGERNAME>`,
+          `            <LEDGERNAME>${escapeTallyXml(mapping.sgst)}</LEDGERNAME>`,
           `            <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>`,
           `            <AMOUNT>${sgstAmt.toFixed(2)}</AMOUNT>`,
           `          </LEDGERENTRIES.LIST>`,
@@ -351,7 +401,7 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
       ledgerEntries.push(
         [
           `          <LEDGERENTRIES.LIST>`,
-          `            <LEDGERNAME>Round Off</LEDGERNAME>`,
+          `            <LEDGERNAME>${escapeTallyXml(mapping.roundOff)}</LEDGERNAME>`,
           `            <ISDEEMEDPOSITIVE>${isCredit ? 'No' : 'Yes'}</ISDEEMEDPOSITIVE>`,
           `            <AMOUNT>${isCredit ? roundOffAmt.toFixed(2) : `-${Math.abs(roundOffAmt).toFixed(2)}`}</AMOUNT>`,
           `          </LEDGERENTRIES.LIST>`,
@@ -439,11 +489,11 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
       });
     }
 
-    const vendorPos = isValidGstin(vendorGstin)
-      ? resolveStateCode(vendorGstin, supplierPos)
-      : supplierPos;
+    const vendorPos = isWithGst
+      ? resolvePartyStateCode(vendorGstin, undefined, supplierPos)
+      : '';
     const isInterState =
-      isWithGst && isValidGstin(vendorGstin) && vendorPos !== supplierPos;
+      isWithGst && Boolean(vendorPos && supplierPos && vendorPos !== supplierPos);
 
     const pbTaxable = round2(
       Math.max(0, pb.subtotal - pb.discountTotal + pb.otherCharges),
@@ -507,7 +557,7 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
       // Purchase Account Debit (negative amount = Debit in Tally XML)
       [
         `          <LEDGERENTRIES.LIST>`,
-        `            <LEDGERNAME>Purchase Account</LEDGERNAME>`,
+        `            <LEDGERNAME>${escapeTallyXml(mapping.purchase)}</LEDGERNAME>`,
         `            <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>`,
         `            <AMOUNT>-${pbTaxable.toFixed(2)}</AMOUNT>`,
         `          </LEDGERENTRIES.LIST>`,
@@ -518,7 +568,7 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
       ledgerEntries.push(
         [
           `          <LEDGERENTRIES.LIST>`,
-          `            <LEDGERNAME>IGST</LEDGERNAME>`,
+          `            <LEDGERNAME>${escapeTallyXml(mapping.igst)}</LEDGERNAME>`,
           `            <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>`,
           `            <AMOUNT>-${igstAmt.toFixed(2)}</AMOUNT>`,
           `          </LEDGERENTRIES.LIST>`,
@@ -529,7 +579,7 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
       ledgerEntries.push(
         [
           `          <LEDGERENTRIES.LIST>`,
-          `            <LEDGERNAME>CGST</LEDGERNAME>`,
+          `            <LEDGERNAME>${escapeTallyXml(mapping.cgst)}</LEDGERNAME>`,
           `            <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>`,
           `            <AMOUNT>-${cgstAmt.toFixed(2)}</AMOUNT>`,
           `          </LEDGERENTRIES.LIST>`,
@@ -540,7 +590,7 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
       ledgerEntries.push(
         [
           `          <LEDGERENTRIES.LIST>`,
-          `            <LEDGERNAME>SGST</LEDGERNAME>`,
+          `            <LEDGERNAME>${escapeTallyXml(mapping.sgst)}</LEDGERNAME>`,
           `            <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>`,
           `            <AMOUNT>-${sgstAmt.toFixed(2)}</AMOUNT>`,
           `          </LEDGERENTRIES.LIST>`,
@@ -552,7 +602,7 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
       ledgerEntries.push(
         [
           `          <LEDGERENTRIES.LIST>`,
-          `            <LEDGERNAME>Round Off</LEDGERNAME>`,
+          `            <LEDGERNAME>${escapeTallyXml(mapping.roundOff)}</LEDGERNAME>`,
           `            <ISDEEMEDPOSITIVE>${isDebit ? 'Yes' : 'No'}</ISDEEMEDPOSITIVE>`,
           `            <AMOUNT>${isDebit ? `-${roundOffAmt.toFixed(2)}` : Math.abs(roundOffAmt).toFixed(2)}</AMOUNT>`,
           `          </LEDGERENTRIES.LIST>`,
@@ -581,19 +631,24 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
     );
   }
 
-  // Assemble Masters XML
+  // Assemble Masters XML using custom or default per-business ledger mapping
   const coreLedgersXml: string[] = [
-    ledgerBlock({ name: 'Cash', parent: 'Cash-in-Hand' }),
-    ledgerBlock({ name: 'Bank Account', parent: 'Bank Accounts' }),
+    ledgerBlock({ name: mapping.cash, parent: 'Cash-in-Hand' }),
+    ledgerBlock({ name: mapping.bank, parent: 'Bank Accounts' }),
     ledgerBlock({
-      name: 'Sales Account',
+      name: mapping.sales,
       parent: 'Sales Accounts',
       gstApplicable: isWithGst,
     }),
     ledgerBlock({
-      name: 'Purchase Account',
+      name: mapping.purchase,
       parent: 'Purchase Accounts',
       gstApplicable: isWithGst,
+    }),
+    ledgerBlock({
+      name: mapping.discount,
+      parent: 'Indirect Expenses',
+      gstApplicable: false,
     }),
   ];
 
@@ -601,7 +656,7 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
   if (isWithGst || hasCgstSgst) {
     coreLedgersXml.push(
       ledgerBlock({
-        name: 'CGST',
+        name: mapping.cgst,
         parent: 'Duties & Taxes',
         taxType: 'GST',
         dutyHead: 'Central Tax',
@@ -609,7 +664,7 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
     );
     coreLedgersXml.push(
       ledgerBlock({
-        name: 'SGST',
+        name: mapping.sgst,
         parent: 'Duties & Taxes',
         taxType: 'GST',
         dutyHead: 'State Tax',
@@ -620,7 +675,7 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
   if (isWithGst || hasIgst) {
     coreLedgersXml.push(
       ledgerBlock({
-        name: 'IGST',
+        name: mapping.igst,
         parent: 'Duties & Taxes',
         taxType: 'GST',
         dutyHead: 'Integrated Tax',
@@ -628,8 +683,8 @@ export function buildTallyPrimeXml(input: TallyExportInput): TallyXmlBuildResult
     );
     taxLedgerCount += 1;
   }
-  if (hasRoundOff) {
-    coreLedgersXml.push(ledgerBlock({ name: 'Round Off', parent: 'Indirect Expenses' }));
+  if (hasRoundOff || mapping.roundOff !== 'Round Off') {
+    coreLedgersXml.push(ledgerBlock({ name: mapping.roundOff, parent: 'Indirect Expenses' }));
   }
 
   const partyLedgersXml = Array.from(partyLedgerMap.values()).map((p) => ledgerBlock(p));

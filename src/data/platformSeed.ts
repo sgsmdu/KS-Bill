@@ -142,6 +142,13 @@ export const ADDONS_CATALOG: AddonCatalogItem[] = [
     category: 'Core Module',
     status: 'completed',
   },
+  {
+    id: 'kot_scheduler',
+    name: 'Restaurant KOT & Smart Kitchen Scheduler',
+    description: 'Multi-display KDS, cooktop batch scheduling, cross-table packing, plate-colour expo check & paper KOT.',
+    category: 'POS & AI',
+    status: 'completed',
+  },
 ];
 
 export const COMPLETED_ADDON_IDS: AddonId[] = ADDONS_CATALOG.filter(
@@ -369,6 +376,7 @@ export function createInitialPlatformState(referenceDate: Date = new Date()): Pl
       'recipes_portions',
       'reports_analytics',
       'money_flow',
+      'kot_scheduler',
     ],
     addOns: buildDefaultStoreAddOns(
       [
@@ -380,6 +388,7 @@ export function createInitialPlatformState(referenceDate: Date = new Date()): Pl
         'recipes_portions',
         'reports_analytics',
         'money_flow',
+        'kot_scheduler',
       ],
       daysAgo347,
       addDaysToDateStr(today, 18),

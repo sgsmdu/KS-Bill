@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Download,
   FileSpreadsheet,
+  ShieldAlert,
   Truck,
 } from 'lucide-react';
 import {
@@ -22,7 +23,10 @@ import {
 import { ManagedProduct } from '../../types/inventory';
 import { PlatformRole } from '../../types/platform';
 import { formatCurrency } from '../../utils/billing';
-import { downloadTextExportFile } from '../../utils/databaseBackup';
+import {
+  appendBackupAuditLog,
+  downloadTextExportFile,
+} from '../../utils/databaseBackup';
 import {
   buildEInvoiceExport,
   buildEwayBillExport,
@@ -30,6 +34,7 @@ import {
   generateEInvoiceExcelXml,
   generateEwayBillCsv,
   generateEwayBillExcelXml,
+  isEinvoiceApplicableForBusiness,
   upsertInvoiceComplianceMeta,
   validateEwayEinvoiceDraft,
 } from '../../utils/ewayEinvoiceLogic';
@@ -38,10 +43,12 @@ import { toIsoDateOnly } from '../../utils/licenceLogic';
 
 interface EwayEinvoicePanelProps {
   actorRole: PlatformRole;
+  actorName?: string;
   businessConfig: BusinessInvoiceConfig;
   gstType: 'with_gst' | 'without_gst';
   invoices: CompletedBill[];
   items: ManagedProduct[];
+  onToggleEinvoiceApplicable?: (enabled: boolean) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -55,13 +62,16 @@ const DOC_TYPES: Array<{ value: EwayDocType; label: string }> = [
 
 export const EwayEinvoicePanel: React.FC<EwayEinvoicePanelProps> = ({
   actorRole,
+  actorName = 'Shop Admin',
   businessConfig,
   gstType,
   invoices,
   items,
+  onToggleEinvoiceApplicable,
   onNotify,
 }) => {
   const allowed = actorRole !== 'cashier' && actorRole !== 'owner';
+  const einvoiceApplicable = isEinvoiceApplicableForBusiness(businessConfig);
   const defaultMonth = toIsoDateOnly(new Date()).slice(0, 7);
   const initialBounds = getMonthDateBounds(defaultMonth);
 
@@ -138,6 +148,7 @@ export const EwayEinvoicePanel: React.FC<EwayEinvoicePanelProps> = ({
   if (!allowed || !validation) return null;
 
   const canExport =
+    validation.blockingErrors.length === 0 &&
     validation.activeInvoices.length > 0 &&
     (!validation.requiresAdminVerification || adminVerified);
 
@@ -208,6 +219,13 @@ export const EwayEinvoicePanel: React.FC<EwayEinvoicePanelProps> = ({
       onNotify(
         `Exported E-Way Bill ${format.toUpperCase()} for ${businessConfig.businessName} (${payload.billLists.length} invoice(s)).`,
       );
+      appendBackupAuditLog({
+        businessId: businessConfig.businessId,
+        action: 'eway_export',
+        who: actorName,
+        actorRole,
+        scope: `E-Way Bill ${format.toUpperCase()} (${fromDate} to ${toDate}) — ${businessConfig.businessName}`,
+      });
     } catch (err) {
       setPanelError(err instanceof Error ? err.message : 'E-Way Bill export failed.');
     }
@@ -252,6 +270,13 @@ export const EwayEinvoicePanel: React.FC<EwayEinvoicePanelProps> = ({
       onNotify(
         `Exported GST E-Invoice ${format.toUpperCase()} for ${businessConfig.businessName} (${payload.documents.length} invoice(s)).`,
       );
+      appendBackupAuditLog({
+        businessId: businessConfig.businessId,
+        action: 'eway_export',
+        who: actorName,
+        actorRole,
+        scope: `GST E-Invoice IRN ${format.toUpperCase()} (${fromDate} to ${toDate}) — ${businessConfig.businessName}`,
+      });
     } catch (err) {
       setPanelError(err instanceof Error ? err.message : 'E-Invoice export failed.');
     }
@@ -266,13 +291,26 @@ export const EwayEinvoicePanel: React.FC<EwayEinvoicePanelProps> = ({
         <div>
           <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
             <Truck className="w-4 h-4 text-sky-600" />
-            E-Way Bill &amp; GST E-Invoicing (IRN) — Export-First Workflow
+            {einvoiceApplicable
+              ? 'E-Way Bill & GST E-Invoicing (IRN) — Export-First Workflow'
+              : 'E-Way Bill — Export-First Workflow'}
           </h2>
           <p className="text-slate-500 mt-0.5">
             Offline NIC JSON / CSV / Excel exports scoped strictly to{' '}
             <span className="font-semibold text-slate-800">{businessConfig.businessName}</span>{' '}
             ({gstType === 'with_gst' ? 'With-GST' : 'Without-GST'}). No live GSP/NIC API calls.
           </p>
+          {onToggleEinvoiceApplicable && (
+            <label className="mt-1.5 inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                data-testid="eway-einvoice-applicable-toggle"
+                checked={einvoiceApplicable}
+                onChange={(e) => onToggleEinvoiceApplicable(e.target.checked)}
+              />
+              <span>E-invoice applicable for this business</span>
+            </label>
+          )}
         </div>
 
         <div className="flex flex-wrap items-end gap-2">
@@ -494,6 +532,7 @@ export const EwayEinvoicePanel: React.FC<EwayEinvoicePanelProps> = ({
               </div>
             </div>
 
+            {einvoiceApplicable ? (
             <div className="pt-2 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-4 gap-2.5">
               <div className="sm:col-span-2">
                 <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">
@@ -559,12 +598,40 @@ export const EwayEinvoicePanel: React.FC<EwayEinvoicePanelProps> = ({
                 </button>
               </div>
             </div>
+            ) : (
+              <div className="flex justify-end pt-1">
+                <button
+                  type="button"
+                  data-testid="eway-save-meta-btn"
+                  onClick={handleSaveMeta}
+                  className="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-semibold"
+                >
+                  Save Transport Metadata
+                </button>
+              </div>
+            )}
           </>
         )}
       </div>
 
-      {/* Pre-Export Warning Checklist & Admin Verification Gate */}
-      {validation.warnings.length > 0 ? (
+      {/* Blocking Shop GSTIN Error or Pre-Export Warning Checklist */}
+      {validation.blockingErrors.length > 0 ? (
+        <div
+          role="alert"
+          data-testid="eway-blocking-error"
+          className="bg-rose-50 border border-rose-300 rounded-xl p-3 space-y-1 text-rose-950"
+        >
+          <div className="flex items-center gap-2 font-bold text-rose-900">
+            <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" />
+            Export Blocked — Missing Shop GSTIN State Code
+          </div>
+          {validation.blockingErrors.map((b) => (
+            <div key={b.id} className="text-[11px]">
+              {b.message}
+            </div>
+          ))}
+        </div>
+      ) : validation.warnings.length > 0 ? (
         <div
           data-testid="eway-validation-warnings"
           className="bg-amber-50 border border-amber-300 rounded-xl p-3 space-y-2"
@@ -605,8 +672,8 @@ export const EwayEinvoicePanel: React.FC<EwayEinvoicePanelProps> = ({
         </div>
       )}
 
-      {/* Standalone Export Actions */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+      {/* Standalone Export Actions (E-Invoice shown ONLY when einvoiceApplicable is ON) */}
+      <div className={`grid grid-cols-1 ${einvoiceApplicable ? 'md:grid-cols-2' : ''} gap-3`}>
         <div className="border border-slate-200 rounded-xl p-3 space-y-2">
           <div className="font-bold text-slate-900">Standalone E-Way Bill Export</div>
           <div className="text-[11px] text-slate-500">
@@ -643,7 +710,11 @@ export const EwayEinvoicePanel: React.FC<EwayEinvoicePanelProps> = ({
           </div>
         </div>
 
-        <div className="border border-slate-200 rounded-xl p-3 space-y-2">
+        {einvoiceApplicable && (
+        <div
+          data-testid="eway-einvoice-export-card"
+          className="border border-slate-200 rounded-xl p-3 space-y-2"
+        >
           <div className="font-bold text-slate-900">Standalone GST E-Invoice (IRN) Export</div>
           <div className="text-[11px] text-slate-500">
             IRP v1.1 document payload (`documents`), flat CSV, or Excel with IRN/Ack fields.
@@ -678,6 +749,7 @@ export const EwayEinvoicePanel: React.FC<EwayEinvoicePanelProps> = ({
             </button>
           </div>
         </div>
+        )}
       </div>
     </section>
   );

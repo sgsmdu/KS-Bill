@@ -20,6 +20,7 @@ import {
   generateBusinessSpreadsheetCsvs,
   getLatestBusinessDataTimestamp,
   inspectBusinessBackupJson,
+  loadBackupAuditLogs,
   loadRecordedBackupTimestamp,
   restoreBusinessBackupFromJson,
 } from '../../utils/databaseBackup';
@@ -27,6 +28,7 @@ import { toIsoDateOnly } from '../../utils/licenceLogic';
 
 interface DatabaseBackupPanelProps {
   actorRole: PlatformRole;
+  actorName?: string;
   getCurrentBackupInput: () => BusinessBackupStateInput | null;
   onApplyRestoredBackup: (payload: KsBusinessBackupPayload) => void;
   onNotify: (message: string) => void;
@@ -34,6 +36,7 @@ interface DatabaseBackupPanelProps {
 
 export const DatabaseBackupPanel: React.FC<DatabaseBackupPanelProps> = ({
   actorRole,
+  actorName = 'Shop Admin',
   getCurrentBackupInput,
   onApplyRestoredBackup,
   onNotify,
@@ -58,6 +61,11 @@ export const DatabaseBackupPanel: React.FC<DatabaseBackupPanelProps> = ({
     ? getLatestBusinessDataTimestamp(snapshotInput).latestIso
     : null;
 
+  const auditHistory = useMemo(() => {
+    void refreshTick;
+    return snapshotInput ? loadBackupAuditLogs(snapshotInput.businessId) : [];
+  }, [refreshTick, snapshotInput]);
+
   if (!snapshotInput) return null;
 
   const activeBizName =
@@ -70,7 +78,10 @@ export const DatabaseBackupPanel: React.FC<DatabaseBackupPanelProps> = ({
   const handleExportJson = () => {
     const fresh = getCurrentBackupInput();
     if (!fresh) return;
-    const { payload, jsonText } = createBusinessJsonBackup(fresh);
+    const { payload, jsonText } = createBusinessJsonBackup(fresh, {
+      actorName,
+      actorRole,
+    });
     downloadTextExportFile(
       `ks-backup-${safeSlug}-${todayStr}.json`,
       jsonText,
@@ -78,7 +89,7 @@ export const DatabaseBackupPanel: React.FC<DatabaseBackupPanelProps> = ({
     );
     setRefreshTick((n) => n + 1);
     onNotify(
-      `Exported JSON backup for ${payload.businessName} (${payload.exportedAt.slice(0, 19).replace('T', ' ')}).`,
+      `Exported SHA-256 verified JSON backup for ${payload.businessName} (${payload.checksumSha256.slice(0, 12)}…).`,
     );
   };
 
@@ -92,7 +103,11 @@ export const DatabaseBackupPanel: React.FC<DatabaseBackupPanelProps> = ({
       items: fresh.items,
       customers: fresh.customers,
       vendors: fresh.vendors,
+      actorName,
+      actorRole,
+      recordAudit: true,
     });
+    setRefreshTick((n) => n + 1);
     if (which === 'invoices') {
       downloadTextExportFile(
         `ks-invoices-${safeSlug}-${todayStr}.csv`,
@@ -161,6 +176,7 @@ export const DatabaseBackupPanel: React.FC<DatabaseBackupPanelProps> = ({
         activeStoreId: fresh.store.id,
         activeBusinessId: fresh.businessId,
         activeBusinessName: activeBizName,
+        actorName,
         actorRole,
         currentState: fresh,
         allowOlderOverride: overrideOlderConfirmed,
@@ -353,10 +369,19 @@ export const DatabaseBackupPanel: React.FC<DatabaseBackupPanelProps> = ({
                 )}
               </div>
 
-              <div className="text-[11px] text-slate-700 font-mono">
-                Records: {inspection.summary.itemCount} items · {inspection.summary.invoiceCount}{' '}
-                invoices · {inspection.summary.purchaseBillCount} purchases ·{' '}
-                {inspection.summary.customerCount} customers · {inspection.summary.vendorCount} vendors
+              <div className="space-y-1">
+                <div className="text-[11px] font-mono text-emerald-800 font-semibold">
+                  SHA-256 Checksum Verified: {inspection.payload.checksumSha256.slice(0, 16)}…
+                </div>
+                <div
+                  data-testid="backup-preview-counts"
+                  className="text-[11px] text-slate-700 font-mono"
+                >
+                  Records: {inspection.summary.itemCount} items · {inspection.summary.invoiceCount}{' '}
+                  invoices · {inspection.summary.purchaseBillCount} purchases ·{' '}
+                  {inspection.summary.customerCount} customers · {inspection.summary.vendorCount}{' '}
+                  vendors · {inspection.summary.movementCount} movements
+                </div>
               </div>
 
               {inspection.isOlderThanCurrent && (
@@ -411,6 +436,34 @@ export const DatabaseBackupPanel: React.FC<DatabaseBackupPanelProps> = ({
               </div>
             </div>
           )}
+        </div>
+      )}
+      {/* Export & Restore Audit Log */}
+      {auditHistory.length > 0 && (
+        <div
+          data-testid="backup-audit-log"
+          className="rounded-xl border border-slate-200 overflow-hidden"
+        >
+          <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 font-bold text-slate-800">
+            Export &amp; Restore Audit Trail ({auditHistory.length})
+          </div>
+          <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 text-[11px]">
+            {auditHistory.slice(0, 10).map((row) => (
+              <div
+                key={row.id}
+                className="px-3 py-1.5 flex flex-wrap items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <span className="font-bold text-slate-900">{row.who}</span>{' '}
+                  <span className="text-slate-500">({row.actorRole})</span> —{' '}
+                  <span className="text-slate-700">{row.scope}</span>
+                </div>
+                <div className="font-mono text-slate-500 shrink-0">
+                  {row.when.slice(0, 19).replace('T', ' ')}
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       )}
     </section>

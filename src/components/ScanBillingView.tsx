@@ -19,15 +19,18 @@ import {
   triggerScanFeedback,
 } from '../utils/barcodeScannerEngine';
 import { formatCompactPrice, parseScanInput } from '../utils/billing';
+import { playWarningTone } from '../utils/soundCues';
 
 interface ScanBillingViewProps {
   products: Product[];
+  soundEnabled?: boolean;
   onAddProduct: (product: Product, qty?: number) => void;
   onAddUnknownBarcodeProduct?: (barcode: string) => void;
 }
 
 export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
   products,
+  soundEnabled = true,
   onAddProduct,
   onAddUnknownBarcodeProduct,
 }) => {
@@ -54,11 +57,13 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
   const lastUsbScanRef = useRef<{ code: string; at: number } | null>(null);
   const multiplierRef = useRef<number>(multiplier);
   const beepRef = useRef<boolean>(beepEnabled);
+  const soundEnabledRef = useRef<boolean>(soundEnabled);
   const productsRef = useRef<Product[]>(products);
   const onAddProductRef = useRef(onAddProduct);
 
   multiplierRef.current = multiplier;
-  beepRef.current = beepEnabled;
+  beepRef.current = beepEnabled && soundEnabled;
+  soundEnabledRef.current = soundEnabled;
   productsRef.current = products;
   onAddProductRef.current = onAddProduct;
 
@@ -144,6 +149,7 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
           ...prev.slice(0, 14),
         ]);
         triggerScanFeedback({ beep: beepRef.current, success: false, vibrate: true });
+        playWarningTone(soundEnabledRef.current);
       }
 
       setScanInput('');
@@ -188,6 +194,7 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
           : { code: 'UNKNOWN' as const, message: 'Unable to start camera scanner.' };
       setCameraError(camErr);
       setLiveCameraStatus('error');
+      playWarningTone(soundEnabledRef.current);
     }
   };
 
@@ -214,18 +221,20 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
   };
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-12 gap-3">
+    <div
+      data-testid="scan-billing-view"
+      className="h-full min-h-0 overflow-hidden grid grid-cols-1 xl:grid-cols-12 gap-2.5 items-stretch"
+    >
       {/* Left: Barcode Input + Real Rear Camera Scanner + Demo Triggers */}
-      <div className="xl:col-span-7 flex flex-col gap-3">
-        <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="flex items-center justify-between gap-2 mb-3">
-            <div>
-              <h2 className="text-sm font-bold text-slate-900">
+      <div className="xl:col-span-7 min-h-0 flex flex-col gap-2.5 overflow-y-auto ks-scroll-y pr-0.5">
+        <div className="bg-white border border-slate-200 rounded-xl p-3 sm:p-3.5">
+          <div className="flex items-center justify-between gap-2 mb-2.5">
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold text-slate-900 truncate">
                 Barcode &amp; QR Scanner / பார்கோடு ஸ்கேனர்
               </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                USB keyboard-wedge scanner &amp; live rear camera (EAN-13, EAN-8, UPC-A, Code 128, QR).
-                Prefix qty e.g. <span className="font-mono text-slate-700">3*8901002</span>.
+              <p className="hidden sm:block text-xs text-slate-500 mt-0.5">
+                USB wedge &amp; live camera · Prefix qty <span className="font-mono text-slate-700">3*8901002</span>
               </p>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -532,8 +541,8 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
       </div>
 
       {/* Right: Live Scan Activity Feed */}
-      <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
-        <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between">
+      <div className="xl:col-span-5 min-h-0 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
+        <div className="shrink-0 px-3.5 py-2.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between">
           <h2 className="text-xs font-bold text-slate-800">Live Scan Log / ஸ்கேன் பதிவு</h2>
           <span className="font-mono tabular-nums text-[11px] text-slate-500">
             {scanLog.length} scans
@@ -541,15 +550,12 @@ export const ScanBillingView: React.FC<ScanBillingViewProps> = ({
         </div>
 
         {scanLog.length === 0 ? (
-          <div className="p-8 text-center flex-1 flex flex-col items-center justify-center">
-            <ScanBarcode className="w-8 h-8 text-slate-300 mb-2" aria-hidden="true" />
+          <div className="p-6 text-center flex-1 flex flex-col items-center justify-center">
+            <ScanBarcode className="w-7 h-7 text-slate-300 mb-2" aria-hidden="true" />
             <p className="text-sm font-semibold text-slate-700">Waiting for first scan</p>
-            <p className="text-xs text-slate-500 mt-1 max-w-xs">
-              Scan with your USB scanner, tap Start Camera, or use a Demo barcode on the left.
-            </p>
           </div>
         ) : (
-          <div className="divide-y divide-slate-100 overflow-y-auto max-h-[440px] ks-scroll-y">
+          <div className="flex-1 min-h-0 divide-y divide-slate-100 overflow-y-auto ks-scroll-y">
             {scanLog.map((entry) => (
               <div
                 key={entry.id}

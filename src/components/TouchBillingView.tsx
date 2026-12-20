@@ -9,11 +9,13 @@ import {
   paginateItems,
 } from '../utils/billing';
 import { TouchQuantityKeypad } from './TouchQuantityKeypad';
+import { playTapCue } from '../utils/soundCues';
 
 interface TouchBillingViewProps {
   categories: Category[];
   products: Product[];
   cart: CartItem[];
+  soundEnabled?: boolean;
   onSelectOrAddProduct: (product: Product) => { selectedProductId: string; currentQty: number };
   onSetProductQty: (productId: string, newQty: number) => void;
   onRemoveProductWithUndo: (productId: string) => void;
@@ -26,6 +28,7 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
   categories,
   products,
   cart,
+  soundEnabled = true,
   onSelectOrAddProduct,
   onSetProductQty,
   onRemoveProductWithUndo,
@@ -150,6 +153,7 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
   }, [selectedItem, baseQty, qtyMode, digitBuffer]);
 
   const handleSelectCategory = (catId: string) => {
+    playTapCue(soundEnabled);
     setSelectedCategoryId(catId);
     setPage(1);
   };
@@ -174,6 +178,7 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
       suppressClickIdRef.current = null;
       return;
     }
+    playTapCue(soundEnabled);
     const res = onSelectOrAddProduct(product);
     setSelectedProductId(res.selectedProductId);
     setBaseQty(res.currentQty);
@@ -254,9 +259,12 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
   };
 
   return (
-    <div className="flex flex-col gap-2.5">
+    <div
+      data-testid="touch-billing-view"
+      className="h-full min-h-0 flex flex-col gap-1.5 sm:gap-2 overflow-hidden"
+    >
       {/* Compact Search Bar Row (Category Search + Product Search) & 2x5 Categories */}
-      <div className="bg-white border border-slate-200 rounded-xl p-2 sm:p-3">
+      <div className="shrink-0 bg-white border border-slate-200 rounded-xl p-1.5 sm:p-2.5">
         <div className="grid grid-cols-2 sm:flex sm:items-center gap-1.5 sm:gap-2">
           {/* Category Search (code & name) */}
           <div className="relative sm:w-64">
@@ -324,9 +332,9 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
         </div>
 
         {/* Category Section: 2 rows x 5 visible per row with horizontal scroll */}
-        <div className="mt-2">
+        <div className="mt-1.5">
           <div className="flex items-center justify-between mb-1">
-            <p className="text-[11px] font-medium text-slate-500">
+            <p className="text-[10.5px] font-medium text-slate-500">
               Categories · {visibleCategories.length}
             </p>
             <div className="hidden sm:flex items-center gap-1">
@@ -380,7 +388,7 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
                       type="button"
                       onClick={() => handleSelectCategory(cat.id)}
                       aria-pressed={active}
-                      className={`h-10 sm:h-11 px-1.5 sm:px-2.5 rounded-lg border text-left flex flex-col justify-center transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600 ${
+                      className={`h-8 sm:h-10 px-1.5 sm:px-2 rounded-lg border text-left flex flex-col justify-center transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600 ${
                         active
                           ? 'bg-blue-700 border-blue-700 text-white'
                           : 'bg-slate-50/80 border-slate-200 text-slate-800 hover:bg-slate-100 hover:border-slate-300'
@@ -406,10 +414,10 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
       </div>
 
       {/* Product Grid + Right-Side Quantity Keypad */}
-      <div className="flex items-start gap-1.5 sm:gap-2.5">
+      <div className="flex-1 min-h-0 flex items-stretch gap-1.5 sm:gap-2.5 overflow-hidden">
         {/* Product Grid Card */}
-        <div className="flex-1 min-w-0 bg-white border border-slate-200 rounded-xl p-1.5 sm:p-3">
-          <div className="flex items-center justify-between gap-2 mb-2">
+        <div className="flex-1 min-w-0 h-full min-h-0 flex flex-col bg-white border border-slate-200 rounded-xl p-1.5 sm:p-2.5 overflow-hidden">
+          <div className="shrink-0 flex items-center justify-between gap-2 mb-1.5">
             <div className="text-xs text-slate-600 flex items-center gap-1.5 min-w-0">
               <span className="font-semibold text-slate-900 truncate">
                 {categoryMap.get(selectedCategoryId)?.name ?? 'All'}
@@ -469,7 +477,7 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
           ) : (
             <div
               data-testid="touch-product-grid"
-              className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 sm:gap-2"
+              className="flex-1 min-h-0 overflow-y-auto ks-scroll-y pr-0.5 grid grid-cols-3 sm:grid-cols-5 gap-1.5 sm:gap-2 content-start"
             >
               {pageItems.map((product) => {
                 const cartItem = cartByProduct.get(product.id);
@@ -632,11 +640,6 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
               })}
             </div>
           )}
-
-          {/* Subtle interaction hint for drag & keypad */}
-          <p className="mt-2 text-[10px] sm:text-[11px] text-slate-400">
-            Tap item to select · Use right keypad for quantity · Drag selected tile down or tap delete to remove
-          </p>
         </div>
 
         {/* Right-Side Quantity Keypad */}
@@ -646,6 +649,7 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
           baseQty={baseQty}
           buffer={digitBuffer}
           previewQty={previewQty}
+          soundEnabled={soundEnabled}
           onDigit={handleKeypadDigit}
           onSetMode={handleKeypadMode}
           onBackspace={handleKeypadBackspace}

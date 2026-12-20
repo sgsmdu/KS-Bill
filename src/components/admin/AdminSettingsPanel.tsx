@@ -4,6 +4,7 @@ import {
   Check,
   Download,
   Eye,
+  LogOut,
   MessageCircle,
   Printer,
   Save,
@@ -47,6 +48,7 @@ interface AdminSettingsPanelProps {
   platformRole?: PlatformRole;
   platformStoreRecord?: StoreRecord | null;
   onUpdateStoreUsers?: (nextUsers: StoreUser[]) => void;
+  onSignOut?: () => void;
 }
 
 const ALL_SHOP_NAV_ITEMS: {
@@ -71,6 +73,7 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
   platformRole = 'admin',
   platformStoreRecord,
   onUpdateStoreUsers,
+  onSignOut,
 }) => {
   const [draftStore, setDraftStore] = useState<AdminSettingsStore>(() =>
     JSON.parse(JSON.stringify(store)) as AdminSettingsStore,
@@ -279,6 +282,20 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
               )}
               <span>{hasUnsavedChanges ? 'Save Changes' : 'Saved'}</span>
             </button>
+
+            {onSignOut && (
+              <button
+                type="button"
+                data-testid="admin-signout-btn"
+                onClick={onSignOut}
+                title="Sign out"
+                aria-label="Sign out"
+                className="shrink-0 h-8 sm:h-9 px-2 sm:px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <LogOut className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">Sign out</span>
+              </button>
+            )}
           </div>
         </div>
 

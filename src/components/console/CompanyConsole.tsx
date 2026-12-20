@@ -195,16 +195,16 @@ export const CompanyConsole: React.FC<CompanyConsoleProps> = ({
     <div data-testid="company-console-shell" className="min-h-screen flex flex-col bg-[#F6F7F9] text-slate-900">
       {/* Separate Company Console Header */}
       <header className="sticky top-0 z-30 bg-slate-900 text-white border-b border-slate-800">
-        <div className="max-w-[1600px] mx-auto px-3 sm:px-5 h-14 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="max-w-[1600px] mx-auto px-2.5 sm:px-5 min-h-14 py-1.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
             <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center font-extrabold text-xs shrink-0">
               KS
             </div>
-            <div className="min-w-0">
-              <div className="text-sm font-extrabold tracking-tight truncate">
+            <div className="min-w-0 flex-1">
+              <div className="text-xs sm:text-sm font-extrabold tracking-tight truncate">
                 KS Billing · Company Console
               </div>
-              <div className="text-[11px] text-slate-300 font-mono truncate">
+              <div className="text-[10.5px] sm:text-[11px] text-slate-300 font-mono truncate">
                 Super Admin: {session.email}
               </div>
             </div>
@@ -219,7 +219,7 @@ export const CompanyConsole: React.FC<CompanyConsoleProps> = ({
               type="button"
               data-testid="toggle-console-active"
               aria-pressed={true}
-              className="h-7 px-3 rounded-md bg-blue-600 text-white text-xs font-bold cursor-default"
+              className="h-7 px-2 sm:px-3 rounded-md bg-blue-600 text-white text-[11px] sm:text-xs font-bold cursor-default whitespace-nowrap"
             >
               Console
             </button>
@@ -228,13 +228,13 @@ export const CompanyConsole: React.FC<CompanyConsoleProps> = ({
               data-testid="toggle-billing-btn"
               aria-pressed={false}
               onClick={onSwitchToBilling}
-              className="h-7 px-3 rounded-md text-slate-300 hover:text-white text-xs font-semibold cursor-pointer"
+              className="h-7 px-2 sm:px-3 rounded-md text-slate-300 hover:text-white text-[11px] sm:text-xs font-semibold cursor-pointer whitespace-nowrap"
             >
               Billing
             </button>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 flex-wrap justify-end">
             {session.authSource === 'test_email' && (
               <span
                 data-testid="test-session-badge"
@@ -263,9 +263,11 @@ export const CompanyConsole: React.FC<CompanyConsoleProps> = ({
               type="button"
               data-testid="console-signout-btn"
               onClick={onSignOut}
-              className="h-8 px-2.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+              title="Sign out"
+              aria-label="Sign out"
+              className="shrink-0 h-8 px-2 sm:px-2.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
             >
-              <LogOut className="w-3.5 h-3.5" />
+              <LogOut className="w-3.5 h-3.5 shrink-0" />
               <span className="hidden sm:inline">Sign out</span>
             </button>
           </div>

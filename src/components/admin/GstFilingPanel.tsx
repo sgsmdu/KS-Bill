@@ -1,41 +1,56 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  CheckCircle2,
   FileJson,
   FileSpreadsheet,
   FileText,
   ReceiptText,
+  ShieldAlert,
 } from 'lucide-react';
 import { BusinessInvoiceConfig } from '../../types/adminSettings';
 import { CompletedBill } from '../../types/billing';
+import { CustomerLedgerEntry, CustomerRecord } from '../../types/directory';
 import { ManagedProduct, PurchaseBill } from '../../types/inventory';
 import { PlatformRole } from '../../types/platform';
 import { formatCurrency } from '../../utils/billing';
-import { downloadTextExportFile } from '../../utils/databaseBackup';
 import {
+  appendBackupAuditLog,
+  downloadTextExportFile,
+} from '../../utils/databaseBackup';
+import {
+  GSTR1_B2CL_THRESHOLD,
   buildGstr1Report,
   buildGstr3bReport,
   formatFilingPeriodMmYyyy,
   generateGstr1Csv,
   generateGstr3bCsv,
   getMonthDateBounds,
+  validateGstPreExport,
 } from '../../utils/gstReturns';
 import { toIsoDateOnly } from '../../utils/licenceLogic';
 
 interface GstFilingPanelProps {
   actorRole: PlatformRole;
+  actorName?: string;
   businessConfig: BusinessInvoiceConfig;
   invoices: CompletedBill[];
   purchaseBills: PurchaseBill[];
   items: ManagedProduct[];
+  customerLedger?: CustomerLedgerEntry[];
+  customers?: CustomerRecord[];
   onNotify: (msg: string) => void;
 }
 
 export const GstFilingPanel: React.FC<GstFilingPanelProps> = ({
   actorRole,
+  actorName = 'Shop Admin',
   businessConfig,
   invoices,
   purchaseBills,
   items,
+  customerLedger = [],
+  customers = [],
   onNotify,
 }) => {
   const defaultMonth = toIsoDateOnly(new Date()).slice(0, 7);
@@ -47,9 +62,24 @@ export const GstFilingPanel: React.FC<GstFilingPanelProps> = ({
 
   const filingPeriod = formatFilingPeriodMmYyyy(filingMonth);
 
-  const gstr1 = useMemo(
+  const validation = useMemo(
     () =>
-      buildGstr1Report({
+      validateGstPreExport({
+        businessId: businessConfig.businessId,
+        config: businessConfig,
+        invoices,
+        purchaseBills,
+        items,
+        fromDate,
+        toDate,
+      }),
+    [businessConfig, fromDate, invoices, items, purchaseBills, toDate],
+  );
+
+  const gstr1 = useMemo(() => {
+    if (!validation.canExport) return null;
+    try {
+      return buildGstr1Report({
         businessId: businessConfig.businessId,
         businessName: businessConfig.businessName,
         config: businessConfig,
@@ -58,13 +88,28 @@ export const GstFilingPanel: React.FC<GstFilingPanelProps> = ({
         fromDate,
         toDate,
         filingPeriod,
-      }),
-    [businessConfig, filingPeriod, fromDate, invoices, items, toDate],
-  );
+        customerLedger,
+        customers,
+      });
+    } catch {
+      return null;
+    }
+  }, [
+    businessConfig,
+    customerLedger,
+    customers,
+    filingPeriod,
+    fromDate,
+    invoices,
+    items,
+    toDate,
+    validation.canExport,
+  ]);
 
-  const gstr3b = useMemo(
-    () =>
-      buildGstr3bReport({
+  const gstr3b = useMemo(() => {
+    if (!validation.canExport) return null;
+    try {
+      return buildGstr3bReport({
         businessId: businessConfig.businessId,
         businessName: businessConfig.businessName,
         config: businessConfig,
@@ -74,14 +119,25 @@ export const GstFilingPanel: React.FC<GstFilingPanelProps> = ({
         fromDate,
         toDate,
         filingPeriod,
-      }),
-    [businessConfig, filingPeriod, fromDate, invoices, items, purchaseBills, toDate],
-  );
+      });
+    } catch {
+      return null;
+    }
+  }, [
+    businessConfig,
+    filingPeriod,
+    fromDate,
+    invoices,
+    items,
+    purchaseBills,
+    toDate,
+    validation.canExport,
+  ]);
 
   // Cashier cannot access accounting/GST exports
   if (actorRole === 'cashier' || actorRole === 'owner') return null;
 
-  const businessGstin = gstr1.payload.gstin;
+  const businessGstin = validation.supplierGstin;
   const safeSlug =
     businessConfig.businessName
       .toLowerCase()
@@ -152,7 +208,62 @@ export const GstFilingPanel: React.FC<GstFilingPanelProps> = ({
         </div>
       </div>
 
+      {/* Pre-Export Validation Report */}
+      {validation.blockingErrors.length > 0 ? (
+        <div
+          role="alert"
+          data-testid="gst-validation-blocking-error"
+          className="rounded-xl border border-rose-300 bg-rose-50 p-3 text-rose-950 space-y-1.5"
+        >
+          <div className="font-bold flex items-center gap-1.5 text-rose-900">
+            <ShieldAlert className="w-4 h-4 shrink-0" />
+            <span>Export Blocked — Missing Shop GSTIN State Code</span>
+          </div>
+          {validation.blockingErrors.map((err) => (
+            <div key={err.id} className="text-[11px]">
+              {err.message}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div
+          data-testid="gst-validation-report"
+          className={`rounded-xl border p-3 space-y-2 ${
+            validation.warnings.length > 0
+              ? 'border-amber-300 bg-amber-50/70 text-amber-950'
+              : 'border-emerald-200 bg-emerald-50/60 text-emerald-900'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-bold flex items-center gap-1.5">
+              {validation.warnings.length > 0 ? (
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+              )}
+              <span>
+                Pre-Export Validation Report (Shop State: {validation.supplierStateCode})
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5 font-mono text-[10.5px]">
+              <span>Missing HSN: {validation.counts.missingHsn}</span>
+              <span>· Invalid GSTIN: {validation.counts.invalidGstin}</span>
+              <span>· Missing POS: {validation.counts.missingPos}</span>
+              <span>· 0% Rate: {validation.counts.zeroTaxRate}</span>
+            </div>
+          </div>
+          {validation.warnings.length > 0 && (
+            <ul className="list-disc pl-5 space-y-0.5 text-[11px] max-h-32 overflow-y-auto">
+              {validation.warnings.map((w) => (
+                <li key={w.id}>{w.message}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       {/* Separate GSTR-1 and GSTR-3B Cards (never merged into a single file or report) */}
+      {gstr1 && gstr3b && (
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {/* STANDALONE GSTR-1 CARD */}
         <div
@@ -166,7 +277,8 @@ export const GstFilingPanel: React.FC<GstFilingPanelProps> = ({
                 <span>GSTR-1 (Outward Supplies)</span>
               </div>
               <div className="text-[11px] text-blue-800">
-                B2B, B2CS, Nil/Exempt, HSN (B2B + B2C merged), and Doc Issue
+                B2B, B2CL (&gt; ₹{GSTR1_B2CL_THRESHOLD.toLocaleString('en-IN')}), B2CS, CDNR, CDNUR,
+                HSN &amp; Doc Issue · v{gstr1.payload.schemaVersion}
               </div>
             </div>
             <span className="px-2 py-0.5 rounded-full bg-blue-100 text-blue-900 font-mono text-[10.5px] font-bold">
@@ -176,9 +288,11 @@ export const GstFilingPanel: React.FC<GstFilingPanelProps> = ({
 
           <div className="grid grid-cols-2 gap-2 text-[11px]">
             <div className="rounded-lg bg-white border border-blue-100 p-2">
-              <div className="text-slate-500">B2B Taxable ({gstr1.summary.b2bInvoiceCount} inv)</div>
+              <div className="text-slate-500">
+                B2B ({gstr1.summary.b2bInvoiceCount}) · B2CL ({gstr1.summary.b2clInvoiceCount})
+              </div>
               <div className="font-mono font-bold text-slate-900">
-                {formatCurrency(gstr1.summary.b2bTaxableTotal)}
+                {formatCurrency(gstr1.summary.b2bTaxableTotal + gstr1.summary.b2clTaxableTotal)}
               </div>
             </div>
             <div className="rounded-lg bg-white border border-blue-100 p-2">
@@ -188,9 +302,11 @@ export const GstFilingPanel: React.FC<GstFilingPanelProps> = ({
               </div>
             </div>
             <div className="rounded-lg bg-white border border-blue-100 p-2">
-              <div className="text-slate-500">Nil / Exempt Outward</div>
+              <div className="text-slate-500">
+                CDNR ({gstr1.summary.cdnrCount}) · CDNUR ({gstr1.summary.cdnurCount})
+              </div>
               <div className="font-mono font-bold text-slate-900">
-                {formatCurrency(gstr1.summary.nilExemptTotal)}
+                {formatCurrency(gstr1.summary.creditNoteTaxableTotal)}
               </div>
             </div>
             <div className="rounded-lg bg-white border border-blue-100 p-2">
@@ -216,6 +332,13 @@ export const GstFilingPanel: React.FC<GstFilingPanelProps> = ({
                   JSON.stringify(gstr1.payload, null, 2),
                   'application/json;charset=utf-8',
                 );
+                appendBackupAuditLog({
+                  businessId: businessConfig.businessId,
+                  action: 'gst_export',
+                  who: actorName,
+                  actorRole,
+                  scope: `GSTR-1 JSON (${gstr1.payload.fp}) — ${businessConfig.businessName}`,
+                });
                 onNotify(
                   `Exported standalone GSTR-1 JSON (${gstr1.payload.fp}) for ${businessConfig.businessName}.`,
                 );
@@ -235,6 +358,13 @@ export const GstFilingPanel: React.FC<GstFilingPanelProps> = ({
                   generateGstr1Csv(gstr1),
                   'text/csv;charset=utf-8',
                 );
+                appendBackupAuditLog({
+                  businessId: businessConfig.businessId,
+                  action: 'gst_export',
+                  who: actorName,
+                  actorRole,
+                  scope: `GSTR-1 CSV (${gstr1.payload.fp}) — ${businessConfig.businessName}`,
+                });
                 onNotify(
                   `Exported standalone GSTR-1 Excel/CSV (${gstr1.payload.fp}) for ${businessConfig.businessName}.`,
                 );
@@ -310,6 +440,13 @@ export const GstFilingPanel: React.FC<GstFilingPanelProps> = ({
                   JSON.stringify(gstr3b.payload, null, 2),
                   'application/json;charset=utf-8',
                 );
+                appendBackupAuditLog({
+                  businessId: businessConfig.businessId,
+                  action: 'gst_export',
+                  who: actorName,
+                  actorRole,
+                  scope: `GSTR-3B JSON (${gstr3b.payload.ret_period}) — ${businessConfig.businessName}`,
+                });
                 onNotify(
                   `Exported standalone GSTR-3B JSON (${gstr3b.payload.ret_period}) for ${businessConfig.businessName}.`,
                 );
@@ -329,6 +466,13 @@ export const GstFilingPanel: React.FC<GstFilingPanelProps> = ({
                   generateGstr3bCsv(gstr3b),
                   'text/csv;charset=utf-8',
                 );
+                appendBackupAuditLog({
+                  businessId: businessConfig.businessId,
+                  action: 'gst_export',
+                  who: actorName,
+                  actorRole,
+                  scope: `GSTR-3B CSV (${gstr3b.payload.ret_period}) — ${businessConfig.businessName}`,
+                });
                 onNotify(
                   `Exported standalone GSTR-3B Excel/CSV (${gstr3b.payload.ret_period}) for ${businessConfig.businessName}.`,
                 );
@@ -341,6 +485,7 @@ export const GstFilingPanel: React.FC<GstFilingPanelProps> = ({
           </div>
         </div>
       </div>
+      )}
     </section>
   );
 };

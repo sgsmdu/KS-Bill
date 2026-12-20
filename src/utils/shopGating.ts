@@ -14,6 +14,7 @@ export type ShopWorkspaceView =
   | 'billing'
   | 'products'
   | 'quotations'
+  | 'kot'
   | 'customers'
   | 'vendors'
   | 'money_flow'
@@ -59,6 +60,9 @@ export function getVisibleShopNavIds(
   }
   if (completed.has('quotation')) {
     nav.push('quotations');
+  }
+  if (completed.has('kot_scheduler')) {
+    nav.push('kot');
   }
   if (completed.has('customers_directory')) {
     nav.push('customers');
@@ -123,6 +127,14 @@ export function isQuotationAllowed(
 ): boolean {
   if (role === 'cashier' || role === 'owner') return false;
   return enabledAddons.filter(isAddonCompleted).includes('quotation');
+}
+
+export function isKotSchedulerAllowed(
+  role: PlatformRole,
+  enabledAddons: AddonId[],
+): boolean {
+  if (role === 'cashier' || role === 'owner') return false;
+  return enabledAddons.filter(isAddonCompleted).includes('kot_scheduler');
 }
 
 export function isGstFilingAllowed(

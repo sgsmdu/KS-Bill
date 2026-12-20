@@ -59,19 +59,19 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   return (
     <div data-testid="owner-view-shell" className="min-h-screen flex flex-col bg-[#F6F7F9] text-slate-900">
       <header className="sticky top-0 z-30 bg-white border-b border-slate-200">
-        <div className="max-w-[1600px] mx-auto px-3 sm:px-5 h-14 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="max-w-[1600px] mx-auto px-2.5 sm:px-5 min-h-14 py-1.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
             <div className="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center font-extrabold text-xs shrink-0">
               KS
             </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="text-sm sm:text-base font-extrabold text-slate-900 truncate">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+                <h1 className="text-xs sm:text-base font-extrabold text-slate-900 truncate">
                   Owner Multi-Store Reports
                 </h1>
                 <span
                   data-testid="owner-readonly-badge"
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-[10.5px] font-bold text-slate-700"
+                  className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-[10.5px] font-bold text-slate-700 shrink-0"
                 >
                   <Lock className="w-3 h-3" aria-hidden="true" />
                   <span>Read-Only</span>
@@ -83,7 +83,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 flex-wrap justify-end">
             {onSwitchToShop && (
               <div
                 data-testid="owner-role-switcher"
@@ -92,15 +92,15 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 <button
                   type="button"
                   data-testid="toggle-owner-view-active"
-                  className="h-7 px-2.5 rounded-md bg-slate-900 text-white text-xs font-bold cursor-default"
+                  className="h-7 px-2 sm:px-2.5 rounded-md bg-slate-900 text-white text-[11px] sm:text-xs font-bold cursor-default whitespace-nowrap"
                 >
-                  Owner view
+                  Owner
                 </button>
                 <button
                   type="button"
                   data-testid="toggle-shop-view-btn"
                   onClick={onSwitchToShop}
-                  className="h-7 px-2.5 rounded-md text-slate-600 hover:text-slate-900 text-xs font-semibold cursor-pointer"
+                  className="h-7 px-2 sm:px-2.5 rounded-md text-slate-600 hover:text-slate-900 text-[11px] sm:text-xs font-semibold cursor-pointer whitespace-nowrap"
                 >
                   Shop
                 </button>
@@ -127,10 +127,12 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
               type="button"
               data-testid="owner-signout-btn"
               onClick={onSignOut}
-              className="h-8 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              title="Sign out"
+              aria-label="Sign out"
+              className="shrink-0 h-8 px-2 sm:px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
             >
-              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Sign out</span>
+              <LogOut className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="hidden sm:inline">Sign out</span>
             </button>
           </div>
         </div>

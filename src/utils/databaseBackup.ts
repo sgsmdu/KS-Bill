@@ -22,11 +22,33 @@ import { downloadPdfBlob } from './invoicePdf';
 
 export const BUSINESS_BACKUP_SCHEMA = 'ks-billing-business-backup-v1' as const;
 export const LAST_BACKUP_TS_KEY_PREFIX = 'ks_billing_last_backup_ts_v1';
+export const BACKUP_AUDIT_LOG_KEY_PREFIX = 'ks_billing_backup_audit_v1';
+
+export type BackupAuditAction =
+  | 'backup_export_json'
+  | 'backup_export_csv'
+  | 'backup_restore'
+  | 'gst_export'
+  | 'tally_export'
+  | 'eway_export';
+
+export interface BackupExportRestoreAuditEntry {
+  id: string;
+  businessId: string;
+  action: BackupAuditAction;
+  who: string;
+  actorRole: PlatformRole;
+  when: string;
+  scope: string;
+  checksumSha256?: string;
+}
 
 export interface KsBusinessBackupPayload {
   schema: typeof BUSINESS_BACKUP_SCHEMA;
   schemaVersion: 1;
   exportedAt: string;
+  checksumAlgorithm: 'SHA-256';
+  checksumSha256: string;
   storeId: string;
   storeName: string;
   businessId: string;
@@ -77,6 +99,7 @@ export interface BackupInspectionResult {
   valid: boolean;
   error?: string;
   payload?: KsBusinessBackupPayload;
+  checksumVerified?: boolean;
   exportedAtMs?: number;
   currentLatestIso: string | null;
   currentLatestMs: number | null;
@@ -88,7 +111,160 @@ export interface BackupInspectionResult {
     purchaseBillCount: number;
     customerCount: number;
     vendorCount: number;
+    movementCount: number;
+    customerLedgerCount: number;
+    vendorLedgerCount: number;
   };
+}
+
+const SHA256_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/**
+ * Deterministic, synchronous FIPS 180-4 SHA-256 hex digest (works offline in browser & Node).
+ */
+export function computeSha256Hex(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  const hi = Math.floor(bitLen / 0x100000000);
+  const lo = bitLen >>> 0;
+  view.setUint32(paddedLen - 8, hi, false);
+  view.setUint32(paddedLen - 4, lo, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((val) => val.toString(16).padStart(8, '0'))
+    .join('');
+}
+
+export function computeBackupPayloadChecksum(
+  payload: Omit<KsBusinessBackupPayload, 'checksumAlgorithm' | 'checksumSha256'>,
+): string {
+  return computeSha256Hex(
+    JSON.stringify({
+      schema: payload.schema,
+      schemaVersion: payload.schemaVersion,
+      exportedAt: payload.exportedAt,
+      storeId: payload.storeId,
+      storeName: payload.storeName,
+      businessId: payload.businessId,
+      businessName: payload.businessName,
+      gstType: payload.gstType,
+      data: payload.data,
+    }),
+  );
+}
+
+export function loadBackupAuditLogs(
+  businessId: string,
+  storage?: StorageLike,
+): BackupExportRestoreAuditEntry[] {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const raw = store?.getItem(`${BACKUP_AUDIT_LOG_KEY_PREFIX}:${businessId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((e): e is BackupExportRestoreAuditEntry => Boolean(e && e.businessId === businessId))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function appendBackupAuditLog(
+  entry: Omit<BackupExportRestoreAuditEntry, 'id' | 'when'> & { when?: string },
+  storage?: StorageLike,
+): BackupExportRestoreAuditEntry {
+  const fullEntry: BackupExportRestoreAuditEntry = {
+    id: `bk-aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    businessId: entry.businessId,
+    action: entry.action,
+    who: entry.who.trim() || entry.actorRole,
+    actorRole: entry.actorRole,
+    when: entry.when ?? new Date().toISOString(),
+    scope: entry.scope,
+    checksumSha256: entry.checksumSha256,
+  };
+  try {
+    const existing = loadBackupAuditLogs(entry.businessId, storage);
+    const next = [fullEntry, ...existing].slice(0, 100);
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    store?.setItem(`${BACKUP_AUDIT_LOG_KEY_PREFIX}:${entry.businessId}`, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return fullEntry;
 }
 
 function parseValidTimestampMs(raw: string | undefined | null): number | null {
@@ -199,7 +375,13 @@ function scopeToBusiness<T extends { businessId?: string }>(
 
 export function createBusinessJsonBackup(
   input: BusinessBackupStateInput,
-  options?: { exportedAt?: string; storage?: StorageLike; recordTimestamp?: boolean },
+  options?: {
+    exportedAt?: string;
+    storage?: StorageLike;
+    recordTimestamp?: boolean;
+    actorName?: string;
+    actorRole?: PlatformRole;
+  },
 ): { payload: KsBusinessBackupPayload; jsonText: string } {
   const unit =
     input.store.businessUnits.find((b) => b.businessId === input.businessId) ??
@@ -208,7 +390,10 @@ export function createBusinessJsonBackup(
   const gstType = unit?.gstType ?? 'without_gst';
   const exportedAt = options?.exportedAt || new Date().toISOString();
 
-  const payload: KsBusinessBackupPayload = {
+  const unsignedPayload: Omit<
+    KsBusinessBackupPayload,
+    'checksumAlgorithm' | 'checksumSha256'
+  > = {
     schema: BUSINESS_BACKUP_SCHEMA,
     schemaVersion: 1,
     exportedAt,
@@ -243,8 +428,27 @@ export function createBusinessJsonBackup(
     },
   };
 
+  const checksumSha256 = computeBackupPayloadChecksum(unsignedPayload);
+  const payload: KsBusinessBackupPayload = {
+    ...unsignedPayload,
+    checksumAlgorithm: 'SHA-256',
+    checksumSha256,
+  };
+
   if (options?.recordTimestamp !== false) {
     recordBackupTimestamp(input.businessId, exportedAt, options?.storage);
+    appendBackupAuditLog(
+      {
+        businessId: input.businessId,
+        action: 'backup_export_json',
+        who: options?.actorName || options?.actorRole || 'Shop Admin',
+        actorRole: options?.actorRole ?? 'admin',
+        when: exportedAt,
+        scope: `JSON Backup: ${businessName} (${payload.data.items.length} items, ${payload.data.invoices.length} invoices, ${payload.data.customers.length} customers, ${payload.data.vendors.length} vendors)`,
+        checksumSha256,
+      },
+      options?.storage,
+    );
   }
 
   return {
@@ -354,6 +558,29 @@ export function inspectBusinessBackupJson(params: {
   }
 
   const payload = parsed as KsBusinessBackupPayload;
+  const expectedChecksum = computeBackupPayloadChecksum({
+    schema: payload.schema,
+    schemaVersion: payload.schemaVersion,
+    exportedAt: payload.exportedAt,
+    storeId: payload.storeId,
+    storeName: payload.storeName,
+    businessId: payload.businessId,
+    businessName: payload.businessName,
+    gstType: payload.gstType,
+    data: payload.data,
+  });
+  if (!payload.checksumSha256 || payload.checksumSha256 !== expectedChecksum) {
+    return {
+      valid: false,
+      checksumVerified: false,
+      error:
+        'Backup checksum verification failed (SHA-256 mismatch or missing checksum). File may be corrupted or modified.',
+      currentLatestIso: latestIso,
+      currentLatestMs: latestMs,
+      isOlderThanCurrent: false,
+    };
+  }
+
   const isOlderThanCurrent = latestMs !== null && exportedAtMs < latestMs;
   const warningMessage = isOlderThanCurrent
     ? `This backup is older than current/latest data (Backup: ${payload.exportedAt}, Current latest: ${latestIso}). Confirm explicit override if you still want to overwrite newer work.`
@@ -361,6 +588,7 @@ export function inspectBusinessBackupJson(params: {
 
   return {
     valid: true,
+    checksumVerified: true,
     payload,
     exportedAtMs,
     currentLatestIso: latestIso,
@@ -375,6 +603,15 @@ export function inspectBusinessBackupJson(params: {
         : 0,
       customerCount: payload.data.customers.length,
       vendorCount: payload.data.vendors.length,
+      movementCount: Array.isArray(payload.data.movements)
+        ? payload.data.movements.length
+        : 0,
+      customerLedgerCount: Array.isArray(payload.data.customerLedger)
+        ? payload.data.customerLedger.length
+        : 0,
+      vendorLedgerCount: Array.isArray(payload.data.vendorLedger)
+        ? payload.data.vendorLedger.length
+        : 0,
     },
   };
 }
@@ -383,6 +620,7 @@ export interface RestoreBackupDependencies {
   activeStoreId: string;
   activeBusinessId: string;
   activeBusinessName: string;
+  actorName?: string;
   actorRole: PlatformRole;
   currentState: BusinessBackupStateInput;
   allowOlderOverride?: boolean;
@@ -452,6 +690,17 @@ export function restoreBusinessBackupFromJson(
 
   deps.applyRestoredData(normalizedPayload);
   recordBackupTimestamp(bizId, normalizedPayload.exportedAt, deps.storage);
+  appendBackupAuditLog(
+    {
+      businessId: bizId,
+      action: 'backup_restore',
+      who: deps.actorName || deps.actorRole,
+      actorRole: deps.actorRole,
+      scope: `Restore (${deps.allowOlderOverride ? 'override older' : 'verified'}): ${normalizedPayload.businessName} (${normalizedPayload.data.items.length} items, ${normalizedPayload.data.invoices.length} invoices, ${normalizedPayload.data.customers.length} customers, ${normalizedPayload.data.vendors.length} vendors)`,
+      checksumSha256: normalizedPayload.checksumSha256,
+    },
+    deps.storage,
+  );
 
   return {
     restored: true,
@@ -481,6 +730,10 @@ export function generateBusinessSpreadsheetCsvs(params: {
   items: ManagedProduct[];
   customers: CustomerRecord[];
   vendors: VendorRecord[];
+  actorName?: string;
+  actorRole?: PlatformRole;
+  recordAudit?: boolean;
+  storage?: StorageLike;
 }): {
   invoicesCsv: string;
   itemsCsv: string;
@@ -490,6 +743,18 @@ export function generateBusinessSpreadsheetCsvs(params: {
   const bizItems = scopeToBusiness(params.items, params.businessId);
   const bizCustomers = scopeToBusiness(params.customers, params.businessId);
   const bizVendors = scopeToBusiness(params.vendors, params.businessId);
+  if (params.recordAudit) {
+    appendBackupAuditLog(
+      {
+        businessId: params.businessId,
+        action: 'backup_export_csv',
+        who: params.actorName || params.actorRole || 'Shop Admin',
+        actorRole: params.actorRole ?? 'admin',
+        scope: `CSV Export: ${params.businessName} (${bizInvoices.length} invoices, ${bizItems.length} items, ${bizCustomers.length + bizVendors.length} parties)`,
+      },
+      params.storage,
+    );
+  }
 
   const invoicesCsv = makeCsv(
     [

@@ -15,6 +15,7 @@ import {
   generateEInvoiceExcelXml,
   generateEwayBillCsv,
   generateEwayBillExcelXml,
+  isEinvoiceApplicableForBusiness,
   upsertInvoiceComplianceMeta,
   validateEwayEinvoiceDraft,
 } from './ewayEinvoiceLogic';
@@ -366,7 +367,7 @@ test('Pre-export validation triggers warnings and enforces Shop Admin verificati
   assert.ok(validation.warnings.some((w) => w.code === 'INVALID_POS_OR_GSTIN'));
   assert.ok(validation.warnings.some((w) => w.code === 'INCOMPLETE_TRANSPORT'));
 
-  // Blocked without adminVerified: true
+  // Blocked without adminVerified: true or with missing Shop GSTIN (no '33' fallback!)
   assert.throws(
     () =>
       buildEwayBillExport({
@@ -379,20 +380,59 @@ test('Pre-export validation triggers warnings and enforces Shop Admin verificati
         items: [missingHsnProduct],
         fromDate: '2026-12-01',
         toDate: '2026-12-31',
+        adminVerified: true,
+        actorRole: 'admin',
+      }),
+    /Shop GSTIN is missing or invalid/i,
+  );
+
+  assert.throws(
+    () =>
+      buildEwayBillExport({
+        businessId: 'biz_gst',
+        businessName: 'KS GST Store',
+        gstType: 'with_gst',
+        gstinOverride: SUPPLIER_TN_GSTIN,
+        bucket,
+        invoices: [inv],
+        items: [missingHsnProduct],
+        fromDate: '2026-12-01',
+        toDate: '2026-12-31',
         adminVerified: false,
         actorRole: 'admin',
       }),
     /verification confirmation is required/i,
   );
 
-  // Cashier is always blocked even if adminVerified were true
+  // Per-business E-invoice applicable flag defaults to OFF (blocks E-Invoice when false, allows E-Way)
+  assert.equal(isEinvoiceApplicableForBusiness(undefined), false);
   assert.throws(
     () =>
       buildEInvoiceExport({
         businessId: 'biz_gst',
         businessName: 'KS GST Store',
         gstType: 'with_gst',
-        gstinOverride: '',
+        gstinOverride: SUPPLIER_TN_GSTIN,
+        bucket,
+        invoices: [inv],
+        items: [missingHsnProduct],
+        fromDate: '2026-12-01',
+        toDate: '2026-12-31',
+        adminVerified: true,
+        actorRole: 'admin',
+      }),
+    /E-Invoice is not enabled/i,
+  );
+
+  // Cashier is always blocked even when einvoiceApplicable & adminVerified are true
+  assert.throws(
+    () =>
+      buildEInvoiceExport({
+        businessId: 'biz_gst',
+        businessName: 'KS GST Store',
+        gstType: 'with_gst',
+        gstinOverride: SUPPLIER_TN_GSTIN,
+        einvoiceApplicable: true,
         bucket,
         invoices: [inv],
         items: [missingHsnProduct],
@@ -404,12 +444,13 @@ test('Pre-export validation triggers warnings and enforces Shop Admin verificati
     /Only Shop Admin/i,
   );
 
-  // Allowed once Shop Admin confirms verification
+  // Allowed once Shop GSTIN set, einvoiceApplicable ON, and Admin confirms verification
   const confirmed = buildEInvoiceExport({
     businessId: 'biz_gst',
     businessName: 'KS GST Store',
     gstType: 'with_gst',
-    gstinOverride: '',
+    gstinOverride: SUPPLIER_TN_GSTIN,
+    einvoiceApplicable: true,
     bucket,
     invoices: [inv],
     items: [missingHsnProduct],
@@ -465,6 +506,7 @@ test('E-Way Bill & E-Invoice JSON, CSV, and Excel exports preserve IRN metadata 
     businessName: 'KS Billing Main',
     gstType: 'with_gst' as const,
     gstinOverride: SUPPLIER_TN_GSTIN,
+    einvoiceApplicable: true,
     bucket,
     invoices: [inv],
     items: [item],

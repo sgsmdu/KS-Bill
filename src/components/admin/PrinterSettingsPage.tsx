@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Eye, Info, Palette, Printer } from 'lucide-react';
+import { Eye, Info, Palette, Printer, Volume2, VolumeX } from 'lucide-react';
+import { playPaymentSuccessChime } from '../../utils/soundCues';
 import {
   A4ColorTheme,
   A4HeaderAlignment,
@@ -593,6 +594,50 @@ export const PrinterSettingsPage: React.FC<PrinterSettingsPageProps> = ({
               }
               className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white"
             />
+          </div>
+        </div>
+      </section>
+
+      {/* Billing Sound Cues Toggle */}
+      <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+              {config.device.soundFeedback ? (
+                <Volume2 className="w-3.5 h-3.5 text-blue-700" aria-hidden="true" />
+              ) : (
+                <VolumeX className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+              )}
+              <span>Billing Sound Cues</span>
+            </h3>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Keypad tap cue, payment completion chime, and blocked/error warning tone.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="shop-sound-cues-toggle"
+              role="switch"
+              aria-checked={Boolean(config.device.soundFeedback)}
+              onClick={() => {
+                const nextEnabled = !config.device.soundFeedback;
+                onUpdateConfig((prev) => ({
+                  ...prev,
+                  device: { ...prev.device, soundFeedback: nextEnabled },
+                }));
+                if (nextEnabled) {
+                  playPaymentSuccessChime(true);
+                }
+              }}
+              className={`h-8 px-3 rounded-lg border text-xs font-semibold cursor-pointer transition-colors ${
+                config.device.soundFeedback
+                  ? 'border-blue-600 bg-blue-700 text-white'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              {config.device.soundFeedback ? 'Sound ON' : 'Sound OFF'}
+            </button>
           </div>
         </div>
       </section>

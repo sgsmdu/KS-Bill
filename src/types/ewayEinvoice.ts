@@ -28,6 +28,7 @@ export type EwayValidationWarningCode =
   | 'MISSING_HSN_UQC'
   | 'INVALID_POS_OR_GSTIN'
   | 'TAX_SPLIT_MISMATCH'
+  | 'ZERO_TAX_RATE'
   | 'INCOMPLETE_TRANSPORT'
   | 'NO_INVOICES';
 

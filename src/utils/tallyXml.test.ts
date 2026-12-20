@@ -490,6 +490,7 @@ test('Cancelled & reissued bills never duplicate in Tally XML, and Tally add-on/
     businessId: bizId,
     businessName: 'KS Main',
     gstType: 'with_gst',
+    gstinOverride: '29AABCK7740M1Z4',
     items: [item],
     customers: [],
     vendors: [],
@@ -508,6 +509,7 @@ test('Cancelled & reissued bills never duplicate in Tally XML, and Tally add-on/
     businessId: bizId,
     businessName: 'KS Main',
     gstType: 'with_gst',
+    gstinOverride: '29AABCK7740M1Z4',
     items: [item],
     customers: [],
     vendors: [],
@@ -526,4 +528,87 @@ test('Cancelled & reissued bills never duplicate in Tally XML, and Tally add-on/
   assert.equal(isTallyExportAllowed('admin', ['inventory_stock']), false);
   assert.equal(isTallyExportAllowed('cashier', ['tally_export']), false);
   assert.equal(isTallyExportAllowed('owner', ['tally_export']), false);
+});
+
+test('Tally Prime XML enforces shop GSTIN state code and uses per-business Tally Ledger Mapping in masters & vouchers', () => {
+  const bizId = 'biz-tally-map';
+  const item = makeProduct({
+    id: 'it-m1',
+    businessId: bizId,
+    name: 'Monitor 24',
+    hsnCode: '8528',
+    unit: 'pcs',
+    taxRate: 18,
+  });
+  const sale = makeSale({
+    id: 's-m1',
+    businessId: bizId,
+    invoiceNumber: 'T-001',
+    date: '2026-12-15',
+    customerName: 'Cash Bill',
+    item,
+    rate: 1000,
+    qty: 1,
+  });
+  sale.paymentMethod = 'Cash';
+  sale.summary.billDiscountAmount = 50;
+  sale.summary.grandTotal = 1130.5;
+  sale.summary.taxTotal = 171;
+
+  // Missing GSTIN on With-GST business throws (no '33' fallback)
+  assert.throws(
+    () =>
+      buildTallyPrimeXml({
+        businessId: bizId,
+        businessName: 'Custom Tally Biz',
+        gstType: 'with_gst',
+        gstinOverride: '',
+        items: [item],
+        customers: [],
+        vendors: [],
+        invoices: [sale],
+        purchaseBills: [],
+        fromDate: '2026-12-01',
+        toDate: '2026-12-31',
+      }),
+    /Shop GSTIN is missing or invalid/i,
+  );
+
+  // Custom ledger mapping appears in both Masters and Vouchers
+  const customRes = buildTallyPrimeXml({
+    businessId: bizId,
+    businessName: 'Custom Tally Biz',
+    gstType: 'with_gst',
+    gstinOverride: '29AABCK7740M1Z4',
+    ledgerMapping: {
+      sales: 'Local GST Sales',
+      purchase: 'Local GST Purchases',
+      cgst: 'Output CGST 9%',
+      sgst: 'Output SGST 9%',
+      igst: 'Output IGST',
+      roundOff: 'Rounding Diff',
+      discount: 'Trade Discount',
+      cash: 'Counter Cash Box',
+      bank: 'HDFC Current A/c',
+    },
+    items: [item],
+    customers: [],
+    vendors: [],
+    invoices: [sale],
+    purchaseBills: [],
+    fromDate: '2026-12-01',
+    toDate: '2026-12-31',
+  });
+
+  assert.match(customRes.xml, /<LEDGER NAME="Counter Cash Box" ACTION="Create">/);
+  assert.match(customRes.xml, /<LEDGER NAME="HDFC Current A\/c" ACTION="Create">/);
+  assert.match(customRes.xml, /<LEDGER NAME="Local GST Sales" ACTION="Create">/);
+  assert.match(customRes.xml, /<LEDGER NAME="Output CGST 9%" ACTION="Create">/);
+  assert.match(customRes.xml, /<LEDGER NAME="Trade Discount" ACTION="Create">/);
+  assert.match(customRes.xml, /<LEDGER NAME="Rounding Diff" ACTION="Create">/);
+  assert.match(customRes.xml, /<LEDGERNAME>Counter Cash Box<\/LEDGERNAME>/);
+  assert.match(customRes.xml, /<LEDGERNAME>Local GST Sales<\/LEDGERNAME>/);
+  assert.match(customRes.xml, /<LEDGERNAME>Output CGST 9%<\/LEDGERNAME>/);
+  assert.match(customRes.xml, /<LEDGERNAME>Trade Discount<\/LEDGERNAME>/);
+  assert.match(customRes.xml, /<LEDGERNAME>Rounding Diff<\/LEDGERNAME>/);
 });

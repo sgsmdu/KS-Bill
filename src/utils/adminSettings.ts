@@ -13,6 +13,20 @@ import { calculateBillSummary, formatCurrency } from './billing';
 
 export const ADMIN_SETTINGS_STORAGE_KEY = 'ks_billing_admin_settings_v1';
 
+export function createDefaultTallyLedgerMapping() {
+  return {
+    sales: 'Sales Account',
+    purchase: 'Purchase Account',
+    cgst: 'CGST',
+    sgst: 'SGST',
+    igst: 'IGST',
+    roundOff: 'Round Off',
+    discount: 'Discount',
+    cash: 'Cash',
+    bank: 'Bank Account',
+  };
+}
+
 export function createFeatureFlagsForPreset(presetType: BusinessPresetType): BusinessFeatureFlags {
   if (presetType === 'restaurant') {
     return {
@@ -31,6 +45,7 @@ export function createFeatureFlagsForPreset(presetType: BusinessPresetType): Bus
       ocrProvider: 'gemini',
       purchasePricingMode: 'margin',
       voiceGeminiFallbackEnabled: false,
+      einvoiceApplicable: false,
     };
   }
   if (presetType === 'retail') {
@@ -50,6 +65,7 @@ export function createFeatureFlagsForPreset(presetType: BusinessPresetType): Bus
       ocrProvider: 'gemini',
       purchasePricingMode: 'margin',
       voiceGeminiFallbackEnabled: false,
+      einvoiceApplicable: false,
     };
   }
   return {
@@ -68,6 +84,7 @@ export function createFeatureFlagsForPreset(presetType: BusinessPresetType): Bus
     ocrProvider: 'gemini',
     purchasePricingMode: 'margin',
     voiceGeminiFallbackEnabled: false,
+    einvoiceApplicable: false,
   };
 }
 
@@ -248,6 +265,7 @@ export function createBusinessConfig(
       autoOpenPrintPreview: false,
       soundFeedback: true,
     },
+    tallyLedgerMapping: createDefaultTallyLedgerMapping(),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -352,6 +370,10 @@ export function loadAdminSettings(storage?: Pick<Storage, 'getItem'>): AdminSett
           whatsapp: { ...base.whatsapp, ...(biz.whatsapp ?? {}) },
           pdf: { ...base.pdf, ...(biz.pdf ?? {}) },
           device: { ...base.device, ...(biz.device ?? {}) },
+          tallyLedgerMapping: {
+            ...createDefaultTallyLedgerMapping(),
+            ...(biz.tallyLedgerMapping ?? {}),
+          },
         };
       }
     }

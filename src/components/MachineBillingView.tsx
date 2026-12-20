@@ -26,11 +26,13 @@ import {
   machineSetQtyOp,
   MachineState,
 } from '../utils/machineBilling';
+import { playTapCue, playWarningTone } from '../utils/soundCues';
 
 interface MachineBillingViewProps {
   products: Product[];
   cart: CartItem[];
   taxEnabled: boolean;
+  soundEnabled?: boolean;
   onAddProduct: (product: Product, qty?: number, rateOverride?: number) => void;
   onUpdateQty: (productId: string, qty: number, rate?: number) => void;
   onRemoveItem: (productId: string, rate?: number) => void;
@@ -40,6 +42,7 @@ export const MachineBillingView: React.FC<MachineBillingViewProps> = ({
   products,
   cart,
   taxEnabled,
+  soundEnabled = true,
   onAddProduct,
   onUpdateQty,
   onRemoveItem,
@@ -71,37 +74,47 @@ export const MachineBillingView: React.FC<MachineBillingViewProps> = ({
 
   const handleDigit = useCallback(
     (digit: string) => {
+      playTapCue(soundEnabled);
       commitState(machineInputDigit(stateRef.current, digit));
     },
-    [commitState],
+    [commitState, soundEnabled],
   );
 
   const handleBackspace = useCallback(() => {
+    playTapCue(soundEnabled);
     commitState(machineBackspace(stateRef.current));
-  }, [commitState]);
+  }, [commitState, soundEnabled]);
 
   const handleClear = useCallback(() => {
+    playTapCue(soundEnabled);
     commitState(machineClear());
-  }, [commitState]);
+  }, [commitState, soundEnabled]);
 
   const handleSetQtyOp = useCallback(
     (op: QuantityInputMode) => {
+      playTapCue(soundEnabled);
       commitState(machineSetQtyOp(stateRef.current, op));
     },
-    [commitState],
+    [commitState, soundEnabled],
   );
 
   const handleEnter = useCallback(() => {
     const result = machinePressEnter(stateRef.current, products, cartRef.current);
     commitState(result.state);
+    if (result.state.error) {
+      playWarningTone(soundEnabled);
+    } else {
+      playTapCue(soundEnabled);
+    }
     applyCartEffect(result.effect);
-  }, [applyCartEffect, commitState, products]);
+  }, [applyCartEffect, commitState, products, soundEnabled]);
 
   const handleQuickSelectProduct = useCallback(
     (product: Product) => {
+      playTapCue(soundEnabled);
       commitState(machineSelectProduct(product));
     },
-    [commitState],
+    [commitState, soundEnabled],
   );
 
   // Full physical keyboard support (0-9, Enter, Backspace, Escape, +, -)
@@ -212,9 +225,12 @@ export const MachineBillingView: React.FC<MachineBillingViewProps> = ({
   })();
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-12 xl:grid-rows-[auto_1fr] gap-3 items-start">
+    <div
+      data-testid="machine-billing-view"
+      className="h-full min-h-0 overflow-hidden grid grid-cols-1 xl:grid-cols-12 xl:grid-rows-[auto_1fr] gap-2 sm:gap-3 items-stretch"
+    >
       {/* Machine Readout Display (Left Row 1 on desktop, Top on mobile) */}
-      <div className="xl:col-span-6 xl:col-start-1 xl:row-start-1 bg-slate-900 text-white rounded-xl p-4 border border-slate-800 space-y-3">
+      <div className="xl:col-span-6 xl:col-start-1 xl:row-start-1 bg-slate-900 text-white rounded-xl p-2.5 sm:p-3.5 border border-slate-800 space-y-2 shrink-0">
           {/* Input Mode Indicator Row */}
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-1.5">
@@ -343,19 +359,17 @@ export const MachineBillingView: React.FC<MachineBillingViewProps> = ({
                 <span className="text-[11px] text-slate-400 shrink-0">Next code ready</span>
               </div>
             ) : (
-              <div className="text-xs text-slate-300 leading-relaxed">
-                Type shortcut number (e.g. <strong className="font-mono text-white">101</strong> or{' '}
-                <strong className="font-mono text-white">102</strong>) → press{' '}
-                <strong className="text-white">ENTER</strong> → press{' '}
-                <strong className="text-white">ENTER</strong> again for Qty 1 or type custom qty.
+              <div className="text-[11px] text-slate-300">
+                Enter shortcut <strong className="font-mono text-white">#</strong> →{' '}
+                <strong className="text-white">ENTER</strong> → Qty
               </div>
             )}
           </div>
         </div>
 
       {/* Cart Display / Electronic Register Tape (Left Row 2 on desktop, below Keypad on mobile) */}
-      <div className="order-3 xl:order-none xl:col-span-6 xl:col-start-1 xl:row-start-2 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
-          <div className="px-3.5 py-2.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between">
+      <div className="order-3 xl:order-none xl:col-span-6 xl:col-start-1 xl:row-start-2 min-h-0 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-3 py-2 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between shrink-0">
             <h2 className="text-xs font-bold text-slate-800">Machine Register Cart</h2>
             <span className="font-mono tabular-nums text-[11px] text-slate-500">
               {cart.length} {cart.length === 1 ? 'item' : 'items'}
@@ -363,13 +377,13 @@ export const MachineBillingView: React.FC<MachineBillingViewProps> = ({
           </div>
 
           {cart.length === 0 ? (
-            <div className="p-8 text-center text-xs text-slate-500">
-              Cart is empty. Enter a product code and press ENTER twice to add Qty 1 instantly.
+            <div className="p-4 sm:p-6 text-center text-xs text-slate-500 flex-1 flex items-center justify-center">
+              Enter a product code and press ENTER twice to add Qty 1.
             </div>
           ) : (
             <div
               data-testid="machine-cart-list"
-              className="divide-y divide-slate-100 max-h-[340px] overflow-y-auto ks-scroll-y text-xs"
+              className="flex-1 min-h-0 divide-y divide-slate-100 overflow-y-auto ks-scroll-y text-xs"
             >
               {cart.map((item) => {
                 const metrics = calculateLineMetrics(item, taxEnabled);
@@ -435,11 +449,11 @@ export const MachineBillingView: React.FC<MachineBillingViewProps> = ({
       </div>
 
       {/* Dedicated Machine Mode Numeric Keypad + PLU Speed Reference (Right on desktop, right below Readout on mobile) */}
-      <div className="order-2 xl:order-none xl:col-span-6 xl:col-start-7 xl:row-start-1 xl:row-span-2 flex flex-col gap-3">
+      <div className="order-2 xl:order-none xl:col-span-6 xl:col-start-7 xl:row-start-1 xl:row-span-2 min-h-0 flex flex-col gap-2 overflow-y-auto ks-scroll-y">
         <div
           data-testid="machine-keypad"
           aria-label="Machine mode keypad"
-          className="bg-white border border-slate-200 rounded-xl p-3 sm:p-4 space-y-2.5"
+          className="bg-white border border-slate-200 rounded-xl p-2.5 sm:p-3.5 space-y-2 shrink-0"
         >
           {/* Operation Selector Row: DIRECT / PLUS (+) / MINUS (-) */}
           <div className="grid grid-cols-3 gap-2">
