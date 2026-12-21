@@ -22,12 +22,15 @@ import { ManagedProduct, StockMovement } from '../types/inventory';
 import { PlatformRole, StoreRecord } from '../types/platform';
 import { isAddonCompleted } from '../data/platformSeed';
 import { StorageLike } from '../services/platformStore';
-import { loadKotBucket } from '../services/kotStore';
+import { loadKotBucket, DEFAULT_KOT_DISH_CATEGORIES } from '../services/kotStore';
 import { deriveAddOnStatus } from './addOnLogic';
 import { confirmInvoiceWithStockAtomic } from './itemRecipeLogic';
 import { createSaltedPinHashRecord, verifyStaffPinSync } from './kotCrypto';
 import { isLicenceUsableForNewBills, normalizeEmail } from './licenceLogic';
 import { generateUuid } from './money';
+
+const roundQty = (val: number): number =>
+  Math.round((val + Number.EPSILON) * 1000) / 1000;
 
 const CATEGORY_PRINT_ORDER: Record<KotDishCategory, number> = {
   Starters: 1,
@@ -65,6 +68,7 @@ export interface CreateKotTicketInput {
   customerNotes?: string;
   createdBy: string;
   servantName?: string;
+  paymentTag?: 'paid' | 'pay_later';
   stockDeductedOnKot?: boolean;
   lines: CreateKotOrderLineInput[];
 }
@@ -276,6 +280,7 @@ export function createKotTicketFromOrder(
     createdAt: nowIso,
     createdBy: input.createdBy,
     servantName: input.servantName,
+    paymentTag: input.paymentTag,
     stockDeductedOnKot: Boolean(input.stockDeductedOnKot),
     reprintCount: 0,
     items,
@@ -1009,6 +1014,7 @@ export interface CreateKotStaffInput {
   username?: string;
   pinOrPassword: string;
   role: KotStaffRole;
+  linkedShopEmail?: string;
   servantBillingStyle?: KotServantBillingStyle;
   assignedDisplayIds?: string[];
 }
@@ -1038,9 +1044,15 @@ export function createKotLocalStaffAccount(
   if (!pin || pin.length < 3) {
     return { ok: false, error: 'Password / PIN must be at least 3 characters.', bucket };
   }
+  const rolePrefix =
+    input.role === 'table_servant'
+      ? 'servant'
+      : input.role === 'store_keeper'
+        ? 'keeper'
+        : 'master';
   const baseHandle =
     normalizeStaffUsername(input.username || name) ||
-    `${input.role === 'table_servant' ? 'servant' : 'master'}${bucket.staffAccounts.length + 1}`;
+    `${rolePrefix}${bucket.staffAccounts.length + 1}`;
 
   let candidate = baseHandle;
   let suffix = 2;
@@ -1059,9 +1071,14 @@ export function createKotLocalStaffAccount(
 
   const { pinSalt, pinHash } = createSaltedPinHashRecord(pin);
 
+  const linkedShopEmail = input.linkedShopEmail
+    ? normalizeEmail(input.linkedShopEmail)
+    : undefined;
+
   const account: KotLocalStaffAccount = {
     id: generateUuid(),
     businessId: bucket.businessId,
+    linkedShopEmail,
     name,
     username: candidate,
     pinSalt,
@@ -1072,6 +1089,13 @@ export function createKotLocalStaffAccount(
     active: true,
     createdAt: nowIso,
   };
+
+  const roleHuman =
+    input.role === 'table_servant'
+      ? 'Table Servant'
+      : input.role === 'store_keeper'
+        ? 'Store Keeper'
+        : 'Kitchen Master';
 
   return {
     ok: true,
@@ -1085,7 +1109,7 @@ export function createKotLocalStaffAccount(
           timestamp: nowIso,
           actor: actorName,
           action: 'staff_created',
-          detail: `Created ${input.role === 'table_servant' ? 'Table Servant' : 'Kitchen Master'} "${name}" (@${candidate})`,
+          detail: `Created ${roleHuman} "${name}" (@${candidate})${linkedShopEmail ? ` linked to ${linkedShopEmail}` : ''}`,
         },
         ...bucket.auditLogs.slice(0, 199),
       ],
@@ -1099,7 +1123,13 @@ export function updateKotLocalStaffAccount(
   patch: Partial<
     Pick<
       KotLocalStaffAccount,
-      'name' | 'pinOrPassword' | 'role' | 'servantBillingStyle' | 'assignedDisplayIds' | 'active'
+      | 'name'
+      | 'pinOrPassword'
+      | 'role'
+      | 'linkedShopEmail'
+      | 'servantBillingStyle'
+      | 'assignedDisplayIds'
+      | 'active'
     >
   >,
 ): KotBusinessBucket {
@@ -1222,6 +1252,9 @@ export function authenticateKotLocalStaff(params: {
         (acc) =>
           acc.active &&
           acc.businessId === unit.businessId &&
+          (!shopEmailNorm ||
+            !acc.linkedShopEmail ||
+            normalizeEmail(acc.linkedShopEmail) === shopEmailNorm) &&
           (acc.username.toLowerCase() === idClean ||
             acc.name.trim().toLowerCase() === idClean) &&
           verifyStaffPinSync(pinClean, acc),
@@ -1954,19 +1987,31 @@ export interface ValidatedDishInput {
   rate?: number;
   taxRate?: number;
   printerName?: string;
+  rawMaterialIds?: string[];
+}
+
+export interface DishValidationOptions {
+  allowedCategories?: string[];
+  requireRawMaterialForMenuItems?: boolean;
 }
 
 export function createValidatedDishMaster(
   input: ValidatedDishInput,
+  options?: DishValidationOptions,
 ): { ok: boolean; error?: string; dish?: KotDishMaster } {
   const name = (input.name || '').trim();
   if (!name) {
     return { ok: false, error: 'Dish name is required.' };
   }
-  if (!input.category || !VALID_KOT_CATEGORIES.includes(input.category as KotDishCategory)) {
+  const allowedCats =
+    options?.allowedCategories && options.allowedCategories.length > 0
+      ? options.allowedCategories
+      : DEFAULT_KOT_DISH_CATEGORIES;
+
+  if (!input.category || !allowedCats.includes(input.category)) {
     return {
       ok: false,
-      error: 'Dish category (Starters, Main, Side, Gravy, Pre-Cooked) is required.',
+      error: `Dish category (${allowedCats.join(', ')}) is required.`,
     };
   }
   const cookTimeSec = Number(input.cookTimeSec);
@@ -1976,9 +2021,21 @@ export function createValidatedDishMaster(
       error: 'Cook time (cook_time_sec > 0) is required for every new menu item.',
     };
   }
+  const cleanRawMaterials = (input.rawMaterialIds ?? [])
+    .map((id) => id.trim())
+    .filter(Boolean);
+  if (options?.requireRawMaterialForMenuItems && cleanRawMaterials.length === 0) {
+    return {
+      ok: false,
+      error: 'Select at least one raw material (Raw Material requirement is ON).',
+    };
+  }
+
   const shortCode = (input.shortCode || name.slice(0, 6)).trim().toUpperCase();
   const cat = input.category as KotDishCategory;
-  const station = (input.station || (cat === 'Starters' ? 'Starters' : cat === 'Side' ? 'Side' : 'Main')).trim();
+  const station = (
+    input.station || (cat === 'Starters' ? 'Starters' : cat === 'Side' ? 'Side' : 'Main')
+  ).trim();
   return {
     ok: true,
     dish: {
@@ -1992,9 +2049,12 @@ export function createValidatedDishMaster(
       cookTimeSec: Math.round(cookTimeSec),
       prepBufferSec: Math.max(0, Number(input.prepBufferSec ?? 15) || 15),
       station,
-      cooktopId: input.cooktopId || (cat === 'Starters' ? 'cooktop-starter' : cat === 'Side' ? 'cooktop-side' : 'cooktop-tawa'),
+      cooktopId:
+        input.cooktopId ||
+        (cat === 'Starters' ? 'cooktop-starter' : cat === 'Side' ? 'cooktop-side' : 'cooktop-tawa'),
       batchUnitsPerSlot: Math.max(1, Number(input.batchUnitsPerSlot ?? 2) || 2),
       printerName: input.printerName,
+      rawMaterialIds: cleanRawMaterials,
     },
   };
 }
@@ -2003,6 +2063,10 @@ export function findUnconfiguredMenuDishes(
   bucket: KotBusinessBucket,
   catalogProducts: Product[] = [],
 ): Product[] {
+  const allowedCats =
+    bucket.dishCategories && bucket.dishCategories.length > 0
+      ? bucket.dishCategories
+      : VALID_KOT_CATEGORIES;
   return catalogProducts.filter((prod) => {
     if (prod.sellable === false) return false;
     const configured = bucket.dishes.find(
@@ -2012,7 +2076,7 @@ export function findUnconfiguredMenuDishes(
         d.name.toLowerCase() === prod.name.toLowerCase(),
     );
     if (!configured) return true;
-    return !VALID_KOT_CATEGORIES.includes(configured.category) || configured.cookTimeSec <= 0;
+    return !allowedCats.includes(configured.category) || configured.cookTimeSec <= 0;
   });
 }
 
@@ -2032,6 +2096,22 @@ export function deductStockForKotLines(params: {
   movements: StockMovement[];
 } {
   if (!params.bucket.settings.deductStockOnKot) {
+    return {
+      deducted: false,
+      items: params.items,
+      movements: params.movements,
+    };
+  }
+
+  // Idempotent guard: never deduct twice for the same KOT ticket or voided ticket
+  if (
+    params.ticket.voided ||
+    params.movements.some(
+      (m) =>
+        !m.isReversed &&
+        (m.invoiceId === params.ticket.id || m.reference === params.ticket.kotNumber),
+    )
+  ) {
     return {
       deducted: false,
       items: params.items,
@@ -2596,5 +2676,497 @@ export function markKotTicketReprinted(
       },
       ...bucket.auditLogs.slice(0, 199),
     ],
+  };
+}
+
+// =========================================================================
+// EDITABLE CATEGORIES, EMAIL-LINKED SUB-ACCOUNT GATE & STORE KEEPER TRANSFERS
+// =========================================================================
+
+export function addKotDishCategory(
+  bucket: KotBusinessBucket,
+  categoryName: string,
+  actorName: string,
+  nowIso: string = new Date().toISOString(),
+): { ok: boolean; error?: string; bucket: KotBusinessBucket } {
+  const clean = categoryName.trim();
+  if (!clean) return { ok: false, error: 'Category name is required.', bucket };
+  const current =
+    bucket.dishCategories && bucket.dishCategories.length > 0
+      ? bucket.dishCategories
+      : [...DEFAULT_KOT_DISH_CATEGORIES];
+  if (current.some((c) => c.toLowerCase() === clean.toLowerCase())) {
+    return { ok: false, error: `Category "${clean}" already exists.`, bucket };
+  }
+  return {
+    ok: true,
+    bucket: {
+      ...bucket,
+      dishCategories: [...current, clean],
+      auditLogs: [
+        {
+          id: generateUuid(),
+          timestamp: nowIso,
+          actor: actorName,
+          action: 'category_updated',
+          detail: `Added dish category "${clean}"`,
+        },
+        ...bucket.auditLogs.slice(0, 199),
+      ],
+    },
+  };
+}
+
+export function renameKotDishCategory(
+  bucket: KotBusinessBucket,
+  params: { oldName: string; newName: string; actorName: string; nowIso?: string },
+): { ok: boolean; error?: string; bucket: KotBusinessBucket } {
+  const oldTrim = params.oldName.trim();
+  const newTrim = params.newName.trim();
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  if (!oldTrim || !newTrim) {
+    return { ok: false, error: 'Category name cannot be empty.', bucket };
+  }
+  const current =
+    bucket.dishCategories && bucket.dishCategories.length > 0
+      ? bucket.dishCategories
+      : [...DEFAULT_KOT_DISH_CATEGORIES];
+  if (
+    oldTrim.toLowerCase() !== newTrim.toLowerCase() &&
+    current.some((c) => c.toLowerCase() === newTrim.toLowerCase())
+  ) {
+    return { ok: false, error: `Category "${newTrim}" already exists.`, bucket };
+  }
+
+  const nextCategories = current.map((c) => (c === oldTrim ? newTrim : c));
+  const nextDishes = bucket.dishes.map((d) =>
+    d.category === oldTrim ? { ...d, category: newTrim as KotDishCategory } : d,
+  );
+  const nextDisplays = bucket.displays.map((disp) => ({
+    ...disp,
+    allowedCategories: disp.allowedCategories.map((c) =>
+      c === oldTrim ? (newTrim as KotDishCategory) : c,
+    ),
+  }));
+  const nextTickets = bucket.tickets.map((t) => ({
+    ...t,
+    items: t.items.map((item) =>
+      item.category === oldTrim ? { ...item, category: newTrim as KotDishCategory } : item,
+    ),
+  }));
+  const nextPrinters = { ...(bucket.settings.stationPrinters ?? {}) };
+  if (Object.prototype.hasOwnProperty.call(nextPrinters, oldTrim)) {
+    const printer = nextPrinters[oldTrim];
+    delete nextPrinters[oldTrim];
+    nextPrinters[newTrim] = printer;
+  }
+
+  return {
+    ok: true,
+    bucket: {
+      ...bucket,
+      dishCategories: nextCategories,
+      dishes: nextDishes,
+      displays: nextDisplays,
+      tickets: nextTickets,
+      settings: {
+        ...bucket.settings,
+        stationPrinters: nextPrinters,
+      },
+      auditLogs: [
+        {
+          id: generateUuid(),
+          timestamp: nowIso,
+          actor: params.actorName,
+          action: 'category_updated',
+          detail: `Renamed category "${oldTrim}" -> "${newTrim}"`,
+        },
+        ...bucket.auditLogs.slice(0, 199),
+      ],
+    },
+  };
+}
+
+export function deleteKotDishCategory(
+  bucket: KotBusinessBucket,
+  params: { categoryName: string; reassignToCategory: string; actorName: string; nowIso?: string },
+): { ok: boolean; error?: string; bucket: KotBusinessBucket } {
+  const target = params.categoryName.trim();
+  const fallback = params.reassignToCategory.trim();
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const current =
+    bucket.dishCategories && bucket.dishCategories.length > 0
+      ? bucket.dishCategories
+      : [...DEFAULT_KOT_DISH_CATEGORIES];
+  if (current.length <= 1) {
+    return { ok: false, error: 'At least one category must remain.', bucket };
+  }
+  if (!fallback || fallback === target) {
+    return { ok: false, error: 'Select a valid replacement category.', bucket };
+  }
+  return {
+    ok: true,
+    bucket: {
+      ...bucket,
+      dishCategories: current.filter((c) => c !== target),
+      dishes: bucket.dishes.map((d) =>
+        d.category === target ? { ...d, category: fallback as KotDishCategory } : d,
+      ),
+      displays: bucket.displays.map((disp) => ({
+        ...disp,
+        allowedCategories: disp.allowedCategories.filter((c) => c !== target),
+      })),
+      auditLogs: [
+        {
+          id: generateUuid(),
+          timestamp: nowIso,
+          actor: params.actorName,
+          action: 'category_updated',
+          detail: `Removed category "${target}" (reassigned dishes to "${fallback}")`,
+        },
+        ...bucket.auditLogs.slice(0, 199),
+      ],
+    },
+  };
+}
+
+export function updateDishMasterDetails(
+  bucket: KotBusinessBucket,
+  dishId: string,
+  patch: Partial<
+    Pick<
+      KotDishMaster,
+      | 'name'
+      | 'category'
+      | 'cookTimeSec'
+      | 'prepBufferSec'
+      | 'station'
+      | 'rate'
+      | 'batchUnitsPerSlot'
+      | 'rawMaterialIds'
+    >
+  >,
+): KotBusinessBucket {
+  return {
+    ...bucket,
+    dishes: bucket.dishes.map((d) =>
+      d.id === dishId
+        ? {
+            ...d,
+            ...patch,
+            name: patch.name !== undefined ? patch.name.trim() || d.name : d.name,
+            cookTimeSec:
+              patch.cookTimeSec !== undefined
+                ? Math.max(5, Math.round(Number(patch.cookTimeSec) || d.cookTimeSec))
+                : d.cookTimeSec,
+          }
+        : d,
+    ),
+  };
+}
+
+export interface EmailLinkedSubAccountPromptResult {
+  shouldPrompt: boolean;
+  blockedByLicence: boolean;
+  reason?: string;
+  businessId: string;
+  accounts: KotLocalStaffAccount[];
+}
+
+export function resolveEmailLinkedSubAccountPrompt(params: {
+  store: StoreRecord | null;
+  shopEmail: string;
+  bucket: KotBusinessBucket;
+  referenceDate?: Date | string;
+}): EmailLinkedSubAccountPromptResult {
+  const { store, shopEmail, bucket } = params;
+  const emailNorm = normalizeEmail(shopEmail);
+  if (!store || !store.enabledAddons.includes('kot_scheduler') || !isAddonCompleted('kot_scheduler')) {
+    return {
+      shouldPrompt: false,
+      blockedByLicence: false,
+      businessId: bucket.businessId,
+      accounts: [],
+    };
+  }
+  const licenceCheck = isKotStoreLoginAllowed(store, params.referenceDate);
+  if (!licenceCheck.allowed) {
+    return {
+      shouldPrompt: false,
+      blockedByLicence: true,
+      reason: licenceCheck.reason,
+      businessId: bucket.businessId,
+      accounts: [],
+    };
+  }
+
+  const matching = (bucket.staffAccounts ?? []).filter(
+    (acc) =>
+      acc.active &&
+      acc.businessId === bucket.businessId &&
+      (!acc.linkedShopEmail || normalizeEmail(acc.linkedShopEmail) === emailNorm),
+  );
+
+  return {
+    shouldPrompt: matching.length > 0,
+    blockedByLicence: false,
+    businessId: bucket.businessId,
+    accounts: matching,
+  };
+}
+
+export function transferStoreRoomToKitchenStock(params: {
+  bucket: KotBusinessBucket;
+  items: ManagedProduct[];
+  movements: StockMovement[];
+  itemId: string;
+  qty: number;
+  actorRole: PlatformRole | KotStaffRole;
+  actorName: string;
+  note?: string;
+  allowNegativeStock?: boolean;
+  nowIso?: string;
+}): {
+  ok: boolean;
+  error?: string;
+  bucket: KotBusinessBucket;
+  items: ManagedProduct[];
+  movements: StockMovement[];
+} {
+  const { bucket, items, movements, itemId, actorRole, actorName } = params;
+  const allowedRoles: readonly string[] = ['super_admin', 'admin', 'store_keeper'];
+  if (!allowedRoles.includes(actorRole)) {
+    return {
+      ok: false,
+      error: `Role "${actorRole}" is not permitted to transfer Store Room stock to Kitchen.`,
+      bucket,
+      items,
+      movements,
+    };
+  }
+
+  const qty = roundQty(Number(params.qty));
+  if (!Number.isFinite(qty) || qty <= 0) {
+    return { ok: false, error: 'Transfer quantity must be greater than zero.', bucket, items, movements };
+  }
+
+  const idx = items.findIndex(
+    (i) => i.id === itemId && (!i.businessId || i.businessId === bucket.businessId),
+  );
+  if (idx < 0) {
+    return {
+      ok: false,
+      error: 'Item not found in this business Store Room.',
+      bucket,
+      items,
+      movements,
+    };
+  }
+
+  const targetItem = items[idx];
+  const storeStockBefore = targetItem.stock;
+  if (!params.allowNegativeStock && storeStockBefore < qty) {
+    return {
+      ok: false,
+      error: `Insufficient Store Room stock for ${targetItem.shortName || targetItem.name}: available ${storeStockBefore} ${targetItem.unit}, requested ${qty}.`,
+      bucket,
+      items,
+      movements,
+    };
+  }
+
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const storeStockAfter = roundQty(storeStockBefore - qty);
+  const kitchenBefore = bucket.kitchenStockBalances?.[targetItem.id] ?? 0;
+  const kitchenStockAfter = roundQty(kitchenBefore + qty);
+
+  const updatedItems = items.map((it, i) =>
+    i === idx ? { ...it, stock: storeStockAfter, updatedAt: nowIso } : it,
+  );
+
+  const transferId = generateUuid();
+  const transferRecord = {
+    id: transferId,
+    businessId: bucket.businessId,
+    timestamp: nowIso,
+    transferredBy: actorName,
+    itemId: targetItem.id,
+    itemName: targetItem.shortName || targetItem.name,
+    unit: targetItem.unit,
+    qty,
+    fromRoom: 'Store Room' as const,
+    toRoom: 'Kitchen Stock Room' as const,
+    storeStockBefore,
+    storeStockAfter,
+    kitchenStockAfter,
+    note: params.note?.trim() || undefined,
+  };
+
+  const stockMove: StockMovement = {
+    id: generateUuid(),
+    businessId: bucket.businessId,
+    reference: `KTR-${transferId.slice(0, 6).toUpperCase()}`,
+    productId: targetItem.id,
+    productName: targetItem.shortName || targetItem.name,
+    type: 'Stock Transfer',
+    previousQty: storeStockBefore,
+    changedQty: -qty,
+    newQty: storeStockAfter,
+    unit: targetItem.unit,
+    employee: actorName,
+    timestamp: nowIso,
+    notes: `Store Room -> Kitchen Stock Room (${kitchenStockAfter} ${targetItem.unit} in Kitchen)${params.note ? ` · ${params.note.trim()}` : ''}`,
+    syncStatus: 'Pending Sync',
+  };
+
+  return {
+    ok: true,
+    items: updatedItems,
+    movements: [stockMove, ...movements],
+    bucket: {
+      ...bucket,
+      kitchenStockBalances: {
+        ...(bucket.kitchenStockBalances ?? {}),
+        [targetItem.id]: kitchenStockAfter,
+      },
+      storeTransfers: [transferRecord, ...(bucket.storeTransfers ?? [])],
+      auditLogs: [
+        {
+          id: generateUuid(),
+          timestamp: nowIso,
+          actor: actorName,
+          action: 'store_to_kitchen_transfer',
+          detail: `Transferred ${qty} ${targetItem.unit} of ${targetItem.shortName || targetItem.name} from Store Room to Kitchen Stock Room`,
+        },
+        ...bucket.auditLogs.slice(0, 199),
+      ],
+    },
+  };
+}
+
+/**
+ * Parcel -> Cashier -> Send to Kitchen is ONLY allowed when `kot_scheduler` is enabled & active.
+ */
+export function isParcelKotAllowed(
+  store: StoreRecord | null,
+  referenceDate: Date | string = new Date(),
+): boolean {
+  if (!store) return false;
+  return isKotStoreLoginAllowed(store, referenceDate).allowed;
+}
+
+export function sendParcelCartToKitchen(
+  bucket: KotBusinessBucket,
+  params: {
+    lines: CartItem[];
+    tokenOrBagNo: string;
+    paymentStatus: 'paid' | 'pay_later';
+    customerName?: string;
+    customerNotes?: string;
+    actorName: string;
+    nowIso?: string;
+  },
+): { ok: boolean; error?: string; bucket: KotBusinessBucket; ticket?: KotTicket } {
+  const tokenClean = params.tokenOrBagNo.trim();
+  if (!tokenClean) {
+    return { ok: false, error: 'Enter a Token / Bag No. for the parcel KOT.', bucket };
+  }
+  const activeLines = params.lines.filter((l) => Number.isFinite(l.qty) && l.qty > 0);
+  if (activeLines.length === 0) {
+    return { ok: false, error: 'Add at least one item to send Parcel to Kitchen.', bucket };
+  }
+
+  let workingBucket = bucket;
+  const ephemeralDishes: KotDishMaster[] = [];
+  const orderLines: CreateKotOrderLineInput[] = [];
+
+  for (const item of activeLines) {
+    const matched = workingBucket.dishes.find(
+      (d) =>
+        (d.productId && d.productId === item.productId) ||
+        d.shortCode.toLowerCase() === item.shortcutCode.toLowerCase() ||
+        d.name.toLowerCase() === item.name.toLowerCase(),
+    );
+    if (matched) {
+      orderLines.push({ dishId: matched.id, qty: item.qty });
+    } else {
+      const adHocId = `parcel-dish-${item.productId}`;
+      const existingAdHoc = ephemeralDishes.find((d) => d.id === adHocId);
+      if (!existingAdHoc) {
+        const defaultCat = workingBucket.dishCategories?.[1] || workingBucket.dishCategories?.[0] || 'Main';
+        ephemeralDishes.push({
+          id: adHocId,
+          productId: item.productId,
+          name: item.shortName || item.name,
+          shortCode: item.shortcutCode || item.plu || 'PCL',
+          category: defaultCat,
+          rate: item.rate,
+          taxRate: item.taxRate,
+          cookTimeSec: 120,
+          prepBufferSec: 15,
+          station: 'Main',
+          cooktopId: workingBucket.cooktops[0]?.id ?? 'cooktop-tawa',
+          batchUnitsPerSlot: 2,
+        });
+      }
+      orderLines.push({ dishId: adHocId, qty: item.qty });
+    }
+  }
+
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const stockDeductedOnKot = Boolean(bucket.settings.deductStockOnKot);
+  const tagLabel = params.paymentStatus === 'paid' ? 'Paid' : 'Pay-Later';
+  const noteParts = [
+    `Parcel (${tagLabel})`,
+    `Bag #${tokenClean}`,
+    params.customerName ? `Guest: ${params.customerName}` : '',
+    params.customerNotes?.trim() || '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  const withEphemeral: KotBusinessBucket =
+    ephemeralDishes.length > 0
+      ? { ...workingBucket, dishes: [...workingBucket.dishes, ...ephemeralDishes] }
+      : workingBucket;
+
+  const createdBucket = createKotTicketFromOrder(
+    withEphemeral,
+    {
+      tableNumber: 'PARCEL',
+      tableLabel: `Parcel Bag #${tokenClean}`,
+      plateColorName: `${tagLabel} Parcel`,
+      plateColorHex: params.paymentStatus === 'paid' ? '#059669' : '#D97706',
+      tokenNumber: tokenClean,
+      orderType: 'parcel',
+      paymentTag: params.paymentStatus,
+      customerNotes: noteParts,
+      createdBy: params.actorName,
+      stockDeductedOnKot,
+      lines: orderLines,
+    },
+    nowIso,
+  );
+
+  // Do not pollute permanent dish master list with temporary ad-hoc cart items
+  const finalBucket: KotBusinessBucket = {
+    ...createdBucket,
+    dishes: bucket.dishes,
+    auditLogs: [
+      {
+        id: generateUuid(),
+        timestamp: nowIso,
+        actor: params.actorName,
+        action: 'kot_parcel_sent',
+        detail: `Parcel ${createdBucket.tickets[createdBucket.tickets.length - 1]?.kotNumber} Bag #${tokenClean} (${tagLabel}) sent by ${params.actorName}`,
+      },
+      ...createdBucket.auditLogs.slice(0, 199),
+    ],
+  };
+
+  return {
+    ok: true,
+    bucket: finalBucket,
+    ticket: finalBucket.tickets[finalBucket.tickets.length - 1],
   };
 }

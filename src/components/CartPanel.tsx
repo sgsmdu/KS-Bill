@@ -36,6 +36,8 @@ interface CartPanelProps {
   onClearCart: () => void;
   onHoldBill: () => void;
   onOpenCheckout: () => void;
+  kotParcelEnabled?: boolean;
+  onOpenParcelKot?: () => void;
   onCloseMobileSheet?: () => void;
   shortcutHints?: {
     openCustomer?: string;
@@ -63,6 +65,8 @@ export const CartPanel: React.FC<CartPanelProps> = ({
   onClearCart,
   onHoldBill,
   onOpenCheckout,
+  kotParcelEnabled = false,
+  onOpenParcelKot,
   onCloseMobileSheet,
   shortcutHints,
 }) => {
@@ -349,6 +353,20 @@ export const CartPanel: React.FC<CartPanelProps> = ({
             </span>
           </div>
         </div>
+
+        {/* KOT Parcel Dispatch Button (ONLY when Restaurant KOT add-on is ON) */}
+        {kotParcelEnabled && onOpenParcelKot && (
+          <button
+            type="button"
+            data-testid="cashier-parcel-kot-btn"
+            disabled={cart.length === 0}
+            onClick={onOpenParcelKot}
+            className="mt-2.5 w-full h-8 rounded-lg border border-orange-300 bg-orange-50 hover:bg-orange-100 disabled:opacity-40 disabled:cursor-not-allowed text-orange-900 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <ShoppingBag className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>Parcel → Send to Kitchen (Token / Paid Tag)</span>
+          </button>
+        )}
 
         {/* Action Buttons */}
         <div className="mt-3 grid grid-cols-12 gap-2">

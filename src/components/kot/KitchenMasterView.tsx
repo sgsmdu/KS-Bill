@@ -756,8 +756,31 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
                                 {item.assignedCookName ? ` · ${item.assignedCookName}` : ''}
                               </div>
                               {(item.note || (item.modifiers && item.modifiers.length > 0)) && (
-                                <div className="text-[10.5px] font-semibold text-amber-800">
-                                  {[...(item.modifiers ?? []), item.note].filter(Boolean).join(' · ')}
+                                <div className="flex flex-wrap items-center gap-1 mt-0.5">
+                                  {(item.modifiers ?? []).map((mod) => {
+                                    const lower = mod.toLowerCase();
+                                    const badgeCls =
+                                      lower === 'allergy'
+                                        ? 'bg-rose-100 text-rose-800 border border-rose-300'
+                                        : lower === 'rush'
+                                          ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                          : lower === 'hold'
+                                            ? 'bg-indigo-100 text-indigo-800 border border-indigo-300'
+                                            : 'bg-slate-100 text-slate-700 border border-slate-200';
+                                    return (
+                                      <span
+                                        key={mod}
+                                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide ${badgeCls}`}
+                                      >
+                                        {mod}
+                                      </span>
+                                    );
+                                  })}
+                                  {item.note && (
+                                    <span className="text-[10.5px] font-semibold text-amber-800">
+                                      {item.note}
+                                    </span>
+                                  )}
                                 </div>
                               )}
                             </div>

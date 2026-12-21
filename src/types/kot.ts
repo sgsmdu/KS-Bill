@@ -1,9 +1,11 @@
-export type KotDishCategory =
+export type KotDefaultDishCategory =
   | 'Starters'
   | 'Main'
   | 'Side'
   | 'Gravy'
   | 'Pre-Cooked';
+
+export type KotDishCategory = KotDefaultDishCategory | (string & {});
 
 export type KotStationType = 'Main' | 'Side' | 'Starters';
 
@@ -27,6 +29,7 @@ export interface KotDishMaster {
   cooktopId: string;
   batchUnitsPerSlot: number; // batch_units_per_slot (e.g. 2 dosas / slot)
   printerName?: string; // Optional category/item-specific kitchen printer
+  rawMaterialIds?: string[]; // Raw material stock item IDs linked to this dish
 }
 
 export interface KotCooktopConfig {
@@ -61,12 +64,13 @@ export interface TablePlateColorConfig {
   tokenNumber?: string; // Admin-editable Table-Number Token (e.g., TOK-01)
 }
 
-export type KotStaffRole = 'table_servant' | 'kitchen_master';
+export type KotStaffRole = 'table_servant' | 'kitchen_master' | 'store_keeper';
 export type KotServantBillingStyle = 'touch' | 'numeric';
 
 export interface KotLocalStaffAccount {
   id: string;
   businessId: string;
+  linkedShopEmail?: string; // Normalized shop email linked to this local sub-account
   name: string;
   username: string;
   pinSalt: string; // Per-record cryptographic salt
@@ -78,6 +82,23 @@ export interface KotLocalStaffAccount {
   assignedDisplayIds: string[]; // Empty or subset -> all or specific Kitchen Master displays
   active: boolean;
   createdAt: string;
+}
+
+export interface KotStoreTransferRecord {
+  id: string;
+  businessId: string;
+  timestamp: string;
+  transferredBy: string;
+  itemId: string;
+  itemName: string;
+  unit: string;
+  qty: number;
+  fromRoom: 'Store Room';
+  toRoom: 'Kitchen Stock Room';
+  storeStockBefore: number;
+  storeStockAfter: number;
+  kitchenStockAfter: number;
+  note?: string;
 }
 
 export interface KotSeatOrderItem {
@@ -157,6 +178,7 @@ export interface KotTicket {
   createdAt: string;
   createdBy: string;
   servantName?: string;
+  paymentTag?: 'paid' | 'pay_later';
   stockDeductedOnKot?: boolean;
   reprintCount?: number;
   voided?: boolean;
@@ -233,6 +255,7 @@ export interface KotSchedulerSettings {
   primaryDisplayId?: string;
   secondaryDisplayId?: string;
   deductStockOnKot: boolean; // Default OFF; final bill save deducts unless enabled
+  requireRawMaterialForMenuItems: boolean; // Toggle: require raw material when adding new food menu item
   defaultKitchenPrinter?: string;
   stationPrinters?: Record<string, string>; // Category/station -> Printer name (Tandoor, Juice, Main Kitchen)
 }
@@ -257,6 +280,9 @@ export interface KotAuditEntry {
     | 'expo_verified'
     | 'expo_mismatch'
     | 'settings_updated'
+    | 'category_updated'
+    | 'store_to_kitchen_transfer'
+    | 'kot_parcel_sent'
     | 'staff_created'
     | 'seat_opened'
     | 'seat_transferred'
@@ -270,6 +296,7 @@ export interface KotBusinessBucket {
   businessId: string;
   kotSeq: number;
   settings: KotSchedulerSettings;
+  dishCategories: string[]; // Editable categories (starts with Starters, Main, Side, Gravy, Pre-Cooked)
   dishes: KotDishMaster[];
   cooktops: KotCooktopConfig[];
   cooks: KotCookProfile[];
@@ -277,6 +304,8 @@ export interface KotBusinessBucket {
   tablePlates: TablePlateColorConfig[];
   staffAccounts: KotLocalStaffAccount[];
   seatSessions: KotTableSeatSession[];
+  kitchenStockBalances: Record<string, number>;
+  storeTransfers: KotStoreTransferRecord[];
   skippedSuggestionIds: string[];
   waitingListItemIds: string[];
   tickets: KotTicket[];

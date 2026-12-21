@@ -5,6 +5,14 @@ import { StorageLike } from './platformStore';
 export const KOT_BUCKET_KEY_PREFIX = 'ks_billing_kot_v1';
 export const KOT_STAFF_SESSION_STORAGE_KEY = 'ks_billing_kot_staff_session_v1';
 
+export const DEFAULT_KOT_DISH_CATEGORIES: string[] = [
+  'Starters',
+  'Main',
+  'Side',
+  'Gravy',
+  'Pre-Cooked',
+];
+
 function migrateStaffAccountSecrets(raw: KotLocalStaffAccount): KotLocalStaffAccount {
   // Never keep plain-text PIN/password in persisted records
   if (raw.pinSalt && raw.pinHash) {
@@ -35,6 +43,7 @@ export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
       primaryDisplayId: 'disp-main',
       secondaryDisplayId: 'disp-side',
       deductStockOnKot: false, // Default OFF: stock deducts at final bill save unless enabled
+      requireRawMaterialForMenuItems: false, // Toggleable ON/OFF by Shop Admin
       defaultKitchenPrinter: 'Main Kitchen Printer',
       stationPrinters: {
         Starters: 'Tandoor Printer',
@@ -196,6 +205,9 @@ export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
     ],
     staffAccounts: [],
     seatSessions: [],
+    dishCategories: [...DEFAULT_KOT_DISH_CATEGORIES],
+    kitchenStockBalances: {},
+    storeTransfers: [],
     skippedSuggestionIds: [],
     waitingListItemIds: [],
     tickets: [],
@@ -225,11 +237,18 @@ export function loadKotBucket(
         ...defaults.settings,
         ...(parsed.settings ?? {}),
         deductStockOnKot: Boolean(parsed.settings?.deductStockOnKot ?? false),
+        requireRawMaterialForMenuItems: Boolean(
+          parsed.settings?.requireRawMaterialForMenuItems ?? false,
+        ),
         stationPrinters: {
           ...defaults.settings.stationPrinters,
           ...(parsed.settings?.stationPrinters ?? {}),
         },
       },
+      dishCategories:
+        Array.isArray(parsed.dishCategories) && parsed.dishCategories.length > 0
+          ? parsed.dishCategories
+          : defaults.dishCategories,
       dishes: Array.isArray(parsed.dishes) && parsed.dishes.length > 0 ? parsed.dishes : defaults.dishes,
       cooktops: Array.isArray(parsed.cooktops) && parsed.cooktops.length > 0 ? parsed.cooktops : defaults.cooktops,
       cooks: Array.isArray(parsed.cooks) && parsed.cooks.length > 0 ? parsed.cooks : defaults.cooks,
@@ -241,6 +260,13 @@ export function loadKotBucket(
             .map(migrateStaffAccountSecrets)
         : [],
       seatSessions: Array.isArray(parsed.seatSessions) ? parsed.seatSessions : [],
+      kitchenStockBalances:
+        parsed.kitchenStockBalances && typeof parsed.kitchenStockBalances === 'object'
+          ? parsed.kitchenStockBalances
+          : {},
+      storeTransfers: Array.isArray(parsed.storeTransfers)
+        ? parsed.storeTransfers.filter((tr) => tr.businessId === businessId)
+        : [],
       skippedSuggestionIds: Array.isArray(parsed.skippedSuggestionIds)
         ? parsed.skippedSuggestionIds
         : [],
@@ -277,6 +303,12 @@ export function saveKotBucket(
         .map((a) => ({ ...a, businessId }))
         .map(migrateStaffAccountSecrets),
       seatSessions: bucket.seatSessions ?? [],
+      dishCategories:
+        bucket.dishCategories && bucket.dishCategories.length > 0
+          ? bucket.dishCategories
+          : [...DEFAULT_KOT_DISH_CATEGORIES],
+      kitchenStockBalances: bucket.kitchenStockBalances ?? {},
+      storeTransfers: (bucket.storeTransfers ?? []).map((tr) => ({ ...tr, businessId })),
       skippedSuggestionIds: bucket.skippedSuggestionIds ?? [],
       waitingListItemIds: bucket.waitingListItemIds ?? [],
       tickets: bucket.tickets.map((t) => ({ ...t, businessId })),

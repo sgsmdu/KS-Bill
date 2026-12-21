@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Building2,
   Calculator,
+  ClipboardList,
   Clock,
   FileSpreadsheet,
   FileText,
@@ -56,6 +57,7 @@ interface BillingHeaderProps {
   onOpenAdminSettings: () => void;
   onOpenWorkspace: (view: Exclude<WorkspaceView, 'billing'>) => void;
   onOpenVoiceBilling: () => void;
+  onOpenShiftHandover?: () => void;
   businesses?: BusinessInvoiceConfig[];
   activeBusinessId?: string;
   onSwitchBusiness?: (businessId: string) => void;
@@ -94,6 +96,7 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
   onOpenAdminSettings,
   onOpenWorkspace,
   onOpenVoiceBilling,
+  onOpenShiftHandover,
   businesses,
   activeBusinessId,
   onSwitchBusiness,
@@ -354,6 +357,19 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
               {recentCount}
             </span>
           </button>
+
+          {onOpenShiftHandover && (
+            <button
+              type="button"
+              data-testid="header-shift-handover-btn"
+              onClick={onOpenShiftHandover}
+              title="Shift Handover & Cash Drawer Summary"
+              aria-label="Shift Handover & Cash Drawer"
+              className="flex items-center justify-center h-8 w-8 sm:h-9 sm:w-9 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 transition-colors shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-blue-600"
+            >
+              <ClipboardList className="w-3.5 h-3.5 text-slate-600 shrink-0" aria-hidden="true" />
+            </button>
+          )}
 
           {/* Cashier with multiple businesses gets business switcher only; Admin gets Modules + Settings */}
           {isCashier ? (

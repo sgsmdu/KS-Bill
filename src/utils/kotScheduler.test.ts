@@ -9,8 +9,10 @@ import {
 } from '../services/kotStore';
 import { MemoryStorage } from '../repositories/localBillingRepository';
 import { ManagedProduct } from '../types/inventory';
+import { AddonId } from '../types/platform';
 import { hashStaffPinWebCrypto } from './kotCrypto';
 import {
+  addKotDishCategory,
   assignBalancedCook,
   authenticateKotLocalStaff,
   buildNumberedKitchenQueue,
@@ -23,24 +25,31 @@ import {
   createKotTicketFromOrder,
   createValidatedDishMaster,
   deductStockForKotLines,
+  deleteKotDishCategory,
   findUnconfiguredMenuDishes,
   formatSortedPaperKot,
   getCooktopSlotUsage,
   getKotWaitTimerState,
   getPrinterRoutingForTicket,
   getTableSeatSlots,
+  isParcelKotAllowed,
   markKotTicketReprinted,
   moveKotItemToWaitingList,
   overrideSchedulerSuggestion,
   pullKotItemToDisplay,
+  renameKotDishCategory,
+  resolveEmailLinkedSubAccountPrompt,
   resolveKitchenMasterDisplaySetup,
   restoreKotItemFromWaitingList,
+  sendParcelCartToKitchen,
   sendSeatOrderToKitchen,
   skipSchedulerSuggestion,
   startKotBatch,
   syncCookCount,
   transferSeatOrders,
+  transferStoreRoomToKitchenStock,
   triggerShortcutStartByNumber,
+  updateDishMasterDetails,
   verifyTicketExpo,
   voidKotTicketOrItem,
 } from './kotScheduler';
@@ -862,4 +871,412 @@ test('Advisory Scheduler Skip, Override & Later Waiting List + KOT Void + Hotel 
   });
   assert.equal(splitClose.ok, true);
   assert.equal(splitClose.heldBills.length, 2);
+});
+
+test('Editable default categories: rename, add, reassign dish without altering GST/rate, delete', () => {
+  let bucket = createDefaultKotBucket('biz_gst');
+  const dosaBefore = bucket.dishes.find((d) => d.id === 'dish-plain-dosa')!;
+  assert.equal(dosaBefore.rate, 60);
+  assert.equal(dosaBefore.taxRate, 5);
+
+  // Add custom category
+  const added = addKotDishCategory(bucket, 'Beverages', 'Shop Admin');
+  assert.equal(added.ok, true);
+  assert.ok(added.bucket.dishCategories.includes('Beverages'));
+  bucket = added.bucket;
+
+  // Rename default category 'Main' -> 'Tiffin Main' updates categories, dishes, and printer routing
+  const renamed = renameKotDishCategory(bucket, {
+    oldName: 'Main',
+    newName: 'Tiffin Main',
+    actorName: 'Shop Admin',
+  });
+  assert.equal(renamed.ok, true);
+  assert.equal(renamed.bucket.dishCategories.includes('Main'), false);
+  assert.equal(renamed.bucket.dishCategories.includes('Tiffin Main'), true);
+  const dosaAfterRename = renamed.bucket.dishes.find((d) => d.id === 'dish-plain-dosa')!;
+  assert.equal(dosaAfterRename.category, 'Tiffin Main');
+  assert.equal(dosaAfterRename.rate, 60);
+  assert.equal(dosaAfterRename.taxRate, 5);
+  assert.equal(renamed.bucket.settings.stationPrinters?.['Tiffin Main'], 'Main Kitchen Printer');
+  bucket = renamed.bucket;
+
+  // Reassign existing item's category cleanly
+  bucket = updateDishMasterDetails(bucket, 'dish-plain-dosa', { category: 'Beverages' });
+  assert.equal(
+    bucket.dishes.find((d) => d.id === 'dish-plain-dosa')?.category,
+    'Beverages',
+  );
+
+  // Delete default 'Starters' and reassign its dishes to 'Beverages'
+  const deleted = deleteKotDishCategory(bucket, {
+    categoryName: 'Starters',
+    reassignToCategory: 'Beverages',
+    actorName: 'Shop Admin',
+  });
+  assert.equal(deleted.ok, true);
+  assert.equal(deleted.bucket.dishCategories.includes('Starters'), false);
+  assert.ok(
+    deleted.bucket.dishes
+      .filter((d) => d.id === 'dish-gobi-65' || d.id === 'dish-paneer-tikka')
+      .every((d) => d.category === 'Beverages'),
+  );
+});
+
+test('Email-linked local sub-account login gate, Store Keeper role, and expired licence block', () => {
+  const storeMem = new MemoryStorage();
+  const state = createInitialPlatformState();
+  const targetStore = state.stores.find((s) => !s.isInternalCompanyStore)!;
+  const bizId = targetStore.businessUnits[0].businessId;
+  const storeWithKot = {
+    ...targetStore,
+    ownerEmail: 'kitchen@demo.com',
+    enabledAddons: Array.from(
+      new Set<AddonId>([...targetStore.enabledAddons, 'kot_scheduler']),
+    ),
+    licence: { ...targetStore.licence, mode: 'yearly' as const, endDate: '2099-12-31' },
+  };
+
+  let bucket = createDefaultKotBucket(bizId);
+  bucket = createKotLocalStaffAccount(
+    bucket,
+    {
+      name: 'Ravi Keeper',
+      pinOrPassword: '4321',
+      role: 'store_keeper',
+      linkedShopEmail: 'Kitchen@Demo.com',
+    },
+    'Shop Admin',
+  ).bucket;
+  bucket = createKotLocalStaffAccount(
+    bucket,
+    {
+      name: 'Mani Servant',
+      pinOrPassword: '1111',
+      role: 'table_servant',
+      linkedShopEmail: 'other@demo.com',
+    },
+    'Shop Admin',
+  ).bucket;
+  saveKotBucket(bizId, bucket, storeMem);
+
+  // Gate prompts only accounts matching the signed-in email
+  const promptMatch = resolveEmailLinkedSubAccountPrompt({
+    store: storeWithKot,
+    shopEmail: 'kitchen@demo.com',
+    bucket,
+  });
+  assert.equal(promptMatch.shouldPrompt, true);
+  assert.equal(promptMatch.accounts.length, 1);
+  assert.equal(promptMatch.accounts[0].role, 'store_keeper');
+
+  // Authenticating Store Keeper with linked email succeeds
+  const authOk = authenticateKotLocalStaff({
+    stores: [storeWithKot],
+    identifier: 'Ravi Keeper',
+    pinOrPassword: '4321',
+    shopEmail: 'kitchen@demo.com',
+    preferredBusinessId: bizId,
+    storage: storeMem,
+  });
+  assert.equal(authOk.ok, true);
+  assert.equal(authOk.account?.role, 'store_keeper');
+
+  // Mismatched linkedShopEmail rejects Store Keeper login even with right PIN
+  const authWrongEmail = authenticateKotLocalStaff({
+    stores: [storeWithKot],
+    identifier: 'Ravi Keeper',
+    pinOrPassword: '4321',
+    shopEmail: 'someoneelse@demo.com',
+    preferredBusinessId: bizId,
+    storage: storeMem,
+  });
+  assert.equal(authWrongEmail.ok, false);
+
+  // Expired licence blocks prompt gate
+  const expiredStore = {
+    ...storeWithKot,
+    licence: { ...storeWithKot.licence, endDate: '2020-01-01' },
+  };
+  const promptExpired = resolveEmailLinkedSubAccountPrompt({
+    store: expiredStore,
+    shopEmail: 'kitchen@demo.com',
+    bucket,
+    referenceDate: '2026-12-21',
+  });
+  assert.equal(promptExpired.shouldPrompt, false);
+  assert.equal(promptExpired.blockedByLicence, true);
+});
+
+test('Raw material toggle requires rawMaterialIds when ON and allows skipping when OFF', () => {
+  const baseBucket = createDefaultKotBucket('biz_hotel');
+
+  // Default OFF -> creating dish without raw materials succeeds
+  const freeResult = createValidatedDishMaster(
+    {
+      name: 'Curd Rice',
+      category: 'Main',
+      cookTimeSec: 180,
+      rate: 70,
+    },
+    {
+      allowedCategories: baseBucket.dishCategories,
+      requireRawMaterialForMenuItems: false,
+    },
+  );
+  assert.equal(freeResult.ok, true);
+  assert.equal(freeResult.dish?.name, 'Curd Rice');
+
+  // Toggle ON -> creating dish without rawMaterialIds is blocked
+  const bucketWithToggle = {
+    ...baseBucket,
+    settings: { ...baseBucket.settings, requireRawMaterialForMenuItems: true },
+  };
+  const blockedResult = createValidatedDishMaster(
+    {
+      name: 'Pongal',
+      category: 'Main',
+      cookTimeSec: 240,
+      rate: 80,
+    },
+    {
+      allowedCategories: bucketWithToggle.dishCategories,
+      requireRawMaterialForMenuItems: bucketWithToggle.settings.requireRawMaterialForMenuItems,
+    },
+  );
+  assert.equal(blockedResult.ok, false);
+  assert.match(blockedResult.error ?? '', /raw material/i);
+
+  // Providing rawMaterialIds succeeds
+  const allowedResult = createValidatedDishMaster(
+    {
+      name: 'Pongal',
+      category: 'Main',
+      cookTimeSec: 240,
+      rate: 80,
+      rawMaterialIds: ['raw-rice-1', 'raw-dal-1'],
+    },
+    {
+      allowedCategories: bucketWithToggle.dishCategories,
+      requireRawMaterialForMenuItems: bucketWithToggle.settings.requireRawMaterialForMenuItems,
+    },
+  );
+  assert.equal(allowedResult.ok, true);
+  assert.deepEqual(allowedResult.dish?.rawMaterialIds, ['raw-rice-1', 'raw-dal-1']);
+});
+
+test('Store Keeper Store Room -> Kitchen Stock Room transfer updates balances & preserves business isolation', () => {
+  const bizGst = createDefaultKotBucket('biz_with_gst');
+  const bizNoGst = createDefaultKotBucket('biz_without_gst');
+
+  const rawItemGst: ManagedProduct = {
+    id: 'raw-oil-1',
+    businessId: 'biz_with_gst',
+    plu: '501',
+    shortcutCode: 'OIL',
+    sku: 'RAW-OIL-1',
+    barcode: '890501',
+    name: 'Sunflower Cooking Oil',
+    shortName: 'Oil',
+    tamilName: 'எண்ணெய்',
+    categoryId: 'cat-raw',
+    price: 150,
+    taxRate: 5,
+    unit: 'litre',
+    stock: 25,
+    minStock: 5,
+    purchasePrice: 120,
+    brand: 'Gold',
+    rackNumber: 'SR-1',
+    marginType: 'percent',
+    marginValue: 10,
+    gstMode: 'exclusive',
+    description: 'Cooking oil',
+    status: 'active',
+    createdAt: '2026-12-21T00:00:00.000Z',
+    updatedAt: '2026-12-21T00:00:00.000Z',
+    sellable: false,
+    trackStock: true,
+    sellMode: 'direct',
+  };
+
+  // Unauthorized role (Table Servant) cannot transfer stock
+  const servantBlocked = transferStoreRoomToKitchenStock({
+    bucket: bizGst,
+    items: [rawItemGst],
+    movements: [],
+    itemId: 'raw-oil-1',
+    qty: 5,
+    actorRole: 'table_servant',
+    actorName: 'Servant 1',
+  });
+  assert.equal(servantBlocked.ok, false);
+
+  // Store Keeper cannot pull another business unit's stock into without-GST kitchen
+  const crossBizBlocked = transferStoreRoomToKitchenStock({
+    bucket: bizNoGst,
+    items: [rawItemGst],
+    movements: [],
+    itemId: 'raw-oil-1',
+    qty: 5,
+    actorRole: 'store_keeper',
+    actorName: 'Ravi Keeper',
+  });
+  assert.equal(crossBizBlocked.ok, false);
+  assert.equal(bizNoGst.kitchenStockBalances['raw-oil-1'], undefined);
+
+  // Insufficient stock fails
+  const lowStockFail = transferStoreRoomToKitchenStock({
+    bucket: bizGst,
+    items: [rawItemGst],
+    movements: [],
+    itemId: 'raw-oil-1',
+    qty: 30,
+    actorRole: 'store_keeper',
+    actorName: 'Ravi Keeper',
+  });
+  assert.equal(lowStockFail.ok, false);
+
+  // Valid Store Keeper transfer: 25 L Store Room -> 20 L Store Room + 5 L Kitchen Stock Room
+  const okRes = transferStoreRoomToKitchenStock({
+    bucket: bizGst,
+    items: [rawItemGst],
+    movements: [],
+    itemId: 'raw-oil-1',
+    qty: 5,
+    actorRole: 'store_keeper',
+    actorName: 'Ravi Keeper',
+    note: 'Morning kitchen prep',
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.items[0].stock, 20);
+  assert.equal(okRes.bucket.kitchenStockBalances['raw-oil-1'], 5);
+  assert.equal(okRes.bucket.storeTransfers.length, 1);
+  assert.equal(okRes.bucket.storeTransfers[0].fromRoom, 'Store Room');
+  assert.equal(okRes.bucket.storeTransfers[0].toRoom, 'Kitchen Stock Room');
+  assert.equal(okRes.movements.length, 1);
+  assert.equal(okRes.movements[0].type, 'Stock Transfer');
+  assert.equal(okRes.movements[0].changedQty, -5);
+});
+
+test('Stock-deduction idempotency: retrying KOT deduction never double-deducts', () => {
+  let bucket = createDefaultKotBucket('biz_idempotent');
+  bucket = {
+    ...bucket,
+    settings: { ...bucket.settings, deductStockOnKot: true },
+  };
+  const dish = bucket.dishes.find((d) => d.id === 'dish-plain-dosa')!;
+  const stockItems: ManagedProduct[] = [
+    {
+      id: dish.productId || 'prod-dosa',
+      plu: '101',
+      shortcutCode: dish.shortCode,
+      sku: dish.shortCode,
+      barcode: '890111',
+      name: dish.name,
+      shortName: dish.name,
+      tamilName: dish.name,
+      categoryId: 'cat-main',
+      price: dish.rate ?? 60,
+      taxRate: 5,
+      unit: 'plate',
+      stock: 20,
+      minStock: 2,
+      purchasePrice: 20,
+      brand: 'KS',
+      rackNumber: 'M1',
+      marginType: 'percent',
+      marginValue: 50,
+      gstMode: 'exclusive',
+      description: 'Plain Dosa',
+      status: 'active',
+      createdAt: '2026-12-21T00:00:00.000Z',
+      updatedAt: '2026-12-21T00:00:00.000Z',
+      sellable: true,
+      trackStock: true,
+      sellMode: 'direct',
+    },
+  ];
+
+  bucket = createKotTicketFromOrder(bucket, {
+    tableNumber: 'T1',
+    createdBy: 'Servant 1',
+    stockDeductedOnKot: true,
+    lines: [{ dishId: dish.id, qty: 3, modifiers: ['Allergy', 'Rush', 'Hold'] }],
+  });
+  const ticket = bucket.tickets[0];
+  assert.deepEqual(ticket.items[0].modifiers, ['Allergy', 'Rush', 'Hold']);
+
+  // First KOT stock deduction: 20 -> 17
+  const first = deductStockForKotLines({
+    bucket,
+    ticket,
+    items: stockItems,
+    movements: [],
+    actorName: 'Servant 1',
+  });
+  assert.equal(first.deducted, true);
+  assert.equal(first.items[0].stock, 17);
+
+  // Second / duplicate call for same KOT ticket: skipped idempotently, stays 17
+  const second = deductStockForKotLines({
+    bucket,
+    ticket,
+    items: first.items,
+    movements: first.movements,
+    actorName: 'Servant 1',
+  });
+  assert.equal(second.deducted, false);
+  assert.equal(second.items[0].stock, 17);
+  assert.equal(second.movements.length, first.movements.length);
+});
+
+test('Parcel -> Cashier -> Send to Kitchen is gated by KOT add-on and records Token & Paid/Pay-Later tags', () => {
+  const state = createInitialPlatformState();
+  const baseStore = state.stores.find((s) => !s.isInternalCompanyStore)!;
+
+  // Store with kot_scheduler OFF -> blocked
+  const storeOff = {
+    ...baseStore,
+    enabledAddons: baseStore.enabledAddons.filter((a) => a !== 'kot_scheduler'),
+  };
+  assert.equal(isParcelKotAllowed(storeOff), false);
+
+  // Store with kot_scheduler ON & active licence -> allowed
+  const storeOn = {
+    ...baseStore,
+    enabledAddons: Array.from(new Set<AddonId>([...baseStore.enabledAddons, 'kot_scheduler'])),
+    licence: { ...baseStore.licence, mode: 'yearly' as const, endDate: '2099-12-31' },
+  };
+  assert.equal(isParcelKotAllowed(storeOn, '2026-12-21'), true);
+
+  const bucket = createDefaultKotBucket(storeOn.businessUnits[0].businessId);
+  const parcelRes = sendParcelCartToKitchen(bucket, {
+    lines: [
+      {
+        productId: 'dish-plain-dosa',
+        plu: 'DOSA',
+        shortcutCode: 'DOSA',
+        sku: 'DOSA',
+        barcode: '',
+        name: 'Plain Dosa',
+        shortName: 'Plain Dosa',
+        categoryId: 'main',
+        qty: 2,
+        rate: 60,
+        unit: 'plate',
+        taxRate: 5,
+        discountPercent: 0,
+      },
+    ],
+    tokenOrBagNo: 'BAG-24',
+    paymentStatus: 'pay_later',
+    customerName: 'Arun',
+    actorName: 'Cashier 1',
+  });
+  assert.equal(parcelRes.ok, true);
+  assert.equal(parcelRes.ticket?.orderType, 'parcel');
+  assert.equal(parcelRes.ticket?.tokenNumber, 'BAG-24');
+  assert.equal(parcelRes.ticket?.paymentTag, 'pay_later');
+  assert.ok(parcelRes.bucket.auditLogs.some((a) => a.action === 'kot_parcel_sent'));
 });

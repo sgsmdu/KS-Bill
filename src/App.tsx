@@ -27,6 +27,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { ReceiptModal } from './components/ReceiptModal';
 import { ReissueBillModal } from './components/ReissueBillModal';
 import { ScanBillingView } from './components/ScanBillingView';
+import { ShiftHandoverModal } from './components/ShiftHandoverModal';
 import { StorageErrorModal } from './components/StorageErrorModal';
 import { TouchBillingView } from './components/TouchBillingView';
 import { WorkspaceShell, WorkspaceView } from './components/WorkspaceShell';
@@ -42,6 +43,7 @@ import { PartnerModule } from './components/partner/PartnerModule';
 import { QuotationModule } from './components/quotations/QuotationModule';
 import { KitchenMasterView } from './components/kot/KitchenMasterView';
 import { KotSchedulerModule } from './components/kot/KotSchedulerModule';
+import { StoreKeeperView } from './components/kot/StoreKeeperView';
 import { TableServantView } from './components/kot/TableServantView';
 import { VoiceBillingModal } from './components/voice/VoiceBillingModal';
 import { playPaymentSuccessChime, playWarningTone } from './utils/soundCues';
@@ -74,7 +76,20 @@ import {
   authenticateKotLocalStaff,
   deductStockForKotLines,
   isKotStoreLoginAllowed,
+  isParcelKotAllowed,
+  resolveEmailLinkedSubAccountPrompt,
+  sendParcelCartToKitchen,
+  transferStoreRoomToKitchenStock,
 } from './utils/kotScheduler';
+import {
+  ShiftHandoverBucket,
+  recordShiftHandover,
+} from './utils/shiftHandover';
+import {
+  loadShiftHandoverState,
+  saveShiftHandoverState,
+} from './services/shiftHandoverStore';
+import { verifyStaffPinSync } from './utils/kotCrypto';
 import { MoneyFlowBusinessBucket } from './types/moneyFlow';
 import { PartnerBusinessBucket } from './types/partner';
 import { QuotationRecord } from './types/quotation';
@@ -93,7 +108,7 @@ import {
   savePlatformState,
 } from './services/platformStore';
 import { AdminSettingsStore, AdminSettingsTab, TallyLedgerMapping } from './types/adminSettings';
-import { AuthSessionSource, PlatformState, StoreUser } from './types/platform';
+import { AuthSessionSource, PlatformRole, PlatformState, StoreUser } from './types/platform';
 import {
   CASH_BILL_CUSTOMER,
   CATEGORIES,
@@ -544,6 +559,17 @@ export default function App() {
     }
   });
   const [cartStockDeductedOnKot, setCartStockDeductedOnKot] = useState(false);
+  const [shiftHandoverBucket, setShiftHandoverBucket] = useState<ShiftHandoverBucket>(
+    () => loadShiftHandoverState(activeBusinessConfig.businessId),
+  );
+  const [shiftHandoverOpen, setShiftHandoverOpen] = useState(false);
+  const [parcelKotOpen, setParcelKotOpen] = useState(false);
+  const [parcelTokenInput, setParcelTokenInput] = useState('');
+  const [parcelPaymentStatus, setParcelPaymentStatus] = useState<'paid' | 'pay_later'>('pay_later');
+  const [emailLinkedGateDismissedKey, setEmailLinkedGateDismissedKey] = useState<string | null>(null);
+  const [emailGateSelectedAccountId, setEmailGateSelectedAccountId] = useState<string>('');
+  const [emailGatePin, setEmailGatePin] = useState<string>('');
+  const [emailGateError, setEmailGateError] = useState<string | null>(null);
   const [convertingQuotation, setConvertingQuotation] = useState<{
     id: string;
     quotationNumber: string;
@@ -694,6 +720,7 @@ export default function App() {
     const ptnBucket = loadPartnerBucket(targetBusinessId);
     const quoteList = loadQuotationsForBusiness(targetBusinessId);
     const nextKot = loadKotBucket(targetBusinessId);
+    const nextShift = loadShiftHandoverState(targetBusinessId);
     setCustomerRecords(dirBucket.customers);
     setCustomerLedger(dirBucket.customerLedger);
     setAuditLogs(dirBucket.auditLogs);
@@ -701,6 +728,7 @@ export default function App() {
     setPartnerBucket(ptnBucket);
     setQuotations(quoteList);
     setKotBucket(nextKot);
+    setShiftHandoverBucket(nextShift);
     setConvertingQuotation(null);
     setManagedProducts(items);
     setStockMovements(movements);
@@ -1094,8 +1122,13 @@ export default function App() {
     (next: KotBusinessBucket) => {
       setKotBucket(next);
       saveKotBucket(next.businessId, next);
+      if (authSession && !kotStaffSession) {
+        setEmailLinkedGateDismissedKey(
+          `${authSession.email.toLowerCase()}:${next.businessId}`,
+        );
+      }
     },
-    [],
+    [authSession, kotStaffSession],
   );
 
   const handleKotStaffLogin = useCallback(
@@ -1180,6 +1213,48 @@ export default function App() {
       window.localStorage.removeItem(KOT_STAFF_SESSION_STORAGE_KEY);
     }
   }, []);
+
+  const handleTransferStoreToKitchen = useCallback(
+    (params: {
+      businessId?: string;
+      itemId: string;
+      qty: number;
+      note?: string;
+      actorRole: KotStaffRole | PlatformRole;
+      actorName: string;
+    }): { ok: boolean; error?: string } => {
+      const targetBiz = params.businessId || activeBusinessId;
+      const currentBucket =
+        kotBucket.businessId === targetBiz ? kotBucket : loadKotBucket(targetBiz);
+      return ksBillingRepository.runAtomicTransaction(targetBiz, (tx) => {
+        const res = transferStoreRoomToKitchenStock({
+          bucket: currentBucket,
+          items: tx.getItems(),
+          movements: tx.getMovements(),
+          itemId: params.itemId,
+          qty: params.qty,
+          actorRole: params.actorRole,
+          actorName: params.actorName,
+          note: params.note,
+        });
+        if (!res.ok) {
+          return { ok: false, error: res.error };
+        }
+        tx.saveItems(res.items);
+        tx.saveMovements(res.movements);
+        saveKotBucket(targetBiz, res.bucket);
+        if (targetBiz === activeBusinessId || kotBucket.businessId === targetBiz) {
+          setKotBucket(res.bucket);
+        }
+        if (targetBiz === activeBusinessId) {
+          setManagedProducts(res.items);
+          setStockMovements(res.movements);
+        }
+        return { ok: true };
+      });
+    },
+    [activeBusinessId, kotBucket],
+  );
 
   const handleSendSeatToCashierHold = useCallback(
     (heldBill: HeldBill, closedSeatLabel: string) => {
@@ -1266,6 +1341,7 @@ export default function App() {
       billDiscount,
       taxEnabled,
       roundOffEnabled,
+      stockDeductedOnKot: cartStockDeductedOnKot || undefined,
       note: billNote,
     };
     setHeldBills((prev) => {
@@ -1287,6 +1363,7 @@ export default function App() {
     selectedCustomer,
     showToast,
     taxEnabled,
+    cartStockDeductedOnKot,
   ]);
 
   const handleResumeHeld = useCallback(
@@ -3206,6 +3283,10 @@ export default function App() {
     setFirebaseAuthEmail(null);
     setFirebaseAuthName(null);
     setKotStaffSession(null);
+    setEmailLinkedGateDismissedKey(null);
+    setEmailGateSelectedAccountId('');
+    setEmailGatePin('');
+    setEmailGateError(null);
     setAuthError(null);
     setActiveView('billing');
     if (typeof window !== 'undefined') {
@@ -3286,6 +3367,43 @@ export default function App() {
               onUpdateBucket={handleUpdateKotBucket}
               onKotCreatedForStock={handleDeductStockOnKot}
               onSendSeatToCashierHold={handleSendSeatToCashierHold}
+              onSignOut={handleExitKotStaffTerminal}
+              onNotify={showToast}
+            />
+            {toastMessage && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium shadow-lg whitespace-nowrap"
+              >
+                {toastMessage}
+              </div>
+            )}
+          </>
+        );
+      }
+
+      if (staffAccount.role === 'store_keeper') {
+        return (
+          <>
+            <StoreKeeperView
+              businessName={staffBizUnit.name}
+              isWithGst={staffBizUnit.gstType === 'with_gst'}
+              bucket={liveStaffBucket}
+              account={staffAccount}
+              catalogProducts={staffProducts}
+              writable={kotStatus.writable}
+              readOnlyReason={kotStatus.reason}
+              onTransferToKitchen={({ itemId, qty, note }) =>
+                handleTransferStoreToKitchen({
+                  businessId: staffBizUnit.businessId,
+                  itemId,
+                  qty,
+                  note,
+                  actorRole: staffAccount.role,
+                  actorName: staffAccount.name,
+                })
+              }
               onSignOut={handleExitKotStaffTerminal}
               onNotify={showToast}
             />
@@ -3416,6 +3534,144 @@ export default function App() {
   // =========================================================================
   // SHOP APP VIEW ROUTING (#/app — Preserves Billing state across view switches)
   // =========================================================================
+  const liveEmailGateKey = `${authSession.email.toLowerCase()}:${activeBusinessId}`;
+  const emailLinkedPrompt = resolveEmailLinkedSubAccountPrompt({
+    store: activeStore,
+    shopEmail: authSession.email,
+    bucket: kotBucket,
+  });
+
+  if (
+    emailLinkedPrompt.shouldPrompt &&
+    emailLinkedGateDismissedKey !== liveEmailGateKey &&
+    activeStore
+  ) {
+    const gateAccounts = emailLinkedPrompt.accounts;
+    const activeGateAccount =
+      gateAccounts.find((a) => a.id === emailGateSelectedAccountId) ?? gateAccounts[0];
+
+    return (
+      <div
+        data-testid="kot-email-local-gate"
+        className="min-h-screen bg-slate-100 flex items-center justify-center p-4"
+      >
+        <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-lg p-6 space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide bg-emerald-100 text-emerald-800">
+                Linked Sub-Account Gate
+              </span>
+              <h2 className="text-base font-bold text-slate-900 mt-1">
+                {activeBusinessConfig.businessName}
+              </h2>
+              <p className="text-xs text-slate-500">
+                Signed in as <span className="font-mono font-semibold">{authSession.email}</span>.
+                Choose a linked Table Servant / Kitchen Master / Store Keeper or continue to Shop.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+            >
+              Sign out
+            </button>
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!activeGateAccount) return;
+              if (!emailGatePin.trim()) {
+                setEmailGateError('Enter your PIN / password.');
+                return;
+              }
+              if (!verifyStaffPinSync(emailGatePin.trim(), activeGateAccount)) {
+                setEmailGateError('Incorrect PIN / password for selected account.');
+                return;
+              }
+              setEmailGateError(null);
+              setEmailGatePin('');
+              handleLaunchStaffTerminal(activeGateAccount);
+            }}
+            className="space-y-3"
+          >
+            <div>
+              <label className="block text-[11px] font-semibold uppercase tracking-wide text-slate-600 mb-1">
+                Select Local Sub-Account
+              </label>
+              <select
+                value={activeGateAccount?.id ?? ''}
+                onChange={(e) => {
+                  setEmailGateSelectedAccountId(e.target.value);
+                  setEmailGateError(null);
+                }}
+                className="w-full h-10 rounded-lg border border-slate-300 px-3 text-sm bg-white"
+              >
+                {gateAccounts.map((acc) => {
+                  const roleLabel =
+                    acc.role === 'table_servant'
+                      ? 'Table Servant'
+                      : acc.role === 'store_keeper'
+                        ? 'Store Keeper'
+                        : 'Kitchen Master';
+                  return (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.name} ({acc.username}) — {roleLabel}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold uppercase tracking-wide text-slate-600 mb-1">
+                PIN / Password
+              </label>
+              <input
+                type="password"
+                value={emailGatePin}
+                onChange={(e) => {
+                  setEmailGatePin(e.target.value);
+                  setEmailGateError(null);
+                }}
+                placeholder="Enter staff PIN"
+                className="w-full h-10 rounded-lg border border-slate-300 px-3 text-sm"
+              />
+            </div>
+
+            {emailGateError && (
+              <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700 font-medium">
+                {emailGateError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              className="w-full h-10 rounded-xl bg-slate-900 text-white text-xs font-bold hover:bg-slate-800"
+            >
+              Open Staff Terminal
+            </button>
+          </form>
+
+          <div className="pt-2 border-t border-slate-200 flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setEmailLinkedGateDismissedKey(liveEmailGateKey);
+                setEmailGateError(null);
+                setEmailGatePin('');
+              }}
+              className="w-full h-9 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700"
+            >
+              Continue to Shop App (Admin / Billing)
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (safeShopView === 'admin') {
     return (
       <>
@@ -3679,6 +3935,7 @@ export default function App() {
               writable={isStoreAddOnWritable(activeStore, 'kot_scheduler').writable}
               readOnlyReason={isStoreAddOnWritable(activeStore, 'kot_scheduler').reason}
               actorName={actorName}
+              shopEmail={authSession.email}
               onUpdateBucket={handleUpdateKotBucket}
               onKotCreatedForStock={handleDeductStockOnKot}
               onLaunchStaffTerminal={handleLaunchStaffTerminal}
@@ -3815,6 +4072,7 @@ export default function App() {
         onOpenBillsDrawer={handleOpenBillsDrawer}
         onOpenAdminSettings={() => navigateShopView('admin')}
         onOpenWorkspace={navigateShopView}
+        onOpenShiftHandover={() => setShiftHandoverOpen(true)}
         onOpenVoiceBilling={() => {
           if (!voiceAllowed) return;
           if (!voiceAddOnStatus.writable) {
@@ -4049,6 +4307,12 @@ export default function App() {
               onClearCart={handleClearCart}
               onHoldBill={handleHoldBill}
               onOpenCheckout={handleAttemptOpenCheckout}
+              kotParcelEnabled={isParcelKotAllowed(activeStore)}
+              onOpenParcelKot={() => {
+                setParcelTokenInput(`BAG-${kotBucket.kotSeq + 1}`);
+                setParcelPaymentStatus('pay_later');
+                setParcelKotOpen(true);
+              }}
               shortcutHints={desktopShortcutHints}
             />
           </div>
@@ -4132,6 +4396,13 @@ export default function App() {
               onClearCart={handleClearCart}
               onHoldBill={handleHoldBill}
               onOpenCheckout={handleAttemptOpenCheckout}
+              kotParcelEnabled={isParcelKotAllowed(activeStore)}
+              onOpenParcelKot={() => {
+                setMobileCartOpen(false);
+                setParcelTokenInput(`BAG-${kotBucket.kotSeq + 1}`);
+                setParcelPaymentStatus('pay_later');
+                setParcelKotOpen(true);
+              }}
               onCloseMobileSheet={() => setMobileCartOpen(false)}
             />
           </div>
@@ -4230,6 +4501,162 @@ export default function App() {
         onClose={() => setReissueTargetBill(null)}
         onConfirmReissue={handleConfirmReissueBill}
       />
+
+      <ShiftHandoverModal
+        isOpen={shiftHandoverOpen}
+        businessName={activeBusinessConfig.businessName}
+        isWithGst={
+          activeStore?.businessUnits.find((b) => b.businessId === activeBusinessId)
+            ?.gstType === 'with_gst'
+        }
+        bucket={shiftHandoverBucket}
+        bills={recentBills}
+        kotBucket={kotBucket}
+        actorName={actorName}
+        onUpdateOpeningCash={(openingCash) => {
+          const next = { ...shiftHandoverBucket, openingCash };
+          setShiftHandoverBucket(next);
+          saveShiftHandoverState(activeBusinessId, next);
+          showToast('Opening cash float updated');
+        }}
+        onRecordHandover={({ closingCountedCash, nextOpeningCash, note }) => {
+          const res = recordShiftHandover(shiftHandoverBucket, {
+            businessName: activeBusinessConfig.businessName,
+            bills: recentBills,
+            kotBucket,
+            closingCountedCash,
+            nextOpeningCash,
+            actorName,
+            note,
+          });
+          setShiftHandoverBucket(res.bucket);
+          saveShiftHandoverState(activeBusinessId, res.bucket);
+          showToast('Shift handover saved');
+        }}
+        onClose={() => setShiftHandoverOpen(false)}
+      />
+
+      {parcelKotOpen && isParcelKotAllowed(activeStore) && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-testid="parcel-kot-modal"
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!planBanner.canCreateNewBills) {
+                playWarningTone(Boolean(activeBusinessConfig.device.soundFeedback));
+                showToast('Licence expired/suspended — renew to send Parcel KOT.');
+                return;
+              }
+              const res = sendParcelCartToKitchen(kotBucket, {
+                lines: cart,
+                tokenOrBagNo: parcelTokenInput || `BAG-${kotBucket.kotSeq + 1}`,
+                paymentStatus: parcelPaymentStatus,
+                customerName: selectedCustomer.name,
+                customerNotes: billNote,
+                actorName,
+              });
+              if (!res.ok || !res.ticket) {
+                playWarningTone(Boolean(activeBusinessConfig.device.soundFeedback));
+                showToast(res.error || 'Could not dispatch Parcel KOT.');
+                return;
+              }
+              handleUpdateKotBucket(res.bucket);
+              handleDeductStockOnKot(res.ticket, res.bucket);
+              if (res.bucket.settings.deductStockOnKot) {
+                setCartStockDeductedOnKot(true);
+              }
+              const tagText = `Parcel ${res.ticket.kotNumber} (Bag #${res.ticket.tokenNumber} · ${
+                parcelPaymentStatus === 'paid' ? 'Paid' : 'Pay-Later'
+              })`;
+              setBillNote((prev) => (prev ? `${prev} · ${tagText}` : tagText));
+              setParcelKotOpen(false);
+              showToast(`${tagText} sent to Kitchen!`);
+              if (parcelPaymentStatus === 'paid') {
+                handleAttemptOpenCheckout();
+              }
+            }}
+            className="bg-white border border-slate-200 rounded-2xl w-full max-w-md p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-bold text-slate-900">
+                Parcel → Send to Kitchen
+              </h2>
+              <button
+                type="button"
+                onClick={() => setParcelKotOpen(false)}
+                className="p-1 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="text-xs text-slate-600">
+              Dispatch {cart.length} parcel item(s) straight to Kitchen Display with Token / Bag
+              number and payment tag.
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold uppercase tracking-wide text-slate-600 mb-1">
+                Token / Bag No.
+              </label>
+              <input
+                type="text"
+                required
+                value={parcelTokenInput}
+                onChange={(e) => setParcelTokenInput(e.target.value)}
+                placeholder="e.g. BAG-14 or T-102"
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 text-sm font-mono font-bold"
+              />
+            </div>
+            <div>
+              <div className="text-[11px] font-bold uppercase tracking-wide text-slate-600 mb-1.5">
+                Payment Tag
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setParcelPaymentStatus('paid')}
+                  className={`h-9 rounded-lg border text-xs font-bold cursor-pointer ${
+                    parcelPaymentStatus === 'paid'
+                      ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
+                      : 'border-slate-300 bg-white text-slate-600'
+                  }`}
+                >
+                  Paid (Proceed to Checkout)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setParcelPaymentStatus('pay_later')}
+                  className={`h-9 rounded-lg border text-xs font-bold cursor-pointer ${
+                    parcelPaymentStatus === 'pay_later'
+                      ? 'border-amber-600 bg-amber-50 text-amber-900'
+                      : 'border-slate-300 bg-white text-slate-600'
+                  }`}
+                >
+                  Pay-Later Tag
+                </button>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setParcelKotOpen(false)}
+                className="h-9 px-3.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="h-9 px-4 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Send Parcel to Kitchen
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {voiceAllowed && voiceAddOnStatus.writable && (
         <VoiceBillingModal

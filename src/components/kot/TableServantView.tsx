@@ -19,7 +19,6 @@ import {
 import { HeldBill, Product } from '../../types/billing';
 import {
   KotBusinessBucket,
-  KotDishCategory,
   KotDishMaster,
   KotLocalStaffAccount,
   KotOrderType,
@@ -54,16 +53,7 @@ interface TableServantViewProps {
   onNotify?: (msg: string) => void;
 }
 
-const ALL_CATEGORIES: ('All' | KotDishCategory)[] = [
-  'All',
-  'Starters',
-  'Main',
-  'Side',
-  'Gravy',
-  'Pre-Cooked',
-];
-
-const QUICK_MODIFIERS = ['Less spicy', 'No onion', 'Extra crisp', 'No sugar'];
+const QUICK_MODIFIERS = ['Allergy', 'Rush', 'Hold', 'Less spicy', 'No onion', 'Extra crisp', 'No sugar'];
 
 interface DraftOrderLine {
   dishId: string;
@@ -96,7 +86,16 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
   );
   const [selectedSeatNum, setSelectedSeatNum] = useState<number>(1);
   const [orderType, setOrderType] = useState<KotOrderType>('dine_in');
-  const [selectedCategory, setSelectedCategory] = useState<'All' | KotDishCategory>('All');
+  const [selectedCategory, setSelectedCategory] = useState<string>('All');
+  const availableCategories = useMemo(
+    () => [
+      'All',
+      ...(bucket.dishCategories && bucket.dishCategories.length > 0
+        ? bucket.dishCategories
+        : ['Starters', 'Main', 'Side', 'Gravy', 'Pre-Cooked']),
+    ],
+    [bucket.dishCategories],
+  );
   const [customerNotes, setCustomerNotes] = useState<string>('');
   const [draftLines, setDraftLines] = useState<DraftOrderLine[]>([]);
   const [statusAlert, setStatusAlert] = useState<string | null>(null);
@@ -600,7 +599,7 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
           {account.servantBillingStyle === 'touch' ? (
             <div className="flex-1 min-h-0 bg-white border border-slate-200 rounded-xl p-2.5 flex flex-col gap-2 overflow-hidden">
               <div className="shrink-0 flex flex-wrap items-center gap-1.5">
-                {ALL_CATEGORIES.map((cat) => (
+                {availableCategories.map((cat) => (
                   <button
                     key={cat}
                     type="button"
