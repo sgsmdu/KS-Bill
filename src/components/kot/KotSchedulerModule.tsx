@@ -62,7 +62,11 @@ interface KotSchedulerModuleProps {
   readOnlyReason?: string;
   actorName: string;
   shopEmail?: string;
+  recipeAndWastageEnabled?: boolean;
   onUpdateBucket: (next: KotBusinessBucket) => void;
+  onBulkMarkMenuProducts?: (
+    items: { productId: string; isMenuItem: boolean; category?: string; cookTimeSec?: number }[],
+  ) => void;
   onKotCreatedForStock?: (ticket: KotTicket, updatedBucket: KotBusinessBucket) => void;
   onLaunchStaffTerminal?: (account: KotLocalStaffAccount) => void;
   onNotify?: (msg: string) => void;
@@ -88,7 +92,9 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
   readOnlyReason,
   actorName,
   shopEmail = '',
+  recipeAndWastageEnabled = false,
   onUpdateBucket,
+  onBulkMarkMenuProducts,
   onKotCreatedForStock,
   onLaunchStaffTerminal,
   onNotify,
@@ -134,9 +140,9 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
   );
   const [newDishRawMaterials, setNewDishRawMaterials] = useState<string[]>([]);
 
-  // Menu Onboarding draft map (productId -> { category, cookTimeSec })
+  // Menu Onboarding draft & bulk selection map (productId -> { selected, category, cookTimeSec })
   const [onboardingDrafts, setOnboardingDrafts] = useState<
-    Record<string, { category: KotDishCategory; cookTimeSec: string }>
+    Record<string, { selected?: boolean; category: KotDishCategory; cookTimeSec: string }>
   >({});
 
   // Master Setup: New Dish form (validated category + cook_time_sec > 0 required)
@@ -266,7 +272,9 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
       },
       {
         allowedCategories: dishCategories,
-        requireRawMaterialForMenuItems: Boolean(bucket.settings.requireRawMaterialForMenuItems),
+        requireRawMaterialForMenuItems: Boolean(
+          recipeAndWastageEnabled && bucket.settings.requireRawMaterialForMenuItems,
+        ),
       },
     );
     if (!res.ok || !res.dish) {
@@ -431,7 +439,7 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
         </div>
       )}
 
-      {/* Menu Cook-Time Onboarding Prompt */}
+      {/* Menu Cook-Time Onboarding & Bulk Mark Prompt (when KOT enabled on existing inventory) */}
       {unconfiguredMenuItems.length > 0 && (
         <div
           data-testid="kot-menu-onboarding-banner"
@@ -441,21 +449,66 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
             <div className="text-xs font-extrabold text-amber-950 flex items-center gap-1.5">
               <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
               <span>
-                Menu Cook-Time Onboarding ({unconfiguredMenuItems.length} menu item(s) missing KOT category or cook_time_sec)
+                Menu Cook-Time Onboarding ({unconfiguredMenuItems.length} product(s) can be marked as Kitchen Menu items with Category &amp; Cook Time)
               </span>
             </div>
+            {onBulkMarkMenuProducts && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={!writable}
+                  data-testid="kot-bulk-save-menu-btn"
+                  onClick={() => {
+                    const checked = unconfiguredMenuItems
+                      .filter((p) => onboardingDrafts[p.id]?.selected)
+                      .map((p) => {
+                        const dft = onboardingDrafts[p.id];
+                        return {
+                          productId: p.id,
+                          isMenuItem: true,
+                          category: dft?.category || dishCategories[0] || 'Main',
+                          cookTimeSec: Math.max(5, parseInt(dft?.cookTimeSec || '120', 10) || 120),
+                        };
+                      });
+                    if (checked.length === 0) {
+                      setInlineWarning('Tick one or more products to mark as Kitchen Menu items.');
+                      return;
+                    }
+                    onBulkMarkMenuProducts(checked);
+                  }}
+                  className="h-7 px-2.5 rounded-lg bg-slate-900 text-white text-[11px] font-bold cursor-pointer"
+                >
+                  Save Checked as Menu
+                </button>
+              </div>
+            )}
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-            {unconfiguredMenuItems.slice(0, 6).map((prod) => {
-              const dft = onboardingDrafts[prod.id] ?? { category: 'Main' as KotDishCategory, cookTimeSec: '120' };
+            {unconfiguredMenuItems.slice(0, 8).map((prod) => {
+              const dft = onboardingDrafts[prod.id] ?? {
+                selected: false,
+                category: (dishCategories[1] || dishCategories[0] || 'Main') as KotDishCategory,
+                cookTimeSec: '120',
+              };
               return (
                 <div
                   key={prod.id}
                   className="rounded-lg bg-white border border-amber-200 p-2 flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
-                  <span className="font-bold text-slate-900 truncate">
-                    {prod.shortName || prod.name}
-                  </span>
+                  <label className="inline-flex items-center gap-1.5 font-bold text-slate-900 truncate cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(dft.selected)}
+                      onChange={(e) =>
+                        setOnboardingDrafts((p) => ({
+                          ...p,
+                          [prod.id]: { ...dft, selected: e.target.checked },
+                        }))
+                      }
+                      className="h-3.5 w-3.5 rounded border-amber-400"
+                    />
+                    <span className="truncate">{prod.shortName || prod.name}</span>
+                  </label>
                   <div className="flex items-center gap-1.5">
                     <select
                       value={dft.category}
@@ -467,7 +520,7 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                       }
                       className="h-7 px-1.5 rounded border border-slate-300 text-[11px] bg-white"
                     >
-                      {DISH_CATEGORIES.map((c) => (
+                      {dishCategories.map((c) => (
                         <option key={c} value={c}>
                           {c}
                         </option>
@@ -492,8 +545,21 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                       onClick={() => handleSaveOnboardedDish(prod as Product)}
                       className="h-7 px-2.5 rounded bg-slate-900 text-white text-[11px] font-bold cursor-pointer"
                     >
-                      Configure
+                      Mark Menu
                     </button>
+                    {onBulkMarkMenuProducts && (
+                      <button
+                        type="button"
+                        disabled={!writable}
+                        onClick={() =>
+                          onBulkMarkMenuProducts([{ productId: prod.id, isMenuItem: false }])
+                        }
+                        title="Not a kitchen dish (hide from onboarding)"
+                        className="h-7 px-2 rounded border border-slate-300 bg-white text-slate-600 text-[10.5px] font-semibold cursor-pointer"
+                      >
+                        Not Menu
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -959,24 +1025,26 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                   <span>Deduct Stock on KOT (Default OFF)</span>
                 </label>
 
-                <label className="inline-flex items-center gap-2 text-xs font-bold text-teal-900 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    data-testid="kot-require-raw-material-toggle"
-                    disabled={!writable}
-                    checked={Boolean(bucket.settings.requireRawMaterialForMenuItems)}
-                    onChange={(e) =>
-                      onUpdateBucket({
-                        ...bucket,
-                        settings: {
-                          ...bucket.settings,
-                          requireRawMaterialForMenuItems: e.target.checked,
-                        },
-                      })
-                    }
-                  />
-                  <span>Require Raw Material when Adding Food Item</span>
-                </label>
+                {recipeAndWastageEnabled && (
+                  <label className="inline-flex items-center gap-2 text-xs font-bold text-teal-900 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="kot-require-raw-material-toggle"
+                      disabled={!writable}
+                      checked={Boolean(bucket.settings.requireRawMaterialForMenuItems)}
+                      onChange={(e) =>
+                        onUpdateBucket({
+                          ...bucket,
+                          settings: {
+                            ...bucket.settings,
+                            requireRawMaterialForMenuItems: e.target.checked,
+                          },
+                        })
+                      }
+                    />
+                    <span>Require Raw Material when Adding Food Item</span>
+                  </label>
+                )}
               </div>
             </div>
 
@@ -1394,7 +1462,7 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
               </table>
             </div>
 
-            {rawMaterialItems.length > 0 && (
+            {recipeAndWastageEnabled && rawMaterialItems.length > 0 && (
               <div className="pt-2 border-t border-slate-100 space-y-1.5">
                 <div className="text-[11px] font-semibold text-slate-600">
                   Raw Materials for New Food Item{' '}

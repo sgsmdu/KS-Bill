@@ -84,31 +84,35 @@ export const InventoryReportsView: React.FC<InventoryReportsViewProps> = ({
           <span>Stock Summary / இருப்பு சுருக்கம்</span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => setSubTab('ingredient_consumption')}
-          className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold border transition ${
-            subTab === 'ingredient_consumption'
-              ? 'border-blue-600 bg-blue-600 text-white'
-              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-          }`}
-        >
-          <Layers className="w-3.5 h-3.5" />
-          <span>Ingredient Consumption / மூலப்பொருள் பயன்பாடு</span>
-        </button>
+        {enableRecipes && (
+          <>
+            <button
+              type="button"
+              onClick={() => setSubTab('ingredient_consumption')}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold border transition ${
+                subTab === 'ingredient_consumption'
+                  ? 'border-blue-600 bg-blue-600 text-white'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Ingredient Consumption / மூலப்பொருள் பயன்பாடு</span>
+            </button>
 
-        <button
-          type="button"
-          onClick={() => setSubTab('dish_profit')}
-          className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold border transition ${
-            subTab === 'dish_profit'
-              ? 'border-blue-600 bg-blue-600 text-white'
-              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-          }`}
-        >
-          <ChefHat className="w-3.5 h-3.5" />
-          <span>Recipe Cost vs Price / சமையல் லாபம்</span>
-        </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('dish_profit')}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold border transition ${
+                subTab === 'dish_profit'
+                  ? 'border-blue-600 bg-blue-600 text-white'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <ChefHat className="w-3.5 h-3.5" />
+              <span>Recipe Cost vs Price / சமையல் லாபம்</span>
+            </button>
+          </>
+        )}
       </div>
 
       {/* 1. Stock Summary */}

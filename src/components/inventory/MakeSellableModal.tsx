@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
 import { Check, Tag, X } from 'lucide-react';
-import { CATEGORIES } from '../../data/catalog';
+import { Category } from '../../types/billing';
 import { ManagedProduct, MarginType } from '../../types/inventory';
 import { computeSellingPriceFromMargin } from '../../utils/inventoryLogic';
+import { getAssignableCategories, getDefaultCategoryId } from '../../utils/inventoryCategories';
 
 interface MakeSellableModalProps {
   selectedItems: ManagedProduct[];
+  categories: Category[];
   onClose: () => void;
   onConfirm: (payload: {
     itemIds: string[];
@@ -19,6 +21,7 @@ interface MakeSellableModalProps {
 
 export const MakeSellableModal: React.FC<MakeSellableModalProps> = ({
   selectedItems,
+  categories,
   onClose,
   onConfirm,
 }) => {
@@ -36,7 +39,9 @@ export const MakeSellableModal: React.FC<MakeSellableModalProps> = ({
   });
   const [marginType, setMarginType] = useState<MarginType>('percent');
   const [marginValue, setMarginValue] = useState<string>('30');
-  const [categoryId, setCategoryId] = useState<string>(selectedItems[0]?.categoryId || 'other');
+  const [categoryId, setCategoryId] = useState<string>(
+    selectedItems[0]?.categoryId || getDefaultCategoryId(categories),
+  );
   const [error, setError] = useState<string>('');
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -222,7 +227,7 @@ export const MakeSellableModal: React.FC<MakeSellableModalProps> = ({
               onChange={(e) => setCategoryId(e.target.value)}
               className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm text-slate-900 bg-white focus:border-blue-500 focus:outline-none"
             >
-              {CATEGORIES.map((cat) => (
+              {getAssignableCategories(categories).map((cat) => (
                 <option key={cat.id} value={cat.id}>
                   {cat.name}
                 </option>

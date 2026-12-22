@@ -44,6 +44,10 @@ export interface ManagedProduct extends Product {
   sellMode: SellMode;
   unitConfig?: ItemUnitConfig;
   recipe?: ItemRecipe;
+  isMenuItem?: boolean;
+  kotCategory?: string;
+  kotCookTimeSec?: number;
+  notKotMenuItem?: boolean;
   variantLabel?: string;
   parentRecipeName?: string;
   purchasePrice: number;

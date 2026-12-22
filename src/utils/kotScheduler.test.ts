@@ -9,6 +9,7 @@ import {
 } from '../services/kotStore';
 import { MemoryStorage } from '../repositories/localBillingRepository';
 import { ManagedProduct } from '../types/inventory';
+import { KotBusinessBucket } from '../types/kot';
 import { AddonId } from '../types/platform';
 import { hashStaffPinWebCrypto } from './kotCrypto';
 import {
@@ -50,11 +51,29 @@ import {
   transferStoreRoomToKitchenStock,
   triggerShortcutStartByNumber,
   updateDishMasterDetails,
+  upsertKotDishFromProduct,
   verifyTicketExpo,
   voidKotTicketOrItem,
 } from './kotScheduler';
 import { mapKeyboardEventToKotAction, pollGamepadActions } from './kotInputAdapter';
 import { canAccessShopView, getVisibleShopNavIds, isKotSchedulerAllowed } from './shopGating';
+
+/** Test-only fixture seeding dishes explicitly (production stores start with ZERO default dishes). */
+function createSeededKotTestBucket(businessId: string): KotBusinessBucket {
+  const base = createDefaultKotBucket(businessId);
+  return {
+    ...base,
+    dishes: [
+      { id: 'dish-plain-dosa', name: 'Plain Dosa', shortCode: 'DOSA', category: 'Main', rate: 60, taxRate: 5, cookTimeSec: 120, prepBufferSec: 20, station: 'Main', cooktopId: 'cooktop-tawa', batchUnitsPerSlot: 2 },
+      { id: 'dish-ghee-roast', name: 'Ghee Roast', shortCode: 'GROAST', category: 'Main', rate: 90, taxRate: 5, cookTimeSec: 150, prepBufferSec: 20, station: 'Main', cooktopId: 'cooktop-tawa', batchUnitsPerSlot: 2 },
+      { id: 'dish-chapathi', name: 'Chapathi Set', shortCode: 'CHAP', category: 'Side', rate: 70, taxRate: 5, cookTimeSec: 90, prepBufferSec: 15, station: 'Side', cooktopId: 'cooktop-side', batchUnitsPerSlot: 2 },
+      { id: 'dish-parotta', name: 'Madurai Bun Parotta', shortCode: 'PARO', category: 'Side', rate: 50, taxRate: 5, cookTimeSec: 110, prepBufferSec: 20, station: 'Side', cooktopId: 'cooktop-side', batchUnitsPerSlot: 2 },
+      { id: 'dish-chicken-65', name: 'Chicken 65 Starter', shortCode: 'C65', category: 'Starters', rate: 180, taxRate: 5, cookTimeSec: 180, prepBufferSec: 30, station: 'Starters', cooktopId: 'cooktop-starter', batchUnitsPerSlot: 3 },
+      { id: 'dish-pepper-gravy', name: 'Pepper Chicken Gravy', shortCode: 'PGRV', category: 'Gravy', rate: 210, taxRate: 5, cookTimeSec: 140, prepBufferSec: 20, station: 'Main', cooktopId: 'cooktop-tawa', batchUnitsPerSlot: 2 },
+      { id: 'dish-steamed-rice', name: 'Steamed Rice (Pre-Cooked)', shortCode: 'RICE', category: 'Pre-Cooked', rate: 50, taxRate: 5, cookTimeSec: 30, prepBufferSec: 15, station: 'Main', cooktopId: 'cooktop-tawa', batchUnitsPerSlot: 4 },
+    ],
+  };
+}
 
 test('kot_scheduler add-on is completed in catalogue and gated per Super Admin & role', () => {
   const catalogItem = ADDONS_CATALOG.find((a) => a.id === 'kot_scheduler');
@@ -77,7 +96,7 @@ test('kot_scheduler add-on is completed in catalogue and gated per Super Admin &
 test('With-GST and Without-GST KOT buckets remain strictly isolated', () => {
   const mem = new MemoryStorage();
   const gstBucket = createKotTicketFromOrder(
-    createDefaultKotBucket('biz_with_gst'),
+    createSeededKotTestBucket('biz_with_gst'),
     {
       tableNumber: 'T1',
       customerNotes: 'GST hall special',
@@ -99,7 +118,7 @@ test('With-GST and Without-GST KOT buckets remain strictly isolated', () => {
 
 test('Slot lock on Start, block when capacity full, and release on Done for next batch wave', () => {
   // Set tawa totalSlots = 1 so Start locks the entire burner until Done
-  let bucket = createDefaultKotBucket('biz_rest');
+  let bucket = createSeededKotTestBucket('biz_rest');
   bucket = {
     ...bucket,
     cooktops: bucket.cooktops.map((c) =>
@@ -172,7 +191,7 @@ test('Slot lock on Start, block when capacity full, and release on Done for next
 });
 
 test('Cross-table batching and max-wait order-age priority scheduling', () => {
-  let bucket = createDefaultKotBucket('biz_rest');
+  let bucket = createSeededKotTestBucket('biz_rest');
   bucket = {
     ...bucket,
     settings: { ...bucket.settings, maxWaitThresholdSec: 300 },
@@ -216,7 +235,7 @@ test('Cross-table batching and max-wait order-age priority scheduling', () => {
 });
 
 test('Take Order pulls only when allowedDishes matches and blocks incompatible pulls', () => {
-  let bucket = createDefaultKotBucket('biz_rest');
+  let bucket = createSeededKotTestBucket('biz_rest');
   bucket = createKotTicketFromOrder(
     bucket,
     {
@@ -255,7 +274,7 @@ test('Take Order pulls only when allowedDishes matches and blocks incompatible p
 });
 
 test('Custom editable plate colours bind to KOT, catch expo mismatch, auto-balance cooks, and sort paper KOT', () => {
-  let bucket = createDefaultKotBucket('biz_rest');
+  let bucket = createSeededKotTestBucket('biz_rest');
   // Add custom non-fixed plate colour for Table T9 and assign 2 cooks to all displays
   bucket = {
     ...bucket,
@@ -423,7 +442,7 @@ test('Unlimited local sub-account creation, role routing, and business isolation
 });
 
 test('Per-table sub-seat slots (A-1..A-6), independent reorders while Open, and Close pushes ONLY that seat to Cashier Hold Line', () => {
-  let bucket = createDefaultKotBucket('biz-ks-restaurant');
+  let bucket = createSeededKotTestBucket('biz-ks-restaurant');
   bucket = {
     ...bucket,
     tablePlates: [
@@ -503,7 +522,7 @@ test('Per-table sub-seat slots (A-1..A-6), independent reorders while Open, and 
 });
 
 test('Kitchen Master Main + Mini 2nd Display swap and number shortcut (1, 2, 3 + Enter) start cooking', () => {
-  let bucket = createDefaultKotBucket('biz_rest');
+  let bucket = createSeededKotTestBucket('biz_rest');
   bucket = {
     ...bucket,
     settings: {
@@ -755,7 +774,7 @@ test('Menu cook-time validation/onboarding and configurable Deduct stock on KOT 
 });
 
 test('Advisory Scheduler Skip, Override & Later Waiting List + KOT Void + Hotel features + Wait Timer colors', () => {
-  let bucket = createDefaultKotBucket('biz_rest');
+  let bucket = createSeededKotTestBucket('biz_rest');
   bucket = {
     ...bucket,
     cooktops: bucket.cooktops.map((c) =>
@@ -843,7 +862,7 @@ test('Advisory Scheduler Skip, Override & Later Waiting List + KOT Void + Hotel 
   assert.equal(getCooktopSlotUsage(voidOk.bucket, 'cooktop-tawa').lockedSlots, 0);
 
   // Seat Transfer + Split Bill (per_seat vs combined_table)
-  let seatBucket = createDefaultKotBucket('biz_rest');
+  let seatBucket = createSeededKotTestBucket('biz_rest');
   seatBucket = sendSeatOrderToKitchen(seatBucket, {
     tableNumber: 'T1',
     seatNumber: 1,
@@ -874,7 +893,7 @@ test('Advisory Scheduler Skip, Override & Later Waiting List + KOT Void + Hotel 
 });
 
 test('Editable default categories: rename, add, reassign dish without altering GST/rate, delete', () => {
-  let bucket = createDefaultKotBucket('biz_gst');
+  let bucket = createSeededKotTestBucket('biz_gst');
   const dosaBefore = bucket.dishes.find((d) => d.id === 'dish-plain-dosa')!;
   assert.equal(dosaBefore.rate, 60);
   assert.equal(dosaBefore.taxRate, 5);
@@ -1160,7 +1179,7 @@ test('Store Keeper Store Room -> Kitchen Stock Room transfer updates balances & 
 });
 
 test('Stock-deduction idempotency: retrying KOT deduction never double-deducts', () => {
-  let bucket = createDefaultKotBucket('biz_idempotent');
+  let bucket = createSeededKotTestBucket('biz_idempotent');
   bucket = {
     ...bucket,
     settings: { ...bucket.settings, deductStockOnKot: true },
@@ -1250,7 +1269,7 @@ test('Parcel -> Cashier -> Send to Kitchen is gated by KOT add-on and records To
   };
   assert.equal(isParcelKotAllowed(storeOn, '2026-12-21'), true);
 
-  const bucket = createDefaultKotBucket(storeOn.businessUnits[0].businessId);
+  const bucket = createSeededKotTestBucket(storeOn.businessUnits[0].businessId);
   const parcelRes = sendParcelCartToKitchen(bucket, {
     lines: [
       {
@@ -1279,4 +1298,86 @@ test('Parcel -> Cashier -> Send to Kitchen is gated by KOT add-on and records To
   assert.equal(parcelRes.ticket?.tokenNumber, 'BAG-24');
   assert.equal(parcelRes.ticket?.paymentTag, 'pay_later');
   assert.ok(parcelRes.bucket.auditLogs.some((a) => a.action === 'kot_parcel_sent'));
+});
+
+test('No dummy/demo kitchen dishes auto-created on KOT enable; existing products convert cleanly without raw materials', () => {
+  const mem = new MemoryStorage();
+  const realBucket = loadKotBucket('biz_real_hotel_gst', mem);
+  assert.equal(realBucket.dishes.length, 0, 'Real stores must start with ZERO demo kitchen dishes');
+
+  const existingBottle: ManagedProduct = {
+    id: 'prod-water',
+    businessId: 'biz_real_hotel_gst',
+    plu: '101',
+    shortcutCode: 'WTR',
+    sku: 'WTR-1L',
+    barcode: '',
+    name: 'Mineral Water 1L',
+    shortName: 'Water 1L',
+    tamilName: 'குடிநீர்',
+    categoryId: 'beverages',
+    price: 20,
+    taxRate: 18,
+    unit: 'Nos',
+    stock: 100,
+    minStock: 10,
+    purchasePrice: 12,
+    brand: 'Aquafina',
+    rackNumber: 'B1',
+    marginType: 'percent',
+    marginValue: 20,
+    gstMode: 'exclusive',
+    description: 'Packaged bottle',
+    status: 'active',
+    createdAt: '2026-12-22T00:00:00.000Z',
+    updatedAt: '2026-12-22T00:00:00.000Z',
+    trackStock: true,
+    sellable: true,
+    sellMode: 'direct',
+    notKotMenuItem: true,
+  };
+
+  const existingIdli: ManagedProduct = {
+    ...existingBottle,
+    id: 'prod-idli',
+    plu: '102',
+    shortcutCode: 'IDL',
+    sku: 'IDL-2',
+    name: 'Idli Set (2 Pcs)',
+    shortName: 'Idli Set',
+    tamilName: 'இட்லி',
+    categoryId: 'main',
+    price: 40,
+    taxRate: 5,
+    notKotMenuItem: false,
+  };
+
+  // Before marking, existing non-dismissed product appears in KOT onboarding list
+  const pending = findUnconfiguredMenuDishes(realBucket, [existingBottle, existingIdli]);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].id, 'prod-idli');
+
+  // Marking Idli as Menu Item with Category & Cook Time (zero raw materials) succeeds cleanly
+  const markedIdli: ManagedProduct = {
+    ...existingIdli,
+    isMenuItem: true,
+    kotCategory: 'Main',
+    kotCookTimeSec: 90,
+  };
+  const synced = upsertKotDishFromProduct(realBucket, markedIdli);
+  assert.equal(synced.ok, true);
+  assert.equal(synced.bucket.dishes.length, 1);
+  assert.equal(synced.bucket.dishes[0].productId, 'prod-idli');
+  assert.equal(synced.bucket.dishes[0].category, 'Main');
+  assert.equal(synced.bucket.dishes[0].cookTimeSec, 90);
+  assert.equal(synced.bucket.dishes[0].taxRate, 5);
+  assert.equal(findUnconfiguredMenuDishes(synced.bucket, [existingBottle, markedIdli]).length, 0);
+
+  // Unchecking Is Menu Item removes it from KOT kitchen dishes cleanly
+  const unmarked = upsertKotDishFromProduct(synced.bucket, {
+    ...markedIdli,
+    isMenuItem: false,
+  });
+  assert.equal(unmarked.ok, true);
+  assert.equal(unmarked.bucket.dishes.length, 0);
 });

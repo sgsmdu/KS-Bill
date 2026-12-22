@@ -2069,6 +2069,7 @@ export function findUnconfiguredMenuDishes(
       : VALID_KOT_CATEGORIES;
   return catalogProducts.filter((prod) => {
     if (prod.sellable === false) return false;
+    if ((prod as ManagedProduct).notKotMenuItem === true) return false;
     const configured = bucket.dishes.find(
       (d) =>
         (d.productId && d.productId === prod.id) ||
@@ -2078,6 +2079,117 @@ export function findUnconfiguredMenuDishes(
     if (!configured) return true;
     return !allowedCats.includes(configured.category) || configured.cookTimeSec <= 0;
   });
+}
+
+/**
+ * Synchronizes a ManagedProduct's "Is Menu Item?" flag + KOT Category + Cook Time
+ * with `bucket.dishes` cleanly without requiring raw materials/recipes.
+ */
+export function upsertKotDishFromProduct(
+  bucket: KotBusinessBucket,
+  product: ManagedProduct,
+): { ok: boolean; error?: string; bucket: KotBusinessBucket } {
+  const allowedCats =
+    bucket.dishCategories && bucket.dishCategories.length > 0
+      ? bucket.dishCategories
+      : DEFAULT_KOT_DISH_CATEGORIES;
+
+  if (!product.isMenuItem) {
+    const filtered = bucket.dishes.filter(
+      (d) => d.productId !== product.id,
+    );
+    return {
+      ok: true,
+      bucket:
+        filtered.length === bucket.dishes.length
+          ? bucket
+          : { ...bucket, dishes: filtered },
+    };
+  }
+
+  const category = (product.kotCategory || '').trim();
+  const cookTimeSec = Number(product.kotCookTimeSec);
+  if (!category || !allowedCats.includes(category)) {
+    return {
+      ok: false,
+      error: `Menu item "${product.shortName || product.name}" requires a valid Cooking Category (${allowedCats.join(', ')}).`,
+      bucket,
+    };
+  }
+  if (!Number.isFinite(cookTimeSec) || cookTimeSec <= 0) {
+    return {
+      ok: false,
+      error: `Menu item "${product.shortName || product.name}" requires Cook Time (cook_time_sec > 0).`,
+      bucket,
+    };
+  }
+
+  const existingIdx = bucket.dishes.findIndex(
+    (d) =>
+      d.productId === product.id ||
+      d.shortCode.toLowerCase() === product.shortcutCode.toLowerCase(),
+  );
+
+  const station =
+    category === 'Starters' ? 'Starters' : category === 'Side' ? 'Side' : 'Main';
+  const cooktopId =
+    category === 'Starters'
+      ? 'cooktop-starter'
+      : category === 'Side'
+        ? 'cooktop-side'
+        : 'cooktop-tawa';
+
+  if (existingIdx >= 0) {
+    const existing = bucket.dishes[existingIdx];
+    const updatedDish: KotDishMaster = {
+      ...existing,
+      productId: product.id,
+      name: product.shortName || product.name,
+      shortCode: product.shortcutCode || existing.shortCode,
+      category,
+      cookTimeSec: Math.round(cookTimeSec),
+      rate: product.price,
+      taxRate: product.taxRate,
+      station,
+      cooktopId,
+    };
+    return {
+      ok: true,
+      bucket: {
+        ...bucket,
+        dishes: bucket.dishes.map((d, i) => (i === existingIdx ? updatedDish : d)),
+      },
+    };
+  }
+
+  const created = createValidatedDishMaster(
+    {
+      productId: product.id,
+      name: product.shortName || product.name,
+      shortCode: product.shortcutCode,
+      category,
+      cookTimeSec: Math.round(cookTimeSec),
+      rate: product.price,
+      taxRate: product.taxRate,
+      station,
+      cooktopId,
+    },
+    {
+      allowedCategories: allowedCats,
+      requireRawMaterialForMenuItems: false,
+    },
+  );
+  if (!created.ok || !created.dish) {
+    return { ok: false, error: created.error, bucket };
+  }
+
+  return {
+    ok: true,
+    bucket: {
+      ...bucket,
+      dishes: [...bucket.dishes, created.dish],
+    },
+  };
 }
 
 /**

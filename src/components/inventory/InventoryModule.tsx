@@ -24,9 +24,8 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { CATEGORIES } from '../../data/catalog';
 import { BusinessFeatureFlags } from '../../types/adminSettings';
-import { CompletedBill } from '../../types/billing';
+import { Category, CompletedBill } from '../../types/billing';
 import { RolePermissions, VendorLedgerEntry, VendorRecord } from '../../types/directory';
 import {
   ManagedProduct,
@@ -39,6 +38,12 @@ import {
   StockMovementType,
 } from '../../types/inventory';
 import { formatCurrency } from '../../utils/billing';
+import {
+  addBusinessCategory,
+  deleteBusinessCategory,
+  renameBusinessCategory,
+} from '../../utils/inventoryCategories';
+import { isRecipeAndWastageEnabled } from '../../utils/shopGating';
 import { getStockStatus, parseProductCsv } from '../../utils/inventoryLogic';
 import { calculateRecipeMetrics } from '../../utils/itemRecipeLogic';
 import {
@@ -61,6 +66,10 @@ import { PurchaseInvoiceOcrModal } from './PurchaseInvoiceOcrModal';
 interface InventoryModuleProps {
   businessId: string;
   featureFlags: BusinessFeatureFlags;
+  categories: Category[];
+  onUpdateCategories: (next: Category[], updatedProducts?: ManagedProduct[]) => void;
+  kotEnabled?: boolean;
+  kotDishCategories?: string[];
   products: ManagedProduct[];
   movements: StockMovement[];
   invoices: CompletedBill[];
@@ -136,6 +145,10 @@ Logitech Wireless Combo,1890.00,1350,15,Set,,accessories`;
 export const InventoryModule: React.FC<InventoryModuleProps> = ({
   businessId,
   featureFlags,
+  categories,
+  onUpdateCategories,
+  kotEnabled = false,
+  kotDishCategories,
   products,
   movements,
   invoices,
@@ -205,6 +218,13 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
   const [csvOpen, setCsvOpen] = useState(false);
   const [csvText, setCsvText] = useState(SAMPLE_CSV);
   const [csvSummary, setCsvSummary] = useState<string | null>(null);
+  const [categoriesModalOpen, setCategoriesModalOpen] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [editingCatId, setEditingCatId] = useState<string | null>(null);
+  const [editingCatName, setEditingCatName] = useState('');
+  const [catError, setCatError] = useState<string | null>(null);
+
+  const recipeWastageEnabled = isRecipeAndWastageEnabled(featureFlags);
 
   const pendingItemsCount = useMemo(
     () => collectPendingSetupItems(purchaseBills, products).length,
@@ -580,6 +600,20 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
             <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
             <span>CSV</span>
           </button>
+
+          <button
+            type="button"
+            data-testid="btn-manage-categories"
+            disabled={!permissions.canEdit}
+            onClick={() => {
+              setCatError(null);
+              setCategoriesModalOpen(true);
+            }}
+            className="h-9 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-45 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+          >
+            <Tag className="w-3.5 h-3.5 text-indigo-700" aria-hidden="true" />
+            <span>Categories ({Math.max(0, categories.length - 1)})</span>
+          </button>
         </div>
 
         {/* Sub-view Switcher: Items | Purchase Bills | Pending Items | Simple Stock | Physical Count | Reports | Stock History */}
@@ -811,7 +845,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
                 onChange={(e) => setCategoryFilter(e.target.value)}
                 className="h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-700"
               >
-                {CATEGORIES.map((c) => (
+                {categories.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.id === 'all' ? 'All Categories' : c.name}
                   </option>
@@ -844,7 +878,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
                 className="h-9 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-45 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <ArrowDownUp className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Adjust / Wastage</span>
+                <span>{recipeWastageEnabled ? 'Adjust / Wastage' : 'Adjust Stock'}</span>
               </button>
             </div>
           ) : (
@@ -1266,7 +1300,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
                           }}
                           className="h-7 px-2.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-[11px] font-semibold cursor-pointer"
                         >
-                          Adjust / Wastage
+                          {recipeWastageEnabled ? 'Adjust / Wastage' : 'Adjust Stock'}
                         </button>
                       </td>
                     </tr>
@@ -1449,7 +1483,9 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
           >
             <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
               <h2 id="stock-adjust-title" className="text-sm font-bold text-slate-900">
-                Stock Adjustment / Wastage / இருப்பு சரிசெய்தல்
+                {recipeWastageEnabled
+                  ? 'Stock Adjustment / Wastage / இருப்பு சரிசெய்தல்'
+                  : 'Stock Adjustment / இருப்பு சரிசெய்தல்'}
               </h2>
               <button
                 type="button"
@@ -1488,9 +1524,11 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
                   className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white"
                 >
                   <option value="Stock Adjustment">Stock Adjustment (Increase / Decrease)</option>
-                  <option value="Wastage / Spoilage">
-                    Wastage / Spoilage / கழிவு / கெட்டுப்போனது (Decrease)
-                  </option>
+                  {recipeWastageEnabled && (
+                    <option value="Wastage / Spoilage">
+                      Wastage / Spoilage / கழிவு / கெட்டுப்போனது (Decrease)
+                    </option>
+                  )}
                   <option value="Damage / Loss">Damage / Loss (Decrease)</option>
                   <option value="Sales Return">Sales Return (Increase)</option>
                   <option value="Purchase Return">Purchase Return (Decrease)</option>
@@ -1634,6 +1672,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
       {makeSellableOpen && selectedItems.length > 0 && (
         <MakeSellableModal
           selectedItems={selectedItems}
+          categories={categories}
           onClose={() => setMakeSellableOpen(false)}
           onConfirm={(payload) => {
             onBulkUpdateSellable({
@@ -1650,11 +1689,147 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
         />
       )}
 
+      {/* Manage Per-Business Categories Modal */}
+      {categoriesModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-testid="inventory-categories-modal"
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3"
+        >
+          <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-md shadow-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+              <h2 className="text-sm font-bold text-slate-900">
+                Business Product Categories
+              </h2>
+              <button
+                type="button"
+                onClick={() => setCategoriesModalOpen(false)}
+                className="w-7 h-7 rounded-lg hover:bg-slate-100 flex items-center justify-center text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3 text-xs max-h-[75vh] overflow-y-auto">
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  data-testid="new-inventory-category-input"
+                  value={newCategoryName}
+                  onChange={(e) => setNewCategoryName(e.target.value)}
+                  placeholder="Add category (e.g. Tiffin, Drinks, Sweets)"
+                  className="flex-1 h-9 px-2.5 rounded-lg border border-slate-300 text-xs"
+                />
+                <button
+                  type="button"
+                  data-testid="add-inventory-category-btn"
+                  onClick={() => {
+                    const res = addBusinessCategory(categories, newCategoryName);
+                    if (!res.ok) {
+                      setCatError(res.error || 'Could not add category.');
+                      return;
+                    }
+                    setCatError(null);
+                    setNewCategoryName('');
+                    onUpdateCategories(res.categories);
+                  }}
+                  className="h-9 px-3 rounded-lg bg-blue-700 hover:bg-blue-800 text-white font-bold cursor-pointer"
+                >
+                  Add
+                </button>
+              </div>
+              {catError && (
+                <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 font-semibold">
+                  {catError}
+                </div>
+              )}
+              <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                {categories
+                  .filter((c) => c.id !== 'all')
+                  .map((cat) => (
+                    <div key={cat.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                      {editingCatId === cat.id ? (
+                        <div className="flex-1 flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={editingCatName}
+                            onChange={(e) => setEditingCatName(e.target.value)}
+                            className="flex-1 h-7 px-2 rounded border border-blue-400 text-xs"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const res = renameBusinessCategory(
+                                categories,
+                                cat.id,
+                                editingCatName,
+                              );
+                              if (!res.ok) {
+                                setCatError(res.error || 'Rename failed.');
+                                return;
+                              }
+                              setCatError(null);
+                              setEditingCatId(null);
+                              onUpdateCategories(res.categories);
+                            }}
+                            className="text-emerald-700 font-bold cursor-pointer"
+                          >
+                            Save
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <span className="font-semibold text-slate-900">{cat.name}</span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCatId(cat.id);
+                                setEditingCatName(cat.name);
+                              }}
+                              className="text-blue-700 hover:underline font-semibold cursor-pointer"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const res = deleteBusinessCategory(
+                                  categories,
+                                  cat.id,
+                                  products,
+                                );
+                                if (!res.ok) {
+                                  setCatError(res.error || 'Delete failed.');
+                                  return;
+                                }
+                                setCatError(null);
+                                if (categoryFilter === cat.id) setCategoryFilter('all');
+                                onUpdateCategories(res.categories, res.products);
+                              }}
+                              className="text-rose-600 hover:underline font-semibold cursor-pointer"
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Sub-Modals */}
       <ProductFormModal
         isOpen={productFormOpen}
         businessId={businessId}
         featureFlags={featureFlags}
+        categories={categories}
+        kotEnabled={kotEnabled}
+        kotDishCategories={kotDishCategories}
         existingProducts={products}
         vendors={vendors}
         editingProduct={editingProduct}

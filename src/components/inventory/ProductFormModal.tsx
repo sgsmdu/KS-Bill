@@ -11,9 +11,8 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { CATEGORIES } from '../../data/catalog';
 import { BusinessFeatureFlags } from '../../types/adminSettings';
-import { SellMode } from '../../types/billing';
+import { Category, SellMode } from '../../types/billing';
 import { VendorRecord } from '../../types/directory';
 import {
   GstMode,
@@ -22,6 +21,8 @@ import {
   MarginType,
   RecipeIngredient,
 } from '../../types/inventory';
+import { getAssignableCategories, getDefaultCategoryId } from '../../utils/inventoryCategories';
+import { isRecipeAndWastageEnabled } from '../../utils/shopGating';
 import {
   computeSellingPriceFromMargin,
   isDuplicateBarcode,
@@ -43,6 +44,9 @@ interface ProductFormModalProps {
   isOpen: boolean;
   businessId: string;
   featureFlags: BusinessFeatureFlags;
+  categories: Category[];
+  kotEnabled?: boolean;
+  kotDishCategories?: string[];
   existingProducts: ManagedProduct[];
   vendors: VendorRecord[];
   editingProduct?: ManagedProduct | null;
@@ -61,6 +65,9 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   isOpen,
   businessId,
   featureFlags,
+  categories,
+  kotEnabled = false,
+  kotDishCategories = ['Starters', 'Main', 'Side', 'Gravy', 'Pre-Cooked'],
   existingProducts,
   vendors,
   editingProduct,
@@ -97,12 +104,19 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   const [wastagePercent, setWastagePercent] = useState<string>('5');
   const [ingredients, setIngredients] = useState<RecipeIngredient[]>([]);
 
+  // Decoupled KOT Menu Item state (only active when KOT add-on is ON)
+  const [isMenuItem, setIsMenuItem] = useState<boolean>(false);
+  const [kotCategory, setKotCategory] = useState<string>(
+    () => kotDishCategories[1] || kotDishCategories[0] || 'Main',
+  );
+  const [kotCookTimeSec, setKotCookTimeSec] = useState<string>('120');
+
   // Advanced fields
   const [plu, setPlu] = useState('');
   const [shortcutCode, setShortcutCode] = useState('');
   const [shortcutManuallyEdited, setShortcutManuallyEdited] = useState(false);
   const [barcode, setBarcode] = useState('');
-  const [categoryId, setCategoryId] = useState('accessories');
+  const [categoryId, setCategoryId] = useState(() => getDefaultCategoryId(categories));
   const [brand, setBrand] = useState('');
   const [rackNumber, setRackNumber] = useState('');
   const [marginType, setMarginType] = useState<MarginType>('percent');
@@ -124,8 +138,8 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     [existingProducts, editingProduct?.id],
   );
 
-  const showRestaurantKindSelector =
-    featureFlags.enableRecipes || featureFlags.enableRawMaterials;
+  const recipeWastageEnabled = isRecipeAndWastageEnabled(featureFlags);
+  const showRestaurantKindSelector = recipeWastageEnabled;
 
   const applyPresetMode = (mode: ItemFormPresetMode, seedIngredientId?: string) => {
     if (mode === 'raw_material') {
@@ -203,11 +217,14 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     setParentRecipeName('');
     setWastagePercent('5');
     setIngredients([]);
+    setIsMenuItem(false);
+    setKotCategory(kotDishCategories[1] || kotDishCategories[0] || 'Main');
+    setKotCookTimeSec('120');
     setPlu(suggestNextPlu(existingProducts));
     setShortcutCode('');
     setShortcutManuallyEdited(false);
     setBarcode(prefillBarcode);
-    setCategoryId(featureFlags.presetType === 'restaurant' ? 'other' : 'accessories');
+    setCategoryId(getDefaultCategoryId(categories));
     setBrand('');
     setRackNumber('');
     setMarginType(featureFlags.defaultRecipeMarginType || 'percent');
@@ -250,6 +267,11 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
 
       setWastagePercent(String(editingProduct.recipe?.wastagePercent ?? 5));
       setIngredients(editingProduct.recipe?.ingredients ?? []);
+      setIsMenuItem(Boolean(editingProduct.isMenuItem));
+      setKotCategory(
+        editingProduct.kotCategory || kotDishCategories[1] || kotDishCategories[0] || 'Main',
+      );
+      setKotCookTimeSec(String(editingProduct.kotCookTimeSec || 120));
 
       setPlu(editingProduct.plu);
       setShortcutCode(editingProduct.shortcutCode);
@@ -489,9 +511,20 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       setError('Enter a valid Selling Price > ₹0 for sellable items.');
       return;
     }
-    if (sellMode === 'recipe' && ingredients.length === 0) {
+    if (sellMode === 'recipe' && recipeWastageEnabled && ingredients.length === 0) {
       setError('Add at least one stock ingredient to this recipe.');
       return;
+    }
+    const parsedKotCook = parseInt(kotCookTimeSec, 10);
+    if (kotEnabled && isMenuItem) {
+      if (!kotCategory.trim()) {
+        setError('Select a Cooking Category for this KOT Menu item.');
+        return;
+      }
+      if (!Number.isFinite(parsedKotCook) || parsedKotCook <= 0) {
+        setError('Enter Cook Time (cook_time_sec > 0) for this KOT Menu item.');
+        return;
+      }
     }
     if (duplicateBarcode) {
       setError(`Barcode "${barcode.trim()}" is already assigned to another item.`);
@@ -544,7 +577,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       : undefined;
 
     const finalRecipe: ItemRecipe | undefined =
-      sellMode === 'recipe'
+      sellMode === 'recipe' && recipeWastageEnabled
         ? {
             id: editingProduct?.recipe?.id ?? generateUuid(),
             businessId,
@@ -577,8 +610,12 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       minStock: finalMinStock,
       trackStock,
       sellable,
-      sellMode,
+      sellMode: recipeWastageEnabled ? sellMode : sellMode === 'recipe' ? 'direct' : sellMode,
       recipe: finalRecipe,
+      isMenuItem: kotEnabled ? isMenuItem : editingProduct?.isMenuItem,
+      kotCategory: kotEnabled && isMenuItem ? kotCategory.trim() : undefined,
+      kotCookTimeSec: kotEnabled && isMenuItem ? Math.round(parsedKotCook) : undefined,
+      notKotMenuItem: kotEnabled && !isMenuItem ? true : false,
       variantLabel: variantLabel.trim() || undefined,
       parentRecipeName: parentRecipeName.trim() || undefined,
       brand: brand.trim() || 'General',
@@ -900,7 +937,63 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
             </div>
           </div>
 
-          {/* Units & Conversions Section (visible for tracked stock items in Restaurant/Raw Material mode or inside Advanced) */}
+          {/* KOT Menu Item Toggle (Decoupled from Recipe & Wastage — ONLY when KOT is ON) */}
+          {kotEnabled && sellable && (
+            <div
+              data-testid="kot-menu-item-section"
+              className="rounded-xl border border-orange-200 bg-orange-50/50 p-3 space-y-2.5"
+            >
+              <label className="inline-flex items-center gap-2 text-xs font-bold text-orange-950 cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="product-is-menu-item-toggle"
+                  checked={isMenuItem}
+                  onChange={(e) => setIsMenuItem(e.target.checked)}
+                  className="h-4 w-4 rounded border-orange-400 text-orange-600 focus:ring-orange-500"
+                />
+                <span>Is Menu Item? (Route to Kitchen KOT)</span>
+              </label>
+
+              {isMenuItem && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Cooking Category *
+                    </label>
+                    <select
+                      data-testid="product-kot-category-select"
+                      value={kotCategory}
+                      onChange={(e) => setKotCategory(e.target.value)}
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
+                    >
+                      {kotDishCategories.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Cook Time (cook_time_sec) *
+                    </label>
+                    <input
+                      type="number"
+                      min={5}
+                      step={5}
+                      data-testid="product-kot-cook-time-input"
+                      value={kotCookTimeSec}
+                      onChange={(e) => setKotCookTimeSec(e.target.value)}
+                      placeholder="120"
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white font-mono text-xs text-slate-900"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Units & Conversions Section (visible ONLY when Raw Materials / Recipe & Wastage is enabled) */}
           {trackStock && featureFlags.enableRawMaterials && (
             <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
               <div className="text-xs font-bold text-slate-800">
@@ -1254,7 +1347,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                     onChange={(e) => setCategoryId(e.target.value)}
                     className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
                   >
-                    {CATEGORIES.filter((c) => c.id !== 'all').map((cat) => (
+                    {getAssignableCategories(categories).map((cat) => (
                       <option key={cat.id} value={cat.id}>
                         {cat.name}
                       </option>

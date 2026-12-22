@@ -80,6 +80,7 @@ import {
   resolveEmailLinkedSubAccountPrompt,
   sendParcelCartToKitchen,
   transferStoreRoomToKitchenStock,
+  upsertKotDishFromProduct,
 } from './utils/kotScheduler';
 import {
   ShiftHandoverBucket,
@@ -89,6 +90,10 @@ import {
   loadShiftHandoverState,
   saveShiftHandoverState,
 } from './services/shiftHandoverStore';
+import {
+  loadBusinessCategories,
+  saveBusinessCategories,
+} from './services/categoryStore';
 import { verifyStaffPinSync } from './utils/kotCrypto';
 import { MoneyFlowBusinessBucket } from './types/moneyFlow';
 import { PartnerBusinessBucket } from './types/partner';
@@ -111,7 +116,6 @@ import { AdminSettingsStore, AdminSettingsTab, TallyLedgerMapping } from './type
 import { AuthSessionSource, PlatformRole, PlatformState, StoreUser } from './types/platform';
 import {
   CASH_BILL_CUSTOMER,
-  CATEGORIES,
   INITIAL_CUSTOMERS,
 } from './data/catalog';
 import {
@@ -123,6 +127,7 @@ import {
   BillDiscount,
   BillingMode,
   CartItem,
+  Category,
   CompletedBill,
   Customer,
   HeldBill,
@@ -199,6 +204,7 @@ import {
   getEffectiveFeatureFlagsForStore,
   getShopPlanBannerInfo,
   isInventoryReportsAllowed,
+  isRecipeAndWastageEnabled,
   isVoiceBillingAllowed,
 } from './utils/shopGating';
 import {
@@ -562,6 +568,13 @@ export default function App() {
   const [shiftHandoverBucket, setShiftHandoverBucket] = useState<ShiftHandoverBucket>(
     () => loadShiftHandoverState(activeBusinessConfig.businessId),
   );
+  const [businessCategories, setBusinessCategories] = useState<Category[]>(
+    () =>
+      loadBusinessCategories(
+        activeBusinessConfig.businessId,
+        activeBusinessConfig.featureFlags.presetType,
+      ),
+  );
   const [shiftHandoverOpen, setShiftHandoverOpen] = useState(false);
   const [parcelKotOpen, setParcelKotOpen] = useState(false);
   const [parcelTokenInput, setParcelTokenInput] = useState('');
@@ -729,6 +742,9 @@ export default function App() {
     setQuotations(quoteList);
     setKotBucket(nextKot);
     setShiftHandoverBucket(nextShift);
+    setBusinessCategories(
+      loadBusinessCategories(targetBusinessId, effectiveFeatureFlags.presetType),
+    );
     setConvertingQuotation(null);
     setManagedProducts(items);
     setStockMovements(movements);
@@ -742,6 +758,12 @@ export default function App() {
     setInvoiceSeq(counter);
     setNegativeStockBanner([]);
   }, []);
+
+  useEffect(() => {
+    setBusinessCategories(
+      loadBusinessCategories(activeBusinessId, effectiveFeatureFlags.presetType),
+    );
+  }, [activeBusinessId, effectiveFeatureFlags.presetType]);
 
   // Keep adminSettings synchronized with activeStore's business units & fixed template
   useEffect(() => {
@@ -2462,6 +2484,14 @@ export default function App() {
 
       setManagedProducts(res.items);
       setStockMovements(res.movements);
+
+      if (activeStore?.enabledAddons.includes('kot_scheduler') && normalizedProduct.isMenuItem !== undefined) {
+        const syncedKot = upsertKotDishFromProduct(kotBucket, normalizedProduct);
+        if (syncedKot.ok && syncedKot.bucket !== kotBucket) {
+          handleUpdateKotBucket(syncedKot.bucket);
+        }
+      }
+
       showToast(
         isEdit
           ? `Updated item: ${normalizedProduct.name}`
@@ -2470,7 +2500,65 @@ export default function App() {
             : `Saved raw material "${normalizedProduct.name}" (Stock Only)`,
       );
     },
-    [activeBusinessId, actorName, showToast],
+    [activeBusinessId, activeStore, actorName, handleUpdateKotBucket, kotBucket, showToast],
+  );
+
+  const handleUpdateBusinessCategories = useCallback(
+    (nextCategories: Category[], reassignedProducts?: ManagedProduct[]) => {
+      setBusinessCategories(nextCategories);
+      saveBusinessCategories(activeBusinessId, nextCategories);
+      if (reassignedProducts) {
+        ksBillingRepository.saveItems(activeBusinessId, reassignedProducts);
+        setManagedProducts(reassignedProducts);
+      }
+      showToast('Business categories updated');
+    },
+    [activeBusinessId, showToast],
+  );
+
+  const handleBulkMarkMenuProducts = useCallback(
+    (
+      updates: {
+        productId: string;
+        isMenuItem: boolean;
+        category?: string;
+        cookTimeSec?: number;
+      }[],
+    ) => {
+      if (updates.length === 0) return;
+      const updateMap = new Map(updates.map((u) => [u.productId, u]));
+      const nextProducts = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+        const items = tx.getItems().map((item) => {
+          const patch = updateMap.get(item.id);
+          if (!patch) return item;
+          return {
+            ...item,
+            isMenuItem: patch.isMenuItem,
+            kotCategory: patch.isMenuItem ? patch.category || 'Main' : undefined,
+            kotCookTimeSec: patch.isMenuItem
+              ? Math.max(5, Number(patch.cookTimeSec) || 120)
+              : undefined,
+            notKotMenuItem: !patch.isMenuItem,
+          };
+        });
+        tx.saveItems(items);
+        return items;
+      });
+      setManagedProducts(nextProducts);
+
+      let workingBucket = kotBucket;
+      for (const patch of updates) {
+        const prod = nextProducts.find((p) => p.id === patch.productId);
+        if (!prod) continue;
+        const sync = upsertKotDishFromProduct(workingBucket, prod);
+        if (sync.ok) workingBucket = sync.bucket;
+      }
+      if (workingBucket !== kotBucket) {
+        handleUpdateKotBucket(workingBucket);
+      }
+      showToast(`Updated ${updates.length} item(s) for KOT onboarding`);
+    },
+    [activeBusinessId, handleUpdateKotBucket, kotBucket, showToast],
   );
 
   const handleImportProducts = useCallback(
@@ -3754,6 +3842,10 @@ export default function App() {
             <InventoryModule
               businessId={activeBusinessId}
               featureFlags={effectiveFeatureFlags}
+              categories={businessCategories}
+              onUpdateCategories={handleUpdateBusinessCategories}
+              kotEnabled={Boolean(activeStore?.enabledAddons.includes('kot_scheduler'))}
+              kotDishCategories={kotBucket.dishCategories}
               products={managedProducts}
               movements={stockMovements}
               invoices={recentBills}
@@ -3936,7 +4028,9 @@ export default function App() {
               readOnlyReason={isStoreAddOnWritable(activeStore, 'kot_scheduler').reason}
               actorName={actorName}
               shopEmail={authSession.email}
+              recipeAndWastageEnabled={isRecipeAndWastageEnabled(effectiveFeatureFlags)}
               onUpdateBucket={handleUpdateKotBucket}
+              onBulkMarkMenuProducts={handleBulkMarkMenuProducts}
               onKotCreatedForStock={handleDeductStockOnKot}
               onLaunchStaffTerminal={handleLaunchStaffTerminal}
               onNotify={showToast}
@@ -4223,7 +4317,7 @@ export default function App() {
           >
             {mode === 'touch' && (
               <TouchBillingView
-                categories={CATEGORIES}
+                categories={businessCategories}
                 products={activeBillingProducts}
                 cart={cart}
                 soundEnabled={Boolean(activeBusinessConfig.device.soundFeedback)}

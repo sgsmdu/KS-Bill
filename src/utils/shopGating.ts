@@ -227,6 +227,12 @@ export function getDefaultBillingModeForUser(
   return allowed[0] ?? 'normal';
 }
 
+export function isRecipeAndWastageEnabled(
+  featureFlags: Pick<BusinessFeatureFlags, 'enableRecipes' | 'enableRawMaterials'>,
+): boolean {
+  return Boolean(featureFlags.enableRecipes || featureFlags.enableRawMaterials);
+}
+
 export function getEffectiveFeatureFlagsForStore(
   store: StoreRecord | null,
   baseFlags: BusinessFeatureFlags,
