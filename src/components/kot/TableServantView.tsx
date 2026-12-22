@@ -171,6 +171,10 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
   );
 
   const addDishToDraft = (dish: KotDishMaster, qtyDelta: number = 1) => {
+    if (qtyDelta > 0 && dish.soldOut) {
+      setStatusAlert(`"${dish.name}" is Stopped / Sold Out and cannot be added.`);
+      return;
+    }
     setDraftLines((prev) => {
       const idx = prev.findIndex((l) => l.dishId === dish.id);
       if (idx >= 0) {
@@ -347,6 +351,10 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
           : undefined);
       if (!found) {
         setStatusAlert(`Menu code "${machineCodeInput}" not found.`);
+        return;
+      }
+      if (found.soldOut) {
+        setStatusAlert(`"${found.name}" is Stopped / Sold Out and cannot be added.`);
         return;
       }
       setStatusAlert(null);
@@ -622,18 +630,30 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
                     <button
                       key={dish.id}
                       type="button"
+                      disabled={Boolean(dish.soldOut)}
                       data-testid={`servant-dish-tile-${dish.shortCode}`}
                       onClick={() => addDishToDraft(dish, 1)}
-                      className={`relative rounded-xl border p-2.5 text-left flex flex-col justify-between gap-1.5 cursor-pointer transition-colors ${
-                        inDraft
-                          ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600/30'
-                          : 'border-slate-200 bg-white hover:bg-slate-50'
+                      className={`relative rounded-xl border p-2.5 text-left flex flex-col justify-between gap-1.5 transition-colors ${
+                        dish.soldOut
+                          ? 'border-rose-200 bg-rose-50/60 opacity-65 cursor-not-allowed'
+                          : inDraft
+                            ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600/30 cursor-pointer'
+                            : 'border-slate-200 bg-white hover:bg-slate-50 cursor-pointer'
                       }`}
                     >
-                      {inDraft && (
-                        <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-blue-700 text-white font-mono text-[10px] font-bold">
-                          ×{inDraft.qty}
+                      {dish.soldOut ? (
+                        <span
+                          data-testid={`servant-dish-soldout-${dish.shortCode}`}
+                          className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-rose-600 text-white text-[9.5px] font-extrabold uppercase"
+                        >
+                          Sold Out
                         </span>
+                      ) : (
+                        inDraft && (
+                          <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-blue-700 text-white font-mono text-[10px] font-bold">
+                            ×{inDraft.qty}
+                          </span>
+                        )
                       )}
                       <div>
                         <div className="font-mono text-[10px] font-bold text-slate-400">
@@ -747,18 +767,32 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
                     <button
                       key={dish.id}
                       type="button"
+                      disabled={Boolean(dish.soldOut)}
                       onClick={() => {
+                        if (dish.soldOut) {
+                          setStatusAlert(`"${dish.name}" is Stopped / Sold Out.`);
+                          return;
+                        }
                         setMachineSelectedDish(dish);
                         setMachineStage('QTY');
                         setMachineQtyInput('');
                       }}
-                      className="w-full px-2.5 py-2 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-blue-50 flex items-center justify-between gap-2 text-left cursor-pointer"
+                      className={`w-full px-2.5 py-2 rounded-lg border flex items-center justify-between gap-2 text-left ${
+                        dish.soldOut
+                          ? 'border-rose-200 bg-rose-50/60 opacity-65 cursor-not-allowed'
+                          : 'border-slate-200 bg-slate-50/70 hover:bg-blue-50 cursor-pointer'
+                      }`}
                     >
                       <div className="min-w-0">
                         <span className="font-mono text-xs font-extrabold text-blue-700 mr-1.5">
                           #{idx + 1} ({dish.shortCode})
                         </span>
                         <span className="text-xs font-semibold text-slate-900">{dish.name}</span>
+                        {dish.soldOut && (
+                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-rose-600 text-white text-[9.5px] font-extrabold uppercase">
+                            Sold Out
+                          </span>
+                        )}
                       </div>
                       <span className="font-mono text-xs font-bold text-slate-900 shrink-0">
                         {formatCurrency(dish.rate ?? 0)}

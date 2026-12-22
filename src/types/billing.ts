@@ -37,6 +37,7 @@ export interface Product {
   hsnCode?: string;
   aliases?: string[];
   pendingSalePrice?: boolean;
+  kotSoldOut?: boolean;
   pendingRack?: boolean;
   pendingStockPutAway?: boolean;
   putAwayLocation?: string;

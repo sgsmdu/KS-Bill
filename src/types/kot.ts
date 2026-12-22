@@ -30,6 +30,7 @@ export interface KotDishMaster {
   batchUnitsPerSlot: number; // batch_units_per_slot (e.g. 2 dosas / slot)
   printerName?: string; // Optional category/item-specific kitchen printer
   rawMaterialIds?: string[]; // Raw material stock item IDs linked to this dish
+  soldOut?: boolean; // Stop / Sold-Out toggle (blocks new selection; open KOTs remain intact)
 }
 
 export interface KotCooktopConfig {
@@ -284,6 +285,9 @@ export interface KotAuditEntry {
     | 'store_to_kitchen_transfer'
     | 'kot_parcel_sent'
     | 'staff_created'
+    | 'dish_updated'
+    | 'dish_deleted'
+    | 'dish_sold_out_toggled'
     | 'seat_opened'
     | 'seat_transferred'
     | 'seat_merged'

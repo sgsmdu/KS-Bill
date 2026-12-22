@@ -250,6 +250,12 @@ export function isProductBlockedFromBilling(product: Product | ManagedProduct): 
   blocked: boolean;
   reason?: string;
 } {
+  if (product.kotSoldOut) {
+    return {
+      blocked: true,
+      reason: `Cannot add "${product.shortName || product.name}": Stopped / Sold Out in Kitchen Dishes Master.`,
+    };
+  }
   if (product.pendingSalePrice || (product.sellable !== false && (!Number.isFinite(product.price) || product.price <= 0))) {
     return {
       blocked: true,

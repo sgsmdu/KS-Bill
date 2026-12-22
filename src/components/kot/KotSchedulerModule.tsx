@@ -20,7 +20,7 @@ import {
   UtensilsCrossed,
   X,
 } from 'lucide-react';
-import { CartItem, Product } from '../../types/billing';
+import { CartItem, CompletedBill, Product } from '../../types/billing';
 import { ManagedProduct } from '../../types/inventory';
 import {
   KotBatchSuggestion,
@@ -38,15 +38,17 @@ import {
   createKotLocalStaffAccount,
   createKotTicketFromOrder,
   createValidatedDishMaster,
+  deleteDishMasterWithCascade,
   deleteKotDishCategory,
   deleteKotLocalStaffAccount,
+  editDishMasterWithProductSync,
   findUnconfiguredMenuDishes,
   formatSortedPaperKot,
   getAllCooktopUsages,
   renameKotDishCategory,
   startKotBatch,
   syncCookCount,
-  updateDishMasterDetails,
+  toggleDishSoldOutWithSync,
   updateKotLocalStaffAccount,
   verifyTicketExpo,
 } from '../../utils/kotScheduler';
@@ -58,12 +60,14 @@ interface KotSchedulerModuleProps {
   bucket: KotBusinessBucket;
   currentCart?: CartItem[];
   catalogProducts?: ManagedProduct[];
+  invoices?: CompletedBill[];
   writable: boolean;
   readOnlyReason?: string;
   actorName: string;
   shopEmail?: string;
   recipeAndWastageEnabled?: boolean;
   onUpdateBucket: (next: KotBusinessBucket) => void;
+  onSyncCatalogProducts?: (nextProducts: ManagedProduct[]) => void;
   onBulkMarkMenuProducts?: (
     items: { productId: string; isMenuItem: boolean; category?: string; cookTimeSec?: number }[],
   ) => void;
@@ -88,12 +92,14 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
   bucket,
   currentCart = [],
   catalogProducts = [],
+  invoices = [],
   writable,
   readOnlyReason,
   actorName,
   shopEmail = '',
   recipeAndWastageEnabled = false,
   onUpdateBucket,
+  onSyncCatalogProducts,
   onBulkMarkMenuProducts,
   onKotCreatedForStock,
   onLaunchStaffTerminal,
@@ -157,6 +163,26 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
     () => bucket.cooktops[0]?.id ?? 'cooktop-tawa',
   );
   const [newDishBatchUnits, setNewDishBatchUnits] = useState('2');
+
+  // Inline Edit Dish state
+  const [editingDishId, setEditingDishId] = useState<string | null>(null);
+  const [editDishDraft, setEditDishDraft] = useState<{
+    name: string;
+    shortCode: string;
+    category: string;
+    station: string;
+    rate: string;
+    cookTimeSec: string;
+    batchUnitsPerSlot: string;
+  }>({
+    name: '',
+    shortCode: '',
+    category: 'Main',
+    station: 'Main',
+    rate: '60',
+    cookTimeSec: '120',
+    batchUnitsPerSlot: '2',
+  });
 
   // Master Setup: Table + Seat Capacity + Plate Colour + Table-Number Token
   const [newTableNumInput, setNewTableNumInput] = useState('');
@@ -1388,7 +1414,7 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
           {/* Dishes Master */}
           <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
             <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">
-              Dishes Master (Editable Categories, Cook Times &amp; Raw Materials)
+              Dishes Master (Edit, Cascade Delete, Stop / Sold-Out Toggle)
             </h2>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs border-collapse">
@@ -1400,64 +1426,306 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                     <th className="py-1.5 px-2 text-right">Rate (₹)</th>
                     <th className="py-1.5 px-2 text-right">Cook (s)</th>
                     <th className="py-1.5 px-2 text-right">Batch/Slot</th>
+                    <th className="py-1.5 pl-2 text-right">Actions / Stock Out</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {bucket.dishes.map((d) => (
-                    <tr key={d.id}>
-                      <td className="py-1.5 pr-2 font-semibold text-slate-900">
-                        {d.name} <span className="font-mono text-slate-400">({d.shortCode})</span>
-                        {d.rawMaterialIds && d.rawMaterialIds.length > 0 && (
-                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-teal-50 text-teal-800 text-[10px]">
-                            {d.rawMaterialIds.length} raw mat
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-1.5 px-2">
-                        <select
-                          aria-label={`Category for ${d.name}`}
-                          disabled={!writable}
-                          value={d.category}
-                          onChange={(e) =>
-                            onUpdateBucket(
-                              updateDishMasterDetails(bucket, d.id, {
-                                category: e.target.value as KotDishCategory,
-                              }),
-                            )
-                          }
-                          className="h-7 px-1.5 rounded border border-slate-200 bg-white text-xs"
-                        >
-                          {dishCategories.map((cat) => (
-                            <option key={cat} value={cat}>
-                              {cat}
-                            </option>
-                          ))}
-                        </select>
-                      </td>
-                      <td className="py-1.5 px-2">{d.station}</td>
-                      <td className="py-1.5 px-2 text-right font-mono">₹{d.rate ?? 60}</td>
-                      <td className="py-1.5 px-2 text-right font-mono">
-                        <input
-                          type="number"
-                          min={5}
-                          disabled={!writable}
-                          aria-label={`Cook time seconds for ${d.name}`}
-                          value={d.cookTimeSec}
-                          onChange={(e) =>
-                            onUpdateBucket(
-                              updateDishMasterDetails(bucket, d.id, {
-                                cookTimeSec: parseInt(e.target.value, 10) || d.cookTimeSec,
-                              }),
-                            )
-                          }
-                          className="w-14 h-6 px-1 text-right rounded border border-slate-200 font-mono"
-                        />
-                      </td>
-                      <td className="py-1.5 px-2 text-right font-mono font-bold">
-                        {d.batchUnitsPerSlot}
-                      </td>
-                    </tr>
-                  ))}
+                  {bucket.dishes.map((d) => {
+                    const isEditing = editingDishId === d.id;
+                    if (isEditing) {
+                      return (
+                        <tr key={d.id} className="bg-blue-50/40">
+                          <td className="py-1.5 pr-2">
+                            <div className="flex gap-1">
+                              <input
+                                type="text"
+                                value={editDishDraft.name}
+                                onChange={(e) =>
+                                  setEditDishDraft((p) => ({ ...p, name: e.target.value }))
+                                }
+                                placeholder="Dish Name"
+                                className="h-7 w-32 px-1.5 rounded border border-blue-400 bg-white text-xs font-semibold"
+                              />
+                              <input
+                                type="text"
+                                value={editDishDraft.shortCode}
+                                onChange={(e) =>
+                                  setEditDishDraft((p) => ({ ...p, shortCode: e.target.value }))
+                                }
+                                placeholder="Code"
+                                className="h-7 w-16 px-1.5 rounded border border-blue-400 bg-white font-mono text-xs uppercase"
+                              />
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-2">
+                            <select
+                              value={editDishDraft.category}
+                              onChange={(e) =>
+                                setEditDishDraft((p) => ({ ...p, category: e.target.value }))
+                              }
+                              className="h-7 px-1.5 rounded border border-slate-300 bg-white text-xs"
+                            >
+                              {dishCategories.map((cat) => (
+                                <option key={cat} value={cat}>
+                                  {cat}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                          <td className="py-1.5 px-2">
+                            <input
+                              type="text"
+                              value={editDishDraft.station}
+                              onChange={(e) =>
+                                setEditDishDraft((p) => ({ ...p, station: e.target.value }))
+                              }
+                              className="h-7 w-20 px-1.5 rounded border border-slate-300 bg-white text-xs"
+                            />
+                          </td>
+                          <td className="py-1.5 px-2 text-right">
+                            <input
+                              type="number"
+                              min={0}
+                              value={editDishDraft.rate}
+                              onChange={(e) =>
+                                setEditDishDraft((p) => ({ ...p, rate: e.target.value }))
+                              }
+                              className="h-7 w-16 px-1.5 rounded border border-slate-300 bg-white text-right font-mono text-xs"
+                            />
+                          </td>
+                          <td className="py-1.5 px-2 text-right">
+                            <input
+                              type="number"
+                              min={5}
+                              value={editDishDraft.cookTimeSec}
+                              onChange={(e) =>
+                                setEditDishDraft((p) => ({ ...p, cookTimeSec: e.target.value }))
+                              }
+                              className="h-7 w-14 px-1 rounded border border-slate-300 bg-white text-right font-mono text-xs"
+                            />
+                          </td>
+                          <td className="py-1.5 px-2 text-right">
+                            <input
+                              type="number"
+                              min={1}
+                              value={editDishDraft.batchUnitsPerSlot}
+                              onChange={(e) =>
+                                setEditDishDraft((p) => ({
+                                  ...p,
+                                  batchUnitsPerSlot: e.target.value,
+                                }))
+                              }
+                              className="h-7 w-12 px-1 rounded border border-slate-300 bg-white text-right font-mono text-xs"
+                            />
+                          </td>
+                          <td className="py-1.5 pl-2 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              data-testid={`kot-dish-save-${d.id}`}
+                              onClick={() => {
+                                const res = editDishMasterWithProductSync({
+                                  bucket,
+                                  products: catalogProducts,
+                                  dishId: d.id,
+                                  patch: {
+                                    name: editDishDraft.name,
+                                    shortCode: editDishDraft.shortCode,
+                                    category: editDishDraft.category as KotDishCategory,
+                                    station: editDishDraft.station.trim() || d.station,
+                                    rate: Math.max(0, parseFloat(editDishDraft.rate) || 0),
+                                    cookTimeSec: parseInt(editDishDraft.cookTimeSec, 10) || 120,
+                                    batchUnitsPerSlot: Math.max(
+                                      1,
+                                      parseInt(editDishDraft.batchUnitsPerSlot, 10) || 2,
+                                    ),
+                                  },
+                                  actorName,
+                                });
+                                if (!res.ok) {
+                                  setInlineWarning(res.error || 'Unable to save dish edits.');
+                                  return;
+                                }
+                                setInlineWarning(null);
+                                onUpdateBucket(res.bucket);
+                                onSyncCatalogProducts?.(res.products);
+                                setEditingDishId(null);
+                                onNotify?.(`Updated dish "${editDishDraft.name}"`);
+                              }}
+                              className="h-7 px-2 rounded bg-emerald-700 text-white text-[11px] font-bold mr-1 cursor-pointer"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingDishId(null)}
+                              className="h-7 px-2 rounded border border-slate-300 bg-white text-slate-600 text-[11px] font-semibold cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    }
+
+                    return (
+                      <tr key={d.id} className={d.soldOut ? 'bg-rose-50/50' : undefined}>
+                        <td className="py-1.5 pr-2 font-semibold text-slate-900">
+                          <span className={d.soldOut ? 'line-through text-slate-500' : ''}>
+                            {d.name}
+                          </span>{' '}
+                          <span className="font-mono text-slate-400">({d.shortCode})</span>
+                          {d.soldOut && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-extrabold uppercase">
+                              Sold Out
+                            </span>
+                          )}
+                          {d.rawMaterialIds && d.rawMaterialIds.length > 0 && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-teal-50 text-teal-800 text-[10px]">
+                              {d.rawMaterialIds.length} raw mat
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-1.5 px-2">
+                          <select
+                            aria-label={`Category for ${d.name}`}
+                            disabled={!writable}
+                            value={d.category}
+                            onChange={(e) => {
+                              const res = editDishMasterWithProductSync({
+                                bucket,
+                                products: catalogProducts,
+                                dishId: d.id,
+                                patch: { category: e.target.value as KotDishCategory },
+                                actorName,
+                              });
+                              if (res.ok) {
+                                onUpdateBucket(res.bucket);
+                                onSyncCatalogProducts?.(res.products);
+                              }
+                            }}
+                            className="h-7 px-1.5 rounded border border-slate-200 bg-white text-xs"
+                          >
+                            {dishCategories.map((cat) => (
+                              <option key={cat} value={cat}>
+                                {cat}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                        <td className="py-1.5 px-2">{d.station}</td>
+                        <td className="py-1.5 px-2 text-right font-mono">₹{d.rate ?? 60}</td>
+                        <td className="py-1.5 px-2 text-right font-mono">
+                          <input
+                            type="number"
+                            min={5}
+                            disabled={!writable}
+                            aria-label={`Cook time seconds for ${d.name}`}
+                            value={d.cookTimeSec}
+                            onChange={(e) => {
+                              const res = editDishMasterWithProductSync({
+                                bucket,
+                                products: catalogProducts,
+                                dishId: d.id,
+                                patch: {
+                                  cookTimeSec: parseInt(e.target.value, 10) || d.cookTimeSec,
+                                },
+                                actorName,
+                              });
+                              if (res.ok) {
+                                onUpdateBucket(res.bucket);
+                                onSyncCatalogProducts?.(res.products);
+                              }
+                            }}
+                            className="w-14 h-6 px-1 text-right rounded border border-slate-200 font-mono"
+                          />
+                        </td>
+                        <td className="py-1.5 px-2 text-right font-mono font-bold">
+                          {d.batchUnitsPerSlot}
+                        </td>
+                        <td className="py-1.5 pl-2 text-right whitespace-nowrap space-x-1">
+                          <button
+                            type="button"
+                            disabled={!writable}
+                            data-testid={`kot-dish-soldout-${d.id}`}
+                            onClick={() => {
+                              const nextSoldOut = !d.soldOut;
+                              const res = toggleDishSoldOutWithSync({
+                                bucket,
+                                products: catalogProducts,
+                                dishId: d.id,
+                                soldOut: nextSoldOut,
+                                actorName,
+                              });
+                              if (res.ok) {
+                                onUpdateBucket(res.bucket);
+                                onSyncCatalogProducts?.(res.products);
+                                onNotify?.(
+                                  nextSoldOut
+                                    ? `Stopped "${d.name}" (Sold Out) — open KOTs intact`
+                                    : `Resumed "${d.name}" for ordering & billing`,
+                                );
+                              }
+                            }}
+                            className={`h-6 px-2 rounded border text-[10.5px] font-bold cursor-pointer ${
+                              d.soldOut
+                                ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                                : 'border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100'
+                            }`}
+                          >
+                            {d.soldOut ? 'Resume' : 'Stop / Sold Out'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!writable}
+                            data-testid={`kot-dish-edit-${d.id}`}
+                            onClick={() => {
+                              setEditingDishId(d.id);
+                              setEditDishDraft({
+                                name: d.name,
+                                shortCode: d.shortCode,
+                                category: d.category,
+                                station: d.station,
+                                rate: String(d.rate ?? 60),
+                                cookTimeSec: String(d.cookTimeSec),
+                                batchUnitsPerSlot: String(d.batchUnitsPerSlot),
+                              });
+                            }}
+                            className="h-6 px-2 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[10.5px] font-semibold text-slate-700 cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!writable}
+                            data-testid={`kot-dish-delete-${d.id}`}
+                            onClick={() => {
+                              const res = deleteDishMasterWithCascade({
+                                bucket,
+                                products: catalogProducts,
+                                invoices,
+                                dishId: d.id,
+                                actorName,
+                              });
+                              if (!res.ok) {
+                                setInlineWarning(res.error || 'Delete failed.');
+                                return;
+                              }
+                              onUpdateBucket(res.bucket);
+                              onSyncCatalogProducts?.(res.products);
+                              onNotify?.(
+                                res.catalogAction === 'archived_for_history'
+                                  ? `Deleted "${d.name}" from Dishes Master & archived catalog product (historical bills safeguarded)`
+                                  : `Deleted "${d.name}" from Dishes Master & catalog`,
+                              );
+                            }}
+                            className="h-6 px-2 rounded border border-rose-200 bg-white hover:bg-rose-50 text-[10.5px] font-bold text-rose-700 cursor-pointer"
+                          >
+                            Delete
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

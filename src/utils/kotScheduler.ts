@@ -232,6 +232,9 @@ export function createKotTicketFromOrder(
   for (const line of validLines) {
     const dish = bucket.dishes.find((d) => d.id === line.dishId);
     if (!dish) continue;
+    if (dish.soldOut) {
+      throw new Error(`"${dish.name}" is Stopped / Sold Out and cannot be ordered right now.`);
+    }
     const resolvedPrinter =
       dish.printerName ||
       stationPrinters[dish.category] ||
@@ -1340,6 +1343,7 @@ export function getEffectiveDishesWithRates(
       productId: dish.productId ?? matchedProd?.id,
       rate: dish.rate ?? matchedProd?.price ?? 60,
       taxRate: dish.taxRate ?? matchedProd?.taxRate ?? 5,
+      soldOut: Boolean(dish.soldOut || matchedProd?.kotSoldOut),
     };
   });
 }
@@ -2949,13 +2953,16 @@ export function updateDishMasterDetails(
     Pick<
       KotDishMaster,
       | 'name'
+      | 'shortCode'
       | 'category'
       | 'cookTimeSec'
       | 'prepBufferSec'
       | 'station'
       | 'rate'
+      | 'taxRate'
       | 'batchUnitsPerSlot'
       | 'rawMaterialIds'
+      | 'soldOut'
     >
   >,
 ): KotBusinessBucket {
@@ -2967,6 +2974,10 @@ export function updateDishMasterDetails(
             ...d,
             ...patch,
             name: patch.name !== undefined ? patch.name.trim() || d.name : d.name,
+            shortCode:
+              patch.shortCode !== undefined
+                ? patch.shortCode.trim().toUpperCase() || d.shortCode
+                : d.shortCode,
             cookTimeSec:
               patch.cookTimeSec !== undefined
                 ? Math.max(5, Math.round(Number(patch.cookTimeSec) || d.cookTimeSec))
@@ -2974,6 +2985,265 @@ export function updateDishMasterDetails(
           }
         : d,
     ),
+  };
+}
+
+function findLinkedCatalogProduct(
+  dish: KotDishMaster,
+  products: ManagedProduct[],
+  businessId: string,
+): ManagedProduct | undefined {
+  return products.find(
+    (p) =>
+      (!p.businessId || p.businessId === businessId) &&
+      ((dish.productId && p.id === dish.productId) ||
+        p.shortcutCode.toLowerCase() === dish.shortCode.toLowerCase() ||
+        p.name.toLowerCase() === dish.name.toLowerCase() ||
+        p.shortName.toLowerCase() === dish.name.toLowerCase()),
+  );
+}
+
+/**
+ * Edits a KOT dish master and cascades name/code/rate/category/cook-time/soldOut
+ * updates cleanly back to its linked main catalog product.
+ */
+export function editDishMasterWithProductSync(params: {
+  bucket: KotBusinessBucket;
+  products: ManagedProduct[];
+  dishId: string;
+  patch: Partial<
+    Pick<
+      KotDishMaster,
+      | 'name'
+      | 'shortCode'
+      | 'category'
+      | 'cookTimeSec'
+      | 'prepBufferSec'
+      | 'station'
+      | 'rate'
+      | 'taxRate'
+      | 'batchUnitsPerSlot'
+      | 'rawMaterialIds'
+      | 'soldOut'
+    >
+  >;
+  actorName: string;
+  nowIso?: string;
+}): {
+  ok: boolean;
+  error?: string;
+  bucket: KotBusinessBucket;
+  products: ManagedProduct[];
+} {
+  const { bucket, products, dishId, patch, actorName } = params;
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const target = bucket.dishes.find((d) => d.id === dishId);
+  if (!target) {
+    return { ok: false, error: 'Dish not found.', bucket, products };
+  }
+  if (patch.name !== undefined && !patch.name.trim()) {
+    return { ok: false, error: 'Dish name is required.', bucket, products };
+  }
+  if (
+    patch.cookTimeSec !== undefined &&
+    (!Number.isFinite(Number(patch.cookTimeSec)) || Number(patch.cookTimeSec) <= 0)
+  ) {
+    return { ok: false, error: 'Cook time must be greater than 0 seconds.', bucket, products };
+  }
+
+  const nextBucketBase = updateDishMasterDetails(bucket, dishId, patch);
+  const updatedDish = nextBucketBase.dishes.find((d) => d.id === dishId) ?? target;
+  const linkedProd = findLinkedCatalogProduct(target, products, bucket.businessId);
+
+  const nextProducts = linkedProd
+    ? products.map((p) =>
+        p.id === linkedProd.id
+          ? {
+              ...p,
+              name: patch.name !== undefined ? updatedDish.name : p.name,
+              shortName:
+                patch.name !== undefined
+                  ? updatedDish.name.length > 20
+                    ? `${updatedDish.name.slice(0, 18)}…`
+                    : updatedDish.name
+                  : p.shortName,
+              shortcutCode:
+                patch.shortCode !== undefined ? updatedDish.shortCode : p.shortcutCode,
+              price: patch.rate !== undefined ? Math.max(0, updatedDish.rate ?? p.price) : p.price,
+              taxRate:
+                patch.taxRate !== undefined ? Math.max(0, updatedDish.taxRate ?? p.taxRate) : p.taxRate,
+              isMenuItem: true,
+              kotCategory: updatedDish.category,
+              kotCookTimeSec: updatedDish.cookTimeSec,
+              kotSoldOut: updatedDish.soldOut,
+              notKotMenuItem: false,
+            }
+          : p,
+      )
+    : products;
+
+  return {
+    ok: true,
+    products: nextProducts,
+    bucket: {
+      ...nextBucketBase,
+      auditLogs: [
+        {
+          id: generateUuid(),
+          timestamp: nowIso,
+          actor: actorName,
+          action: 'dish_updated',
+          detail: `Updated dish "${updatedDish.name}" (${updatedDish.category}, ${updatedDish.cookTimeSec}s)`,
+        },
+        ...nextBucketBase.auditLogs.slice(0, 199),
+      ],
+    },
+  };
+}
+
+/**
+ * Stop / Sold-Out toggle: blocks NEW selections in Table Servant & Cashier Billing
+ * while keeping all already-open KOTs, seat sessions, and Hold-Line bills completely intact.
+ */
+export function toggleDishSoldOutWithSync(params: {
+  bucket: KotBusinessBucket;
+  products: ManagedProduct[];
+  dishId: string;
+  soldOut: boolean;
+  actorName: string;
+  nowIso?: string;
+}): {
+  ok: boolean;
+  error?: string;
+  bucket: KotBusinessBucket;
+  products: ManagedProduct[];
+} {
+  const { bucket, products, dishId, soldOut, actorName } = params;
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const target = bucket.dishes.find((d) => d.id === dishId);
+  if (!target) {
+    return { ok: false, error: 'Dish not found.', bucket, products };
+  }
+
+  const nextDishes = bucket.dishes.map((d) =>
+    d.id === dishId ? { ...d, soldOut } : d,
+  );
+  const linkedProd = findLinkedCatalogProduct(target, products, bucket.businessId);
+  const nextProducts = linkedProd
+    ? products.map((p) =>
+        p.id === linkedProd.id ? { ...p, kotSoldOut: soldOut } : p,
+      )
+    : products;
+
+  return {
+    ok: true,
+    products: nextProducts,
+    bucket: {
+      ...bucket,
+      dishes: nextDishes,
+      auditLogs: [
+        {
+          id: generateUuid(),
+          timestamp: nowIso,
+          actor: actorName,
+          action: 'dish_sold_out_toggled',
+          detail: `${soldOut ? 'Stopped (Sold Out)' : 'Resumed (Available)'} "${target.name}" — open KOTs preserved`,
+        },
+        ...bucket.auditLogs.slice(0, 199),
+      ],
+    },
+  };
+}
+
+/**
+ * Deletes a Dish from Dishes Master and cascades to the main product catalog:
+ * - If referenced by historical bills (`invoices`), safeguards integrity by archiving (`status: 'inactive'`, `sellable: false`, `isMenuItem: false`) instead of hard-deleting.
+ * - If unreferenced in any historical bill, deletes from `products` catalog cleanly.
+ * - Already-open KOT tickets, running batches, and Hold-Line sessions remain intact.
+ */
+export function deleteDishMasterWithCascade(params: {
+  bucket: KotBusinessBucket;
+  products: ManagedProduct[];
+  invoices: CompletedBill[];
+  dishId: string;
+  actorName: string;
+  nowIso?: string;
+}): {
+  ok: boolean;
+  error?: string;
+  catalogAction: 'deleted' | 'archived_for_history' | 'none';
+  bucket: KotBusinessBucket;
+  products: ManagedProduct[];
+} {
+  const { bucket, products, invoices, dishId, actorName } = params;
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const target = bucket.dishes.find((d) => d.id === dishId);
+  if (!target) {
+    return { ok: false, error: 'Dish not found.', catalogAction: 'none', bucket, products };
+  }
+
+  const nextDishes = bucket.dishes.filter((d) => d.id !== dishId);
+  const linkedProd = findLinkedCatalogProduct(target, products, bucket.businessId);
+
+  let catalogAction: 'deleted' | 'archived_for_history' | 'none' = 'none';
+  let nextProducts = products;
+
+  if (linkedProd) {
+    const referencedInHistory = invoices.some((bill) => {
+      if (bill.businessId && bill.businessId !== bucket.businessId) return false;
+      return bill.items.some(
+        (line) =>
+          line.productId === linkedProd.id ||
+          (target.shortCode && line.shortcutCode.toLowerCase() === target.shortCode.toLowerCase()),
+      );
+    });
+
+    if (referencedInHistory) {
+      catalogAction = 'archived_for_history';
+      nextProducts = products.map((p) =>
+        p.id === linkedProd.id
+          ? {
+              ...p,
+              status: 'inactive',
+              sellable: false,
+              isMenuItem: false,
+              kotCategory: undefined,
+              kotCookTimeSec: undefined,
+              kotSoldOut: undefined,
+              notKotMenuItem: true,
+              updatedAt: nowIso.slice(0, 10),
+            }
+          : p,
+      );
+    } else {
+      catalogAction = 'deleted';
+      nextProducts = products.filter((p) => p.id !== linkedProd.id);
+    }
+  }
+
+  return {
+    ok: true,
+    catalogAction,
+    products: nextProducts,
+    bucket: {
+      ...bucket,
+      dishes: nextDishes,
+      auditLogs: [
+        {
+          id: generateUuid(),
+          timestamp: nowIso,
+          actor: actorName,
+          action: 'dish_deleted',
+          detail:
+            catalogAction === 'archived_for_history'
+              ? `Deleted KOT dish "${target.name}" & archived catalog product (historical bills safeguarded)`
+              : catalogAction === 'deleted'
+                ? `Deleted KOT dish "${target.name}" & removed unreferenced catalog product`
+                : `Deleted KOT dish "${target.name}" from Dishes Master`,
+        },
+        ...bucket.auditLogs.slice(0, 199),
+      ],
+    },
   };
 }
 

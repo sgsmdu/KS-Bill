@@ -8,6 +8,7 @@ import {
   saveKotBucket,
 } from '../services/kotStore';
 import { MemoryStorage } from '../repositories/localBillingRepository';
+import { CompletedBill } from '../types/billing';
 import { ManagedProduct } from '../types/inventory';
 import { KotBusinessBucket } from '../types/kot';
 import { AddonId } from '../types/platform';
@@ -26,7 +27,9 @@ import {
   createKotTicketFromOrder,
   createValidatedDishMaster,
   deductStockForKotLines,
+  deleteDishMasterWithCascade,
   deleteKotDishCategory,
+  editDishMasterWithProductSync,
   findUnconfiguredMenuDishes,
   formatSortedPaperKot,
   getCooktopSlotUsage,
@@ -47,6 +50,7 @@ import {
   skipSchedulerSuggestion,
   startKotBatch,
   syncCookCount,
+  toggleDishSoldOutWithSync,
   transferSeatOrders,
   transferStoreRoomToKitchenStock,
   triggerShortcutStartByNumber,
@@ -56,6 +60,7 @@ import {
   voidKotTicketOrItem,
 } from './kotScheduler';
 import { mapKeyboardEventToKotAction, pollGamepadActions } from './kotInputAdapter';
+import { isProductBlockedFromBilling } from './purchaseBillLogic';
 import { canAccessShopView, getVisibleShopNavIds, isKotSchedulerAllowed } from './shopGating';
 
 /** Test-only fixture seeding dishes explicitly (production stores start with ZERO default dishes). */
@@ -1380,4 +1385,223 @@ test('No dummy/demo kitchen dishes auto-created on KOT enable; existing products
   });
   assert.equal(unmarked.ok, true);
   assert.equal(unmarked.bucket.dishes.length, 0);
+});
+
+test('Dishes Master: Edit syncs to product, Stop/Sold-Out blocks Servant & Cashier while keeping open KOTs/Hold intact, Delete cascades with historical-bill safeguard', () => {
+  const prodDosa: ManagedProduct = {
+    id: 'prod-masala-dosa',
+    businessId: 'biz_hotel_gst',
+    plu: '201',
+    shortcutCode: 'MDOSA',
+    sku: 'MD-1',
+    barcode: '',
+    name: 'Masala Dosa',
+    shortName: 'Masala Dosa',
+    tamilName: 'மசாலா தோசை',
+    categoryId: 'main',
+    price: 80,
+    taxRate: 5,
+    unit: 'Plate',
+    stock: 20,
+    minStock: 2,
+    purchasePrice: 30,
+    brand: 'Kitchen',
+    rackNumber: 'K1',
+    marginType: 'percent',
+    marginValue: 50,
+    gstMode: 'exclusive',
+    description: 'Crispy dosa',
+    status: 'active',
+    createdAt: '2026-12-22',
+    updatedAt: '2026-12-22',
+    trackStock: false,
+    sellable: true,
+    sellMode: 'direct',
+    isMenuItem: true,
+    kotCategory: 'Main',
+    kotCookTimeSec: 120,
+  };
+
+  const prodVada: ManagedProduct = {
+    ...prodDosa,
+    id: 'prod-vada',
+    plu: '202',
+    shortcutCode: 'VADA',
+    sku: 'VD-1',
+    name: 'Medu Vada',
+    shortName: 'Medu Vada',
+    tamilName: 'மெது வடை',
+    price: 30,
+    kotCategory: 'Starters',
+    kotCookTimeSec: 90,
+  };
+
+  let bucket = createDefaultKotBucket('biz_hotel_gst');
+  bucket = upsertKotDishFromProduct(bucket, prodDosa).bucket;
+  bucket = upsertKotDishFromProduct(bucket, prodVada).bucket;
+  let products = [prodDosa, prodVada];
+
+  const dosaDishId = bucket.dishes.find((d) => d.productId === 'prod-masala-dosa')!.id;
+  const vadaDishId = bucket.dishes.find((d) => d.productId === 'prod-vada')!.id;
+
+  // 1. EDIT: Rename + change price + cook time + category -> syncs cleanly to product catalog
+  const editRes = editDishMasterWithProductSync({
+    bucket,
+    products,
+    dishId: dosaDishId,
+    patch: {
+      name: 'Ghee Masala Roast',
+      shortCode: 'GMASALA',
+      rate: 110,
+      cookTimeSec: 160,
+      category: 'Starters',
+    },
+    actorName: 'Admin',
+  });
+  assert.equal(editRes.ok, true);
+  bucket = editRes.bucket;
+  products = editRes.products;
+  const updatedProd = products.find((p) => p.id === 'prod-masala-dosa')!;
+  assert.equal(updatedProd.name, 'Ghee Masala Roast');
+  assert.equal(updatedProd.shortcutCode, 'GMASALA');
+  assert.equal(updatedProd.price, 110);
+  assert.equal(updatedProd.kotCookTimeSec, 160);
+  assert.equal(updatedProd.kotCategory, 'Starters');
+
+  // Place an OPEN KOT order BEFORE toggling Stop / Sold Out
+  const openOrderRes = sendSeatOrderToKitchen(bucket, {
+    tableNumber: 'T1',
+    seatNumber: 1,
+    lines: [{ dishId: dosaDishId, qty: 2 }],
+    actorName: 'Servant 1',
+  });
+  assert.equal(openOrderRes.ok, true);
+  bucket = openOrderRes.bucket;
+
+  // 2. STOP / SOLD OUT: blocks NEW Servant & Cashier selections, keeps open KOT & Hold-Line intact
+  const stopRes = toggleDishSoldOutWithSync({
+    bucket,
+    products,
+    dishId: dosaDishId,
+    soldOut: true,
+    actorName: 'Admin',
+  });
+  assert.equal(stopRes.ok, true);
+  bucket = stopRes.bucket;
+  products = stopRes.products;
+  assert.equal(bucket.dishes.find((d) => d.id === dosaDishId)?.soldOut, true);
+  assert.equal(products.find((p) => p.id === 'prod-masala-dosa')?.kotSoldOut, true);
+
+  // Cashier Billing selection is blocked
+  const cashierBlock = isProductBlockedFromBilling(products.find((p) => p.id === 'prod-masala-dosa')!);
+  assert.equal(cashierBlock.blocked, true);
+  assert.match(cashierBlock.reason ?? '', /Sold Out/i);
+
+  // New Table Servant selection is blocked
+  const servantBlocked = sendSeatOrderToKitchen(bucket, {
+    tableNumber: 'T2',
+    seatNumber: 1,
+    lines: [{ dishId: dosaDishId, qty: 1 }],
+    actorName: 'Servant 1',
+  });
+  assert.equal(servantBlocked.ok, false);
+  assert.match(servantBlocked.error ?? '', /Sold Out/i);
+
+  // Existing OPEN KOT ticket & seat close to Cashier Hold Line remain completely intact!
+  assert.equal(bucket.tickets.length, 1);
+  const closeOpenSeat = closeTableSeatToCashierHold(bucket, {
+    tableNumber: 'T1',
+    seatNumber: 1,
+    actorName: 'Servant 1',
+  });
+  assert.equal(closeOpenSeat.ok, true);
+  assert.equal(closeOpenSeat.heldBill?.items[0].qty, 2);
+
+  // Resuming availability re-allows Cashier Billing & Table Servant
+  const resumeRes = toggleDishSoldOutWithSync({
+    bucket,
+    products,
+    dishId: dosaDishId,
+    soldOut: false,
+    actorName: 'Admin',
+  });
+  assert.equal(isProductBlockedFromBilling(resumeRes.products.find((p) => p.id === 'prod-masala-dosa')!).blocked, false);
+
+  // 3. DELETE WITH CASCADE & HISTORICAL-BILL SAFEGUARD:
+  const historicalBill: CompletedBill = {
+    id: 'inv-hist-1',
+    businessId: 'biz_hotel_gst',
+    invoiceNumber: 'INV-1001',
+    createdAt: '2026-12-21T12:00:00.000Z',
+    customer: { id: 'c1', name: 'Walk-in', phone: '', type: 'Retail' },
+    items: [
+      {
+        productId: 'prod-masala-dosa',
+        plu: '201',
+        shortcutCode: 'GMASALA',
+        sku: 'MD-1',
+        barcode: '',
+        name: 'Ghee Masala Roast',
+        shortName: 'Ghee Masala Roast',
+        categoryId: 'main',
+        qty: 1,
+        rate: 110,
+        unit: 'Plate',
+        taxRate: 5,
+        discountPercent: 0,
+      },
+    ],
+    summary: {
+      itemCount: 1,
+      totalQty: 1,
+      subtotal: 110,
+      lineDiscountTotal: 0,
+      billDiscountAmount: 0,
+      taxableTotal: 110,
+      taxTotal: 5.5,
+      rawGrandTotal: 115.5,
+      roundOff: 0,
+      grandTotal: 115.5,
+    },
+    billDiscount: { type: 'percent', value: 0 },
+    taxEnabled: true,
+    paymentMethod: 'Cash',
+    amountTendered: 120,
+    changeDue: 4.5,
+    note: '',
+    modeUsed: 'touch',
+    status: 'Confirmed',
+  };
+
+  // Case A: Dish WITH historical bills -> removed from Dishes Master, catalog product archived (`inactive`) so old bills remain intact!
+  const delWithHistory = deleteDishMasterWithCascade({
+    bucket,
+    products,
+    invoices: [historicalBill],
+    dishId: dosaDishId,
+    actorName: 'Admin',
+  });
+  assert.equal(delWithHistory.ok, true);
+  assert.equal(delWithHistory.catalogAction, 'archived_for_history');
+  assert.equal(delWithHistory.bucket.dishes.some((d) => d.id === dosaDishId), false);
+  const archivedProd = delWithHistory.products.find((p) => p.id === 'prod-masala-dosa')!;
+  assert.ok(archivedProd, 'Historical product record must stay preserved as inactive');
+  assert.equal(archivedProd.status, 'inactive');
+  assert.equal(archivedProd.sellable, false);
+  assert.equal(archivedProd.isMenuItem, false);
+  // Open KOT ticket created earlier remains intact!
+  assert.equal(delWithHistory.bucket.tickets.length, 1);
+
+  // Case B: Dish WITHOUT any historical bills -> removed from BOTH Dishes Master AND product catalog!
+  const delClean = deleteDishMasterWithCascade({
+    bucket: delWithHistory.bucket,
+    products: delWithHistory.products,
+    invoices: [historicalBill],
+    dishId: vadaDishId,
+    actorName: 'Admin',
+  });
+  assert.equal(delClean.ok, true);
+  assert.equal(delClean.catalogAction, 'deleted');
+  assert.equal(delClean.bucket.dishes.some((d) => d.id === vadaDishId), false);
+  assert.equal(delClean.products.some((p) => p.id === 'prod-vada'), false);
 });

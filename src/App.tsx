@@ -1046,12 +1046,13 @@ export default function App() {
       const managed = managedProducts.find((p) => p.id === product.id);
       const check = isProductBlockedFromBilling(managed ?? product);
       if (check.blocked) {
+        playWarningTone(Boolean(activeBusinessConfig.device.soundFeedback));
         showToast(check.reason || 'Sale price pending setup in Inventory → Pending Items.');
         return;
       }
       setCart((prev) => addProductToCart(prev, product, qty, rateOverride));
     },
-    [managedProducts, showToast],
+    [activeBusinessConfig.device.soundFeedback, managedProducts, showToast],
   );
 
   // Touch Billing exact select/add rule (first tap adds qty 1; re-tap selects without incrementing)
@@ -1060,6 +1061,7 @@ export default function App() {
       const managed = managedProducts.find((p) => p.id === product.id);
       const check = isProductBlockedFromBilling(managed ?? product);
       if (check.blocked) {
+        playWarningTone(Boolean(activeBusinessConfig.device.soundFeedback));
         showToast(check.reason || 'Sale price pending setup in Inventory → Pending Items.');
         return {
           selectedProductId: product.id,
@@ -1075,7 +1077,7 @@ export default function App() {
         currentQty: result.currentQty,
       };
     },
-    [cart, managedProducts, showToast],
+    [activeBusinessConfig.device.soundFeedback, cart, managedProducts, showToast],
   );
 
   const handleUpdateQty = useCallback((productId: string, qty: number, rate?: number) => {
@@ -2514,6 +2516,17 @@ export default function App() {
       showToast('Business categories updated');
     },
     [activeBusinessId, showToast],
+  );
+
+  const handleSyncCatalogProductsFromKot = useCallback(
+    (nextProducts: ManagedProduct[]) => {
+      ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+        tx.saveItems(nextProducts);
+        return nextProducts;
+      });
+      setManagedProducts(nextProducts);
+    },
+    [activeBusinessId],
   );
 
   const handleBulkMarkMenuProducts = useCallback(
@@ -4024,12 +4037,14 @@ export default function App() {
               bucket={kotBucket}
               currentCart={cart}
               catalogProducts={managedProducts}
+              invoices={recentBills}
               writable={isStoreAddOnWritable(activeStore, 'kot_scheduler').writable}
               readOnlyReason={isStoreAddOnWritable(activeStore, 'kot_scheduler').reason}
               actorName={actorName}
               shopEmail={authSession.email}
               recipeAndWastageEnabled={isRecipeAndWastageEnabled(effectiveFeatureFlags)}
               onUpdateBucket={handleUpdateKotBucket}
+              onSyncCatalogProducts={handleSyncCatalogProductsFromKot}
               onBulkMarkMenuProducts={handleBulkMarkMenuProducts}
               onKotCreatedForStock={handleDeductStockOnKot}
               onLaunchStaffTerminal={handleLaunchStaffTerminal}
