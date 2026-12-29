@@ -20,7 +20,6 @@ import {
   ShopWorkspaceView,
   getVisibleShopNavIds,
 } from '../utils/shopGating';
-import { useOnlineStatus } from '../hooks/useOnlineStatus';
 
 export type WorkspaceView = ShopWorkspaceView;
 
@@ -130,7 +129,6 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
   pendingItemsCount = 0,
   children,
 }) => {
-  const isOnline = useOnlineStatus();
   const visibleIds = getVisibleShopNavIds(platformRole, enabledAddons);
   const navItems = ALL_NAV_ITEMS.filter((item) => visibleIds.includes(item.id));
 
@@ -160,17 +158,10 @@ export const WorkspaceShell: React.FC<WorkspaceShellProps> = ({
 
             <div className="hidden sm:flex items-center gap-2 shrink-0">
               <div
-                className="relative w-7 h-7 rounded-lg bg-slate-900 text-white flex items-center justify-center font-bold text-xs tracking-tight shrink-0"
-                title={isOnline ? 'Online' : 'Offline'}
+                className="w-7 h-7 rounded-lg bg-slate-900 text-white flex items-center justify-center font-bold text-xs tracking-tight shrink-0"
+                aria-hidden="true"
               >
-                <span aria-hidden="true">KS</span>
-                <span
-                  data-testid="workspace-online-dot"
-                  aria-label={isOnline ? 'Online' : 'Offline'}
-                  className={`absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full border-2 border-white ${
-                    isOnline ? 'bg-emerald-500' : 'bg-rose-500'
-                  }`}
-                />
+                KS
               </div>
               <span className="font-bold text-sm sm:text-base tracking-tight text-slate-900 whitespace-nowrap">
                 KS Billing

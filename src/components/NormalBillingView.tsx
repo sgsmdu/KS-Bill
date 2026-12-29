@@ -250,14 +250,14 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
   return (
     <div
       data-testid="normal-billing-view"
-      className="h-full min-h-0 flex flex-col gap-1.5 sm:gap-2 overflow-hidden"
+      className="h-full min-h-0 flex flex-col gap-2 overflow-hidden"
     >
       {/* Fast Keyboard-First Entry Bar */}
       <div
         ref={containerRef}
-        className="shrink-0 bg-white border border-slate-200 rounded-xl p-2 sm:p-3 space-y-1.5 sm:space-y-2"
+        className="shrink-0 bg-white border border-slate-200 rounded-xl p-2.5 sm:p-3.5 space-y-2"
       >
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-1.5 sm:gap-2.5">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2.5">
           {/* Search Input */}
           <div className="relative flex-1">
             <div className="flex items-center justify-between gap-2 mb-1">
@@ -311,7 +311,7 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
                 onKeyDown={handleSearchKeyDown}
                 placeholder='Type shortcut #, name (English/தமிழ்), barcode, or "3*dell"...'
                 autoComplete="off"
-                className="w-full h-9 sm:h-10 pl-9 pr-8 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15 focus:outline-none"
+                className="w-full h-10 pl-9 pr-8 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15 focus:outline-none"
               />
               {flow.query && (
                 <button
@@ -341,7 +341,7 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
                 role="listbox"
                 aria-label="Matching products"
                 data-testid="normal-search-results"
-                className="absolute left-0 right-0 top-full mt-1 z-20 bg-white border border-slate-200 rounded-xl shadow-lg overflow-hidden max-h-52 sm:max-h-80 overflow-y-auto ks-scroll-y"
+                className="absolute left-0 right-0 top-full mt-1.5 z-20 bg-white border border-slate-200 rounded-xl shadow-lg overflow-hidden max-h-80 overflow-y-auto ks-scroll-y"
               >
                 {rankedMatches.length === 0 ? (
                   <div className="px-4 py-4 text-center text-xs text-slate-500">
@@ -460,7 +460,7 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
                 onKeyDown={handleQtyKeyDown}
                 placeholder="1"
                 autoComplete="off"
-                className={`w-full h-9 sm:h-10 px-2.5 rounded-lg border bg-white font-mono tabular-nums text-sm text-center text-slate-900 focus:outline-none ${
+                className={`w-full h-10 px-2.5 rounded-lg border bg-white font-mono tabular-nums text-sm text-center text-slate-900 focus:outline-none ${
                   flow.selectedProduct
                     ? 'border-blue-600 ring-2 ring-blue-600/15 font-bold'
                     : 'border-slate-300'
@@ -480,7 +480,7 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
                 }
               }}
               disabled={!flow.selectedProduct && rankedMatches.length === 0}
-              className="h-9 sm:h-10 px-3 sm:px-4 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              className="h-10 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
               <CornerDownLeft className="w-3.5 h-3.5" aria-hidden="true" />
               <span>{flow.selectedProduct ? 'Confirm (Enter)' : 'Select'}</span>
@@ -583,8 +583,8 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
           </div>
         )}
 
-        {/* Fast-moving item Quick Add chips (single compact scrolling row on mobile) */}
-        <div className="pt-1.5 border-t border-slate-100 flex items-center flex-nowrap sm:flex-wrap gap-1.5 overflow-x-auto ks-scroll-x">
+        {/* Fast-moving item Quick Add chips (never auto-opens dropdown) */}
+        <div className="pt-2 border-t border-slate-100 flex items-center flex-wrap gap-1.5">
           <span className="text-[11px] font-medium text-slate-400 whitespace-nowrap mr-0.5">
             Quick Add:
           </span>

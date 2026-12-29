@@ -11,13 +11,12 @@ import {
   Minus,
   Plus,
   RotateCcw,
-  Search,
   Send,
   Trash2,
   UtensilsCrossed,
   X,
 } from 'lucide-react';
-import { CartItem, Category, HeldBill, Product, QuantityInputMode } from '../../types/billing';
+import { HeldBill, Product } from '../../types/billing';
 import {
   KotBusinessBucket,
   KotDishMaster,
@@ -25,13 +24,7 @@ import {
   KotOrderType,
   KotTicket,
 } from '../../types/kot';
-import { computeKeypadQuantity, formatCompactPrice, formatCurrency } from '../../utils/billing';
-import {
-  filterServantDishesTwoRow,
-  resolveServantFoodTypeCategories,
-} from '../../utils/touchKeyboardRouting';
-import { TouchQuantityKeypad } from '../TouchQuantityKeypad';
-import { playTapCue } from '../../utils/soundCues';
+import { formatCurrency } from '../../utils/billing';
 import {
   closeTableAllSeatsToCashierHold,
   closeTableSeatToCashierHold,
@@ -51,8 +44,6 @@ interface TableServantViewProps {
   bucket: KotBusinessBucket;
   account: KotLocalStaffAccount;
   catalogProducts?: Product[];
-  billingCategories?: Category[];
-  soundEnabled?: boolean;
   writable: boolean;
   readOnlyReason?: string;
   onUpdateBucket: (next: KotBusinessBucket) => void;
@@ -77,8 +68,6 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
   bucket,
   account,
   catalogProducts = [],
-  billingCategories = [],
-  soundEnabled = true,
   writable,
   readOnlyReason,
   onUpdateBucket,
@@ -98,14 +87,6 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
   const [selectedSeatNum, setSelectedSeatNum] = useState<number>(1);
   const [orderType, setOrderType] = useState<KotOrderType>('dine_in');
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
-  const [selectedFoodCategoryId, setSelectedFoodCategoryId] = useState<string>('all');
-  const [servantSearch, setServantSearch] = useState<string>('');
-  const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
-  const [selectedDishId, setSelectedDishId] = useState<string | null>(null);
-  const [qtyMode, setQtyMode] = useState<QuantityInputMode>('DIRECT');
-  const [baseQty, setBaseQty] = useState<number>(0);
-  const [digitBuffer, setDigitBuffer] = useState<string>('');
-
   const availableCategories = useMemo(
     () => [
       'All',
@@ -115,18 +96,6 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
     ],
     [bucket.dishCategories],
   );
-  const foodTypeCategories = useMemo(
-    () => resolveServantFoodTypeCategories(billingCategories),
-    [billingCategories],
-  );
-  useEffect(() => {
-    if (
-      selectedFoodCategoryId !== 'all' &&
-      !foodTypeCategories.some((c) => c.id === selectedFoodCategoryId)
-    ) {
-      setSelectedFoodCategoryId('all');
-    }
-  }, [foodTypeCategories, selectedFoodCategoryId]);
   const [customerNotes, setCustomerNotes] = useState<string>('');
   const [draftLines, setDraftLines] = useState<DraftOrderLine[]>([]);
   const [statusAlert, setStatusAlert] = useState<string | null>(null);
@@ -193,91 +162,13 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
     [activeSeatSession?.openedAt, nowMs],
   );
 
-  const filteredEntries = useMemo(
-    () =>
-      filterServantDishesTwoRow({
-        dishes,
-        catalogProducts,
-        billingCategories,
-        selectedCookingCategory: selectedCategory,
-        selectedFoodCategoryId,
-        searchQuery: servantSearch,
-      }),
-    [
-      dishes,
-      catalogProducts,
-      billingCategories,
-      selectedCategory,
-      selectedFoodCategoryId,
-      servantSearch,
-    ],
-  );
-
   const filteredDishes = useMemo(
-    () => filteredEntries.map((e) => e.dish),
-    [filteredEntries],
+    () =>
+      selectedCategory === 'All'
+        ? dishes
+        : dishes.filter((d) => d.category === selectedCategory),
+    [dishes, selectedCategory],
   );
-
-  const selectedCartProxy: CartItem | null = useMemo(() => {
-    if (!selectedDishId) return null;
-    const line = draftLines.find((l) => l.dishId === selectedDishId);
-    const dish = dishes.find((d) => d.id === selectedDishId);
-    if (!line || !dish) return null;
-    return {
-      productId: dish.id,
-      plu: dish.shortCode,
-      sku: dish.shortCode,
-      shortcutCode: dish.shortCode,
-      barcode: '',
-      categoryId: '',
-      name: dish.name,
-      shortName: dish.name,
-      tamilName: '',
-      unit: 'Portion',
-      rate: dish.rate ?? 0,
-      originalPrice: dish.rate ?? 0,
-      discountPercent: 0,
-      taxRate: dish.taxRate ?? 0,
-      qty: line.qty,
-    };
-  }, [dishes, draftLines, selectedDishId]);
-
-  const previewKeypadQty = useMemo(() => {
-    if (!selectedCartProxy) return 0;
-    return computeKeypadQuantity(baseQty, qtyMode, digitBuffer);
-  }, [selectedCartProxy, baseQty, qtyMode, digitBuffer]);
-
-  const setDraftDishQty = (dishId: string, nextQty: number) => {
-    setDraftLines((prev) => {
-      if (nextQty <= 0) {
-        return prev.filter((l) => l.dishId !== dishId);
-      }
-      const exists = prev.some((l) => l.dishId === dishId);
-      if (!exists) {
-        return [...prev, { dishId, qty: nextQty, note: '', modifiers: [] }];
-      }
-      return prev.map((l) => (l.dishId === dishId ? { ...l, qty: nextQty } : l));
-    });
-  };
-
-  const handleTouchDishSelectOrAdd = (dish: KotDishMaster) => {
-    if (dish.soldOut) {
-      setStatusAlert(`"${dish.name}" is Stopped / Sold Out and cannot be added.`);
-      return;
-    }
-    playTapCue(soundEnabled);
-    const existing = draftLines.find((l) => l.dishId === dish.id);
-    if (existing) {
-      setSelectedDishId(dish.id);
-      setBaseQty(existing.qty);
-    } else {
-      setDraftDishQty(dish.id, 1);
-      setSelectedDishId(dish.id);
-      setBaseQty(1);
-    }
-    setQtyMode('DIRECT');
-    setDigitBuffer('');
-  };
 
   const addDishToDraft = (dish: KotDishMaster, qtyDelta: number = 1) => {
     if (qtyDelta > 0 && dish.soldOut) {
@@ -714,269 +605,70 @@ export const TableServantView: React.FC<TableServantViewProps> = ({
           </div>
 
           {account.servantBillingStyle === 'touch' ? (
-            <div
-              data-testid="servant-touch-workspace"
-              className="flex-1 min-h-0 flex flex-col gap-1.5 overflow-hidden"
-            >
-              {/* Search + 2-Row Category Filters (Row 1: Cooking Category · Row 2: Food Type Category) */}
-              <div className="shrink-0 bg-white border border-slate-200 rounded-xl p-2 space-y-1.5">
-                <div className="relative">
-                  <Search
-                    className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                    aria-hidden="true"
-                  />
-                  <input
-                    id="servant-product-search"
-                    data-testid="servant-product-search"
-                    type="text"
-                    value={servantSearch}
-                    onChange={(e) => setServantSearch(e.target.value)}
-                    placeholder="Search dish name, code, or Tamil name..."
-                    className="w-full h-8 pl-8 pr-7 rounded-lg border border-slate-200 bg-slate-50 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:outline-none"
-                  />
-                  {servantSearch && (
-                    <button
-                      type="button"
-                      onClick={() => setServantSearch('')}
-                      aria-label="Clear dish search"
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 p-0.5 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" aria-hidden="true" />
-                    </button>
-                  )}
-                </div>
-
-                {/* Row 1: Cooking Category (editable KOT categories) */}
-                <div
-                  data-testid="servant-cooking-category-row"
-                  aria-label="Cooking categories"
-                  className="flex items-center gap-1.5 overflow-x-auto ks-scroll-x pb-0.5"
-                >
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 whitespace-nowrap shrink-0 mr-0.5">
-                    Cooking:
-                  </span>
-                  {availableCategories.map((cat) => (
-                    <button
-                      key={cat}
-                      type="button"
-                      data-testid={`servant-cooking-cat-${cat}`}
-                      onClick={() => {
-                        playTapCue(soundEnabled);
-                        setSelectedCategory(cat);
-                      }}
-                      className={`h-7 px-2.5 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
-                        selectedCategory === cat
-                          ? 'bg-slate-900 border-slate-900 text-white'
-                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      {cat}
-                    </button>
-                  ))}
-                </div>
-
-                {/* Row 2: Food Type Category (synced with store billing categories) */}
-                <div
-                  data-testid="servant-food-category-row"
-                  aria-label="Food type categories"
-                  className="flex items-center gap-1.5 overflow-x-auto ks-scroll-x pb-0.5"
-                >
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 whitespace-nowrap shrink-0 mr-0.5">
-                    Food Type:
-                  </span>
-                  {foodTypeCategories.map((cat) => {
-                    const active = selectedFoodCategoryId === cat.id;
-                    return (
-                      <button
-                        key={cat.id}
-                        type="button"
-                        data-testid={`servant-food-cat-${cat.id}`}
-                        onClick={() => {
-                          playTapCue(soundEnabled);
-                          setSelectedFoodCategoryId(cat.id);
-                        }}
-                        aria-pressed={active}
-                        className={`h-7 px-2.5 rounded-lg border text-xs font-semibold whitespace-nowrap shrink-0 inline-flex items-center gap-1 cursor-pointer ${
-                          active
-                            ? 'bg-blue-700 border-blue-700 text-white'
-                            : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-                        }`}
-                      >
-                        <span
-                          className={`font-mono text-[10px] ${
-                            active ? 'text-blue-100' : 'text-slate-400'
-                          }`}
-                        >
-                          {cat.code}
-                        </span>
-                        <span>{cat.name}</span>
-                      </button>
-                    );
-                  })}
-                </div>
+            <div className="flex-1 min-h-0 bg-white border border-slate-200 rounded-xl p-2.5 flex flex-col gap-2 overflow-hidden">
+              <div className="shrink-0 flex flex-wrap items-center gap-1.5">
+                {availableCategories.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setSelectedCategory(cat)}
+                    className={`h-7 px-2.5 rounded-lg border text-xs font-semibold cursor-pointer ${
+                      selectedCategory === cat
+                        ? 'bg-blue-700 border-blue-700 text-white'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
               </div>
 
-              {/* Unified Touch Billing Grid + Quantity Keypad */}
-              <div className="flex-1 min-h-0 flex items-stretch gap-1.5 sm:gap-2 overflow-hidden">
-                <div className="flex-1 min-w-0 h-full min-h-0 bg-white border border-slate-200 rounded-xl p-1.5 sm:p-2.5 flex flex-col overflow-hidden">
-                  <div className="shrink-0 flex items-center justify-between gap-2 mb-1.5 text-xs text-slate-600">
-                    <span className="font-semibold text-slate-900 truncate">
-                      {selectedCategory} ·{' '}
-                      {foodTypeCategories.find((c) => c.id === selectedFoodCategoryId)?.name ??
-                        'All'}
-                    </span>
-                    <span className="font-mono tabular-nums text-[11px] text-slate-500">
-                      {filteredEntries.length} items
-                    </span>
-                  </div>
-
-                  <div className="flex-1 min-h-0 overflow-y-auto ks-scroll-y grid grid-cols-3 sm:grid-cols-4 xl:grid-cols-5 gap-1.5 sm:gap-2 content-start pr-0.5">
-                    {filteredEntries.map(({ dish, linkedProduct, foodCategory }) => {
-                      const inDraft = draftLines.find((l) => l.dishId === dish.id);
-                      const qtyInDraft = inDraft?.qty ?? 0;
-                      const isSelected = selectedDishId === dish.id && qtyInDraft > 0;
-                      const showImage =
-                        Boolean(linkedProduct?.image) && !brokenImages[dish.id];
-
-                      return (
-                        <button
-                          key={dish.id}
-                          type="button"
-                          disabled={Boolean(dish.soldOut)}
-                          data-testid={`servant-dish-tile-${dish.shortCode}`}
-                          onClick={() => handleTouchDishSelectOrAdd(dish)}
-                          className={`group relative w-full flex flex-col justify-between rounded-lg border text-left overflow-hidden select-none transition-colors ${
-                            dish.soldOut
-                              ? 'border-rose-200 bg-rose-50/60 opacity-65 cursor-not-allowed'
-                              : isSelected
-                                ? 'border-blue-700 bg-blue-50/40 ring-2 ring-blue-600/30 cursor-pointer'
-                                : qtyInDraft > 0
-                                  ? 'border-blue-400 bg-blue-50/20 cursor-pointer'
-                                  : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/50 cursor-pointer'
-                          }`}
+              <div className="flex-1 min-h-0 overflow-y-auto ks-scroll-y grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2 content-start pr-0.5">
+                {filteredDishes.map((dish, idx) => {
+                  const inDraft = draftLines.find((l) => l.dishId === dish.id);
+                  return (
+                    <button
+                      key={dish.id}
+                      type="button"
+                      disabled={Boolean(dish.soldOut)}
+                      data-testid={`servant-dish-tile-${dish.shortCode}`}
+                      onClick={() => addDishToDraft(dish, 1)}
+                      className={`relative rounded-xl border p-2.5 text-left flex flex-col justify-between gap-1.5 transition-colors ${
+                        dish.soldOut
+                          ? 'border-rose-200 bg-rose-50/60 opacity-65 cursor-not-allowed'
+                          : inDraft
+                            ? 'border-blue-600 bg-blue-50/50 ring-1 ring-blue-600/30 cursor-pointer'
+                            : 'border-slate-200 bg-white hover:bg-slate-50 cursor-pointer'
+                      }`}
+                    >
+                      {dish.soldOut ? (
+                        <span
+                          data-testid={`servant-dish-soldout-${dish.shortCode}`}
+                          className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-rose-600 text-white text-[9.5px] font-extrabold uppercase"
                         >
-                          {dish.soldOut ? (
-                            <span
-                              data-testid={`servant-dish-soldout-${dish.shortCode}`}
-                              className="absolute top-1 right-1 z-10 px-1 py-0.5 rounded bg-rose-600 text-white text-[9px] font-extrabold uppercase leading-none"
-                            >
-                              Sold Out
-                            </span>
-                          ) : (
-                            qtyInDraft > 0 && (
-                              <span className="absolute top-1 right-1 z-10 px-1.5 py-0.5 rounded bg-blue-700 text-white font-mono text-[9.5px] font-bold leading-none">
-                                Qty: {qtyInDraft}
-                              </span>
-                            )
-                          )}
-
-                          {showImage ? (
-                            <div className="w-full h-11 sm:h-14 bg-slate-100 overflow-hidden border-b border-slate-100">
-                              <img
-                                src={linkedProduct?.image}
-                                alt={dish.name}
-                                referrerPolicy="no-referrer"
-                                loading="lazy"
-                                draggable={false}
-                                onError={() =>
-                                  setBrokenImages((prev) => ({
-                                    ...prev,
-                                    [dish.id]: true,
-                                  }))
-                                }
-                                className="w-full h-full object-cover"
-                              />
-                            </div>
-                          ) : (
-                            <div
-                              className={`w-full h-11 sm:h-14 px-1.5 py-1 flex flex-col items-center justify-center gap-0.5 border-b border-slate-100 ${
-                                foodCategory?.accentBg ?? 'bg-slate-100'
-                              }`}
-                            >
-                              <span className="font-mono text-sm sm:text-base font-extrabold text-slate-900 leading-none tracking-tight">
-                                {dish.shortCode}
-                              </span>
-                              <span
-                                className={`font-mono text-[8.5px] font-semibold leading-none opacity-80 truncate max-w-full ${
-                                  foodCategory?.accentText ?? 'text-slate-600'
-                                }`}
-                              >
-                                {dish.category}
-                              </span>
-                            </div>
-                          )}
-
-                          <div className="p-1 sm:p-1.5 flex flex-col justify-between gap-0.5 flex-1 w-full">
-                            <span className="text-[10px] sm:text-[11px] font-semibold text-slate-900 leading-[1.2] line-clamp-2 break-words">
-                              {dish.name}
-                            </span>
-                            <div className="font-mono tabular-nums text-[10px] sm:text-xs font-bold text-blue-700 leading-tight mt-auto pt-0.5">
-                              {formatCompactPrice(dish.rate ?? 0)}
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <TouchQuantityKeypad
-                  selectedItem={selectedCartProxy}
-                  qtyMode={qtyMode}
-                  baseQty={baseQty}
-                  buffer={digitBuffer}
-                  previewQty={previewKeypadQty}
-                  soundEnabled={soundEnabled}
-                  onDigit={(digit) => {
-                    if (!selectedCartProxy) return;
-                    const currBase = digitBuffer === '' ? selectedCartProxy.qty : baseQty;
-                    if (digitBuffer === '') setBaseQty(currBase);
-                    const nextBuf = (digitBuffer === '0' ? digit : digitBuffer + digit).slice(0, 4);
-                    setDigitBuffer(nextBuf);
-                    const computed = computeKeypadQuantity(currBase, qtyMode, nextBuf);
-                    if (computed > 0) setDraftDishQty(selectedCartProxy.productId, computed);
-                  }}
-                  onSetMode={(nextMode) => {
-                    if (!selectedCartProxy) return;
-                    setBaseQty(selectedCartProxy.qty);
-                    setQtyMode(nextMode);
-                    setDigitBuffer('');
-                  }}
-                  onBackspace={() => {
-                    if (!selectedCartProxy) return;
-                    const nextBuf = digitBuffer.slice(0, -1);
-                    setDigitBuffer(nextBuf);
-                    if (nextBuf === '') {
-                      if (baseQty > 0) setDraftDishQty(selectedCartProxy.productId, baseQty);
-                    } else {
-                      const computed = computeKeypadQuantity(baseQty, qtyMode, nextBuf);
-                      if (computed > 0) setDraftDishQty(selectedCartProxy.productId, computed);
-                    }
-                  }}
-                  onClear={() => {
-                    if (!selectedCartProxy) return;
-                    if (digitBuffer !== '' && baseQty > 0) {
-                      setDraftDishQty(selectedCartProxy.productId, baseQty);
-                    }
-                    setDigitBuffer('');
-                    setQtyMode('DIRECT');
-                    setBaseQty(selectedCartProxy.qty);
-                  }}
-                  onConfirm={() => {
-                    if (!selectedCartProxy) return;
-                    const finalQty = computeKeypadQuantity(baseQty, qtyMode, digitBuffer);
-                    setDraftDishQty(selectedCartProxy.productId, finalQty);
-                    setBaseQty(finalQty);
-                    setDigitBuffer('');
-                    setQtyMode('DIRECT');
-                  }}
-                  onDeleteSelected={() => {
-                    if (!selectedCartProxy) return;
-                    setDraftDishQty(selectedCartProxy.productId, 0);
-                    setDigitBuffer('');
-                    setQtyMode('DIRECT');
-                  }}
-                />
+                          Sold Out
+                        </span>
+                      ) : (
+                        inDraft && (
+                          <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-blue-700 text-white font-mono text-[10px] font-bold">
+                            ×{inDraft.qty}
+                          </span>
+                        )
+                      )}
+                      <div>
+                        <div className="font-mono text-[10px] font-bold text-slate-400">
+                          {idx + 1}. {dish.shortCode} · {dish.category}
+                        </div>
+                        <div className="text-xs font-bold text-slate-900 mt-0.5 leading-snug">
+                          {dish.name}
+                        </div>
+                      </div>
+                      <div className="font-mono tabular-nums text-xs font-extrabold text-blue-700">
+                        {formatCurrency(dish.rate ?? 0)}
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           ) : (

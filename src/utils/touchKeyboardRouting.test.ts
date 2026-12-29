@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-<<<<<<< HEAD
 import React from 'react';
 import { renderToString } from 'react-dom/server';
 import { ErrorBoundary } from '../components/ErrorBoundary';
@@ -10,10 +9,6 @@ import { TouchBillingView } from '../components/TouchBillingView';
 import { Category, Product } from '../types/billing';
 import { KotDishMaster } from '../types/kot';
 import { filterProducts } from './billing';
-=======
-import { Category, Product } from '../types/billing';
-import { KotDishMaster } from '../types/kot';
->>>>>>> e418bc9d40bc733d6176e4916d99b3ce2ab08524
 import {
   classifyTouchKeyboardEvent,
   filterServantDishesTwoRow,
@@ -111,7 +106,6 @@ test('Touch keyboard router sends Numpad keys (location 3) to Quantity even when
   );
 });
 
-<<<<<<< HEAD
 test('TouchBillingView renders cleanly from initial empty cart across search + numpad state without hooks order mismatch (#300)', () => {
   const categories: Category[] = [
     { id: 'all', name: 'All', code: 'C00', shortCode: 'ALL', accentBg: 'bg-slate-100', accentText: 'text-slate-700' },
@@ -218,8 +212,6 @@ test('TouchBillingView renders cleanly from initial empty cart across search + n
   assert.match(derived.errorMessage, /Simulated Touch UI failure/);
 });
 
-=======
->>>>>>> e418bc9d40bc733d6176e4916d99b3ce2ab08524
 test('Table Servant 2-row filters sync Row 2 Food Type with store categories and combine with Row 1 Cooking Category', () => {
   const storeCategories: Category[] = [
     { id: 'all', name: 'All', code: 'C00', shortCode: 'ALL', accentBg: 'bg-slate-100', accentText: 'text-slate-700' },
@@ -324,10 +316,6 @@ test('Table Servant 2-row filters sync Row 2 Food Type with store categories and
     },
   ];
 
-<<<<<<< HEAD
-=======
-  // Row 1 = Main + Row 2 = South Veg -> ONLY Masala Dosa
->>>>>>> e418bc9d40bc733d6176e4916d99b3ce2ab08524
   const filteredBoth = filterServantDishesTwoRow({
     dishes,
     catalogProducts: products,
@@ -340,10 +328,6 @@ test('Table Servant 2-row filters sync Row 2 Food Type with store categories and
     ['MD'],
   );
 
-<<<<<<< HEAD
-=======
-  // Row 1 = All + Row 2 = South Veg -> Masala Dosa & Veg Kurma
->>>>>>> e418bc9d40bc733d6176e4916d99b3ce2ab08524
   const filteredFoodOnly = filterServantDishesTwoRow({
     dishes,
     catalogProducts: products,
@@ -370,10 +354,7 @@ test('UI layout & header cleanup: Normal mobile 100dvh grid, logo status dot, si
 
   const appSrc = readRepo('src/App.tsx');
   assert.doesNotMatch(appSrc, /data-testid="billing-voice-cta"/);
-<<<<<<< HEAD
   assert.match(appSrc, /<ErrorBoundary[\s\S]*<TouchBillingView/);
-=======
->>>>>>> e418bc9d40bc733d6176e4916d99b3ce2ab08524
 
   const servantSrc = readRepo('src/components/kot/TableServantView.tsx');
   assert.match(servantSrc, /data-testid="servant-cooking-category-row"/);

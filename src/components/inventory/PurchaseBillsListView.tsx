@@ -25,7 +25,6 @@ interface PurchaseBillsListViewProps {
   bills: PurchaseBill[];
   vendors: VendorRecord[];
   onNewPurchaseBill: () => void;
-  onOpenVendorImporter?: () => void;
   onEditBill: (bill: PurchaseBill) => void;
   onCancelBill: (billId: string, reason: string) => void;
   onPayVendor: (vendorId?: string) => void;
@@ -35,7 +34,6 @@ export const PurchaseBillsListView: React.FC<PurchaseBillsListViewProps> = ({
   bills,
   vendors,
   onNewPurchaseBill,
-  onOpenVendorImporter,
   onEditBill,
   onCancelBill,
   onPayVendor,
@@ -129,22 +127,11 @@ export const PurchaseBillsListView: React.FC<PurchaseBillsListViewProps> = ({
           <button
             type="button"
             onClick={onNewPurchaseBill}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-bold text-white shadow-sm hover:bg-blue-700 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-bold text-white shadow-sm hover:bg-blue-700"
           >
             <Plus className="h-4 w-4" />
             New Purchase Bill
           </button>
-          {onOpenVendorImporter && (
-            <button
-              type="button"
-              data-testid="purchase-bills-open-importer-btn"
-              onClick={onOpenVendorImporter}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-300 bg-blue-50 px-3 py-2 text-xs font-bold text-blue-900 hover:bg-blue-100 cursor-pointer"
-            >
-              <FileText className="h-4 w-4" />
-              Side-by-Side Importer
-            </button>
-          )}
         </div>
       </div>
 
