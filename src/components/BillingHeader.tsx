@@ -25,6 +25,7 @@ import {
 import { BusinessInvoiceConfig } from '../types/adminSettings';
 import { BillingMode, Customer } from '../types/billing';
 import { AddonId, AuthSessionSource, PlatformRole } from '../types/platform';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { ShortcutActionId } from '../utils/desktopShortcuts';
 import {
   ShopPlanBannerInfo,
@@ -63,6 +64,8 @@ interface BillingHeaderProps {
   onSwitchBusiness?: (businessId: string) => void;
   pendingItemsCount?: number;
   shortcutHints?: Partial<Record<ShortcutActionId, string>>;
+  hybridOnline?: boolean;
+  hybridStatusLabel?: string;
 }
 
 const MODES: { id: BillingMode; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -102,7 +105,11 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
   onSwitchBusiness,
   pendingItemsCount = 0,
   shortcutHints,
+  hybridOnline,
+  hybridStatusLabel,
 }) => {
+  const browserOnline = useOnlineStatus();
+  const isOnline = (hybridOnline ?? true) && browserOnline;
   const holdTimerRef = useRef<number | null>(null);
   const longPressFiredRef = useRef<boolean>(false);
   const [modulesOpen, setModulesOpen] = useState(false);
@@ -174,13 +181,27 @@ export const BillingHeader: React.FC<BillingHeaderProps> = ({
   return (
     <header className="sticky top-0 z-30 bg-white border-b border-slate-200">
       <div className="max-w-[1600px] mx-auto px-2 sm:px-5 h-11 sm:h-14 flex items-center justify-between gap-1 sm:gap-3">
-        {/* KS Logo */}
+        {/* KS Logo with compact Online / Offline status dot */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 min-w-0">
           <div
-            className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center font-bold text-xs sm:text-sm tracking-tight shrink-0"
-            aria-hidden="true"
+            className="relative w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center font-bold text-xs sm:text-sm tracking-tight shrink-0"
+            title={
+              hybridStatusLabel
+                ? `Network: ${isOnline ? 'Online' : 'Offline'} · ${hybridStatusLabel}`
+                : isOnline
+                  ? 'Online'
+                  : 'Offline'
+            }
           >
-            KS
+            <span aria-hidden="true">KS</span>
+            <span
+              data-testid="header-online-dot"
+              role="status"
+              aria-label={isOnline ? 'Online' : 'Offline'}
+              className={`absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full border-2 border-white ${
+                isOnline ? 'bg-emerald-500' : 'bg-rose-500'
+              }`}
+            />
           </div>
           <span className="hidden sm:inline font-bold text-sm lg:text-base tracking-tight text-slate-900 whitespace-nowrap">
             KS Billing
