@@ -243,4 +243,10 @@ test('NormalBillingView and viewportLayout enforce mobile zero-overflow, Item+Qt
 
   const appSrc = readRepo('src/App.tsx');
   assert.match(appSrc, /<ErrorBoundary[\s\S]*<TouchBillingView/);
+  assert.doesNotMatch(appSrc, /data-testid="billing-voice-cta"/);
+
+  const headerSrc = readRepo('src/components/BillingHeader.tsx');
+  assert.match(headerSrc, /data-testid="header-online-dot"/);
+  assert.match(headerSrc, /data-testid="header-voice-btn"/);
+  assert.match(headerSrc, /useOnlineStatus/);
 });

@@ -71,6 +71,12 @@ import { ItemFormPresetMode, ProductFormModal } from './ProductFormModal';
 import { PurchaseBillEntryModal } from './PurchaseBillEntryModal';
 import { PurchaseBillsListView } from './PurchaseBillsListView';
 import { PurchaseInvoiceOcrModal } from './PurchaseInvoiceOcrModal';
+import { VendorBillImporterModal } from './VendorBillImporterModal';
+import {
+  VendorBillImportInput,
+  VendorBillImportResult,
+  saveVendorBillImportIdempotent,
+} from '../../utils/vendorBillImporter';
 
 interface InventoryModuleProps {
   businessId: string;
@@ -123,6 +129,10 @@ interface InventoryModuleProps {
   }) => VendorRecord;
   onSavePurchaseDraft: (input: PurchaseBillDraftInput) => void;
   onConfirmPurchaseBill: (input: PurchaseBillDraftInput, editReason?: string) => void;
+  onImportVendorBill?: (
+    input: VendorBillImportInput,
+  ) => Pick<VendorBillImportResult, 'ok' | 'error' | 'duplicateBlocked'>;
+  isGstBusiness?: boolean;
   onCancelPurchaseBill: (billId: string, reason: string) => void;
   onSettleVendorBills: (payload: {
     vendorId: string;
@@ -181,6 +191,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
   initialPrefillBarcode,
   onClearPrefillBarcode,
   permissions,
+  actorName,
   onSaveProduct,
   onImportProducts,
   onToggleProductStatus,
@@ -190,6 +201,8 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
   onQuickAddVendor,
   onSavePurchaseDraft,
   onConfirmPurchaseBill,
+  onImportVendorBill,
+  isGstBusiness = false,
   onCancelPurchaseBill,
   onSettleVendorBills,
   onResolvePendingItem,
@@ -230,6 +243,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
   const scannerCallbackRef = useRef<((code: string) => void) | null>(null);
   const [ocrOpen, setOcrOpen] = useState(false);
   const [purchaseEntryOpen, setPurchaseEntryOpen] = useState(false);
+  const [vendorImporterOpen, setVendorImporterOpen] = useState(false);
   const [editingPurchaseBill, setEditingPurchaseBill] = useState<PurchaseBill | null>(null);
   const [ocrPrefillDraft, setOcrPrefillDraft] = useState<Partial<PurchaseBillDraftInput> | null>(
     null,
@@ -571,6 +585,17 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
           >
             <FileText className="w-3.5 h-3.5" aria-hidden="true" />
             <span>+ Purchase Bill / கொள்முதல்</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="btn-vendor-bill-importer"
+            disabled={!permissions.canAdd}
+            onClick={() => setVendorImporterOpen(true)}
+            className="h-9 px-3 rounded-lg border border-blue-300 bg-blue-50 hover:bg-blue-100 disabled:opacity-45 text-blue-900 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+          >
+            <Layers className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Bill OCR Importer (PC/Tab)</span>
           </button>
 
           <button
@@ -1348,6 +1373,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
             setOcrPrefillDraft(null);
             setPurchaseEntryOpen(true);
           }}
+          onOpenVendorImporter={() => setVendorImporterOpen(true)}
           onEditBill={(bill) => {
             setEditingPurchaseBill(bill);
             setOcrPrefillDraft(null);
@@ -2132,6 +2158,68 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
           setOcrPrefillDraft(null);
           setSubTab('purchase_bills');
         }}
+      />
+
+      <VendorBillImporterModal
+        isOpen={vendorImporterOpen}
+        businessId={businessId}
+        pricingMode={featureFlags.purchasePricingMode}
+        products={products}
+        vendors={vendors}
+        existingBills={purchaseBills}
+        isGstBusiness={isGstBusiness}
+        onQuickAddVendor={(v) =>
+          onQuickAddVendor({
+            name: v.name,
+            phone: v.phone,
+            gstin: v.gstin || '',
+            address: '',
+          })
+        }
+        onImportAndConfirm={(importInput) => {
+          if (onImportVendorBill) {
+            const out = onImportVendorBill(importInput);
+            if (out.ok) setSubTab('purchase_bills');
+            return out;
+          }
+          const check = saveVendorBillImportIdempotent({
+            input: importInput,
+            items: products,
+            movements,
+            bills: purchaseBills,
+            vendorLedger,
+            actorName,
+            allowNegativeStock: featureFlags.allowNegativeStock,
+          });
+          if (!check.ok || !check.bill) {
+            return {
+              ok: false,
+              error: check.error,
+              duplicateBlocked: check.duplicateBlocked,
+            };
+          }
+          onConfirmPurchaseBill({
+            businessId: check.bill.businessId,
+            vendorId: check.bill.vendorId,
+            vendorName: check.bill.vendorName,
+            vendorPhone: check.bill.vendorPhone,
+            vendorGstin: check.bill.vendorGstin,
+            billNumber: check.bill.billNumber,
+            billDate: check.bill.billDate,
+            entryDate: check.bill.entryDate,
+            dueDate: check.bill.dueDate,
+            notes: check.bill.notes,
+            attachmentName: check.bill.attachmentName,
+            source: 'Manual',
+            pricingModeUsed: check.bill.pricingModeUsed,
+            lines: check.bill.lines,
+            otherCharges: check.bill.otherCharges,
+            payments: check.bill.payments,
+          });
+          setSubTab('purchase_bills');
+          return { ok: true };
+        }}
+        onClose={() => setVendorImporterOpen(false)}
       />
 
       <PayVendorModal
