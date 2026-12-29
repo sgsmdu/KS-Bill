@@ -44,6 +44,8 @@ export function createDefaultKotBucket(businessId: string): KotBusinessBucket {
       secondaryDisplayId: 'disp-side',
       deductStockOnKot: false, // Default OFF: stock deducts at final bill save unless enabled
       requireRawMaterialForMenuItems: false, // Toggleable ON/OFF by Shop Admin
+      kotCommonEmail: '',
+      kitchenMailEmail: '',
       defaultKitchenPrinter: 'Main Kitchen Printer',
       stationPrinters: {
         Starters: 'Tandoor Printer',

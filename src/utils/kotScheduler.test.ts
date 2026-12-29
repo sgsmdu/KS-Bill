@@ -60,6 +60,11 @@ import {
   voidKotTicketOrItem,
 } from './kotScheduler';
 import { mapKeyboardEventToKotAction, pollGamepadActions } from './kotInputAdapter';
+import {
+  LocalKotTransportAdapter,
+  ParkedPhase2HotelAdapter,
+  createDefaultPhase2HotelFlags,
+} from './kotTransportAdapter';
 import { isProductBlockedFromBilling } from './purchaseBillLogic';
 import { canAccessShopView, getVisibleShopNavIds, isKotSchedulerAllowed } from './shopGating';
 
@@ -1604,4 +1609,79 @@ test('Dishes Master: Edit syncs to product, Stop/Sold-Out blocks Servant & Cashi
   assert.equal(delClean.catalogAction, 'deleted');
   assert.equal(delClean.bucket.dishes.some((d) => d.id === vadaDishId), false);
   assert.equal(delClean.products.some((p) => p.id === 'prod-vada'), false);
+});
+
+test('Dishes Master cascade delete safeguards open KOT tickets without historical bills, and Phase 2 hotel + transport adapters stay parked cleanly', () => {
+  const prodPaneer: ManagedProduct = {
+    id: 'prod-paneer',
+    businessId: 'biz_hotel_gst',
+    plu: '205',
+    shortcutCode: 'PNR',
+    sku: 'PNR-1',
+    barcode: '',
+    name: 'Paneer Tikka',
+    shortName: 'Paneer Tikka',
+    tamilName: 'பனீர் டிக்கா',
+    categoryId: 'starters',
+    price: 180,
+    taxRate: 5,
+    unit: 'Plate',
+    stock: 15,
+    minStock: 2,
+    purchasePrice: 90,
+    brand: 'Kitchen',
+    rackNumber: 'K2',
+    marginType: 'percent',
+    marginValue: 50,
+    gstMode: 'exclusive',
+    description: 'Starters',
+    status: 'active',
+    createdAt: '2026-12-29',
+    updatedAt: '2026-12-29',
+    trackStock: false,
+    sellable: true,
+    sellMode: 'direct',
+    isMenuItem: true,
+    kotCategory: 'Starters',
+    kotCookTimeSec: 180,
+  };
+
+  let bucket = createDefaultKotBucket('biz_hotel_gst');
+  bucket = upsertKotDishFromProduct(bucket, prodPaneer).bucket;
+  const dishId = bucket.dishes[0].id;
+  bucket = sendSeatOrderToKitchen(bucket, {
+    tableNumber: 'T2',
+    seatNumber: 1,
+    lines: [{ dishId, qty: 1 }],
+    actorName: 'Servant 1',
+  }).bucket;
+
+  // Deleting with ZERO historical invoices but an OPEN KOT ticket archives instead of hard-deleting
+  const res = deleteDishMasterWithCascade({
+    bucket,
+    products: [prodPaneer],
+    invoices: [],
+    dishId,
+    actorName: 'Admin',
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.catalogAction, 'archived_for_history');
+  assert.equal(res.products[0].status, 'inactive');
+  assert.equal(res.bucket.tickets.length, 1);
+
+  // Parked transport + Phase 2 hotel adapters default cleanly to local/disabled
+  const transport = new LocalKotTransportAdapter();
+  assert.equal(transport.mode, 'local_only');
+  const flags = createDefaultPhase2HotelFlags();
+  assert.deepEqual(flags, {
+    folioPosting: false,
+    courseFiring: false,
+    reservationsWaitlist: false,
+    happyHourPaxPricing: false,
+    multiOutletApprovals: false,
+    tipPools: false,
+  });
+  const hotelAdapter = new ParkedPhase2HotelAdapter(flags);
+  assert.equal(hotelAdapter.postFolioCharge().parked, true);
+  assert.equal(hotelAdapter.fireCourse().parked, true);
 });

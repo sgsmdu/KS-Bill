@@ -97,6 +97,7 @@ export function computeShiftHandoverSummary(params: {
   let cancelledBillCount = 0;
   let cancelledTotal = 0;
   let returnedBillCount = 0;
+  let splitCashInDrawer = 0;
 
   for (const bill of params.bills) {
     // Strictly isolate per businessId (With-GST vs Without-GST)
@@ -120,7 +121,14 @@ export function computeShiftHandoverSummary(params: {
     if (method === 'Cash') split.cashCount += 1;
     else if (method === 'UPI') split.upiCount += 1;
     else if (method === 'Card') split.cardCount += 1;
-    else if (method === 'Split') split.splitCount += 1;
+    else if (method === 'Split') {
+      split.splitCount += 1;
+      if (bill.splitBreakdown && bill.splitBreakdown.cash > 0) {
+        splitCashInDrawer = roundMoney(
+          splitCashInDrawer + Math.min(total, bill.splitBreakdown.cash),
+        );
+      }
+    }
     else if (method === 'Credit') split.creditCount += 1;
 
     split.grossConfirmedSales = roundMoney(split.grossConfirmedSales + total);
@@ -137,7 +145,7 @@ export function computeShiftHandoverSummary(params: {
       : 0;
 
   const totalVoidCount = cancelledBillCount + voidedKotCount;
-  const expectedDrawerCash = roundMoney(openingCash + split.Cash);
+  const expectedDrawerCash = roundMoney(openingCash + split.Cash + splitCashInDrawer);
   const hasCounted =
     params.closingCountedCash !== undefined && Number.isFinite(params.closingCountedCash);
   const closingCountedCash = hasCounted

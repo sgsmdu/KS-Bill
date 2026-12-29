@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Banknote, CheckCircle2, CreditCard, QrCode, Split, Wallet, X } from 'lucide-react';
-import { BillSummary, Customer, PaymentMethod } from '../types/billing';
+import { BillSummary, Customer, PaymentMethod, SplitPaymentBreakdown } from '../types/billing';
 import { formatCurrency } from '../utils/billing';
+import { applySplitQuickAmount, computeSplitPaymentState } from '../utils/paymentSplit';
 
 interface CheckoutModalProps {
   isOpen: boolean;
@@ -9,7 +10,11 @@ interface CheckoutModalProps {
   customer: Customer;
   summary: BillSummary;
   onClose: () => void;
-  onComplete: (paymentMethod: PaymentMethod, amountTendered: number) => void;
+  onComplete: (
+    paymentMethod: PaymentMethod,
+    amountTendered: number,
+    splitBreakdown?: SplitPaymentBreakdown,
+  ) => void;
 }
 
 const METHODS: { id: PaymentMethod; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -30,26 +35,45 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 }) => {
   const [method, setMethod] = useState<PaymentMethod>('Cash');
   const [tenderedInput, setTenderedInput] = useState<string>('');
+  const [splitCash, setSplitCash] = useState<string>('0');
+  const [splitUpi, setSplitUpi] = useState<string>('0');
+  const [splitExtra, setSplitExtra] = useState<string>('0');
   const [error, setError] = useState<string>('');
 
   useEffect(() => {
     if (isOpen) {
       setMethod('Cash');
       setTenderedInput(String(summary.grandTotal));
+      setSplitCash('0');
+      setSplitUpi('0');
+      setSplitExtra('0');
       setError('');
     }
   }, [isOpen, summary.grandTotal]);
 
   if (!isOpen) return null;
 
+  const splitState = computeSplitPaymentState({
+    total: summary.grandTotal,
+    cashInput: splitCash,
+    upiInput: splitUpi,
+    extraInput: splitExtra,
+  });
+
   const amountTendered =
     method === 'Credit'
       ? 0
-      : Number.isFinite(parseFloat(tenderedInput))
-        ? parseFloat(tenderedInput)
-        : 0;
-  const changeDue = Math.max(0, amountTendered - summary.grandTotal);
-  const balanceShort = Math.max(0, summary.grandTotal - amountTendered);
+      : method === 'Split'
+        ? splitState.totalEntered
+        : Number.isFinite(parseFloat(tenderedInput))
+          ? parseFloat(tenderedInput)
+          : 0;
+  const changeDue =
+    method === 'Split' ? splitState.changeDue : Math.max(0, amountTendered - summary.grandTotal);
+  const balanceShort =
+    method === 'Split'
+      ? splitState.remainingBalance
+      : Math.max(0, summary.grandTotal - amountTendered);
 
   const nextRound500 = Math.ceil(summary.grandTotal / 500) * 500;
   const nextRound1000 = Math.ceil(summary.grandTotal / 1000) * 1000;
@@ -68,11 +92,36 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
   const handleConfirm = (e: React.FormEvent) => {
     e.preventDefault();
+    if (method === 'Split') {
+      if (!splitState.canFinalize) {
+        setError(
+          `Remaining balance is ${formatCurrency(splitState.remainingBalance)}. Split entries must cover the full payable amount.`,
+        );
+        return;
+      }
+      onComplete('Split', splitState.totalEntered, splitState.breakdown);
+      return;
+    }
     if (method !== 'Credit' && amountTendered < summary.grandTotal) {
       setError(`Received amount is short by ${formatCurrency(balanceShort)}.`);
       return;
     }
     onComplete(method, method === 'Credit' ? 0 : amountTendered);
+  };
+
+  const applySplitHelper = (field: 'cash' | 'upi' | 'extra', helperMode: 'half' | 'fill') => {
+    const next = applySplitQuickAmount({
+      total: summary.grandTotal,
+      cash: splitState.cash,
+      upi: splitState.upi,
+      extra: splitState.extra,
+      field,
+      mode: helperMode,
+    });
+    setSplitCash(String(next.cash));
+    setSplitUpi(String(next.upi));
+    setSplitExtra(String(next.extra));
+    setError('');
   };
 
   return (
@@ -132,7 +181,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     onClick={() => {
                       setMethod(m.id);
                       setError('');
-                      if (m.id !== 'Cash' && m.id !== 'Credit') {
+                      if (m.id === 'Split') {
+                        setSplitCash('0');
+                        setSplitUpi('0');
+                        setSplitExtra('0');
+                      } else if (m.id !== 'Cash' && m.id !== 'Credit') {
                         setTenderedInput(String(summary.grandTotal));
                       }
                     }}
@@ -151,8 +204,106 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             </div>
           </div>
 
-          {/* Amount Tendered (for Cash / UPI / Card / Split) */}
-          {method !== 'Credit' ? (
+          {/* Amount Tendered (Single mode vs Split mode vs Credit) */}
+          {method === 'Split' ? (
+            <div className="space-y-2.5" data-testid="checkout-split-panel">
+              {(
+                [
+                  {
+                    field: 'cash' as const,
+                    label: 'Cash (₹)',
+                    value: splitCash,
+                    setter: setSplitCash,
+                    testId: 'checkout-split-cash',
+                  },
+                  {
+                    field: 'upi' as const,
+                    label: 'UPI / GPay (₹)',
+                    value: splitUpi,
+                    setter: setSplitUpi,
+                    testId: 'checkout-split-upi',
+                  },
+                  {
+                    field: 'extra' as const,
+                    label: 'Card / Extra (₹)',
+                    value: splitExtra,
+                    setter: setSplitExtra,
+                    testId: 'checkout-split-extra',
+                  },
+                ] as const
+              ).map((row) => (
+                <div
+                  key={row.field}
+                  className="grid grid-cols-12 items-center gap-2"
+                >
+                  <label
+                    htmlFor={row.testId}
+                    className="col-span-4 text-xs font-semibold text-slate-700"
+                  >
+                    {row.label}
+                  </label>
+                  <input
+                    id={row.testId}
+                    data-testid={row.testId}
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    value={row.value}
+                    onChange={(e) => {
+                      row.setter(e.target.value);
+                      setError('');
+                    }}
+                    className="col-span-5 h-9 px-2.5 rounded-lg border border-slate-300 font-mono tabular-nums text-sm font-bold text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                  <div className="col-span-3 flex items-center gap-1 justify-end">
+                    <button
+                      type="button"
+                      data-testid={`${row.testId}-half`}
+                      onClick={() => applySplitHelper(row.field, 'half')}
+                      className="h-8 px-2 rounded border border-slate-200 bg-slate-50 hover:bg-blue-50 text-[11px] font-bold text-slate-700 cursor-pointer"
+                    >
+                      1/2
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`${row.testId}-fill`}
+                      onClick={() => applySplitHelper(row.field, 'fill')}
+                      className="h-8 px-2 rounded border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[11px] font-bold text-blue-800 cursor-pointer"
+                    >
+                      Fill
+                    </button>
+                  </div>
+                </div>
+              ))}
+
+              <div className="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 flex items-center justify-between text-xs">
+                <div>
+                  <div className="font-medium text-slate-600">
+                    {splitState.remainingBalance > 0
+                      ? 'Remaining Balance'
+                      : splitState.changeDue > 0
+                        ? 'Change to Return'
+                        : 'Remaining Balance'}
+                  </div>
+                  <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                    Entered {formatCurrency(splitState.totalEntered)} / {formatCurrency(summary.grandTotal)}
+                  </div>
+                </div>
+                <span
+                  data-testid="checkout-split-remaining"
+                  className={`font-mono tabular-nums text-base font-bold ${
+                    splitState.remainingBalance > 0 ? 'text-red-600' : 'text-emerald-700'
+                  }`}
+                >
+                  {splitState.remainingBalance > 0
+                    ? formatCurrency(splitState.remainingBalance)
+                    : splitState.changeDue > 0
+                      ? formatCurrency(splitState.changeDue)
+                      : formatCurrency(0)}
+                </span>
+              </div>
+            </div>
+          ) : method !== 'Credit' ? (
             <div className="space-y-2.5">
               <div>
                 <label
@@ -233,7 +384,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               className="h-10 px-5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-bold flex items-center gap-1.5 cursor-pointer"
             >
               <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
-              <span>Complete Bill &amp; Print</span>
+              <span>Pay &amp; Continue</span>
             </button>
           </div>
         </form>

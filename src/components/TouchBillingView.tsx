@@ -10,6 +10,7 @@ import {
 } from '../utils/billing';
 import { TouchQuantityKeypad } from './TouchQuantityKeypad';
 import { playTapCue } from '../utils/soundCues';
+import { getVisibleCategories } from '../utils/inventoryCategories';
 
 interface TouchBillingViewProps {
   categories: Category[];
@@ -132,10 +133,25 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
     };
   }, [draggingId, onRemoveProductWithUndo, selectedProductId]);
 
-  const visibleCategories = useMemo(
-    () => filterCategories(categories, categorySearch),
-    [categories, categorySearch],
+  const activeCategories = useMemo(
+    () => getVisibleCategories(categories),
+    [categories],
   );
+
+  const visibleCategories = useMemo(
+    () => filterCategories(activeCategories, categorySearch),
+    [activeCategories, categorySearch],
+  );
+
+  useEffect(() => {
+    if (
+      selectedCategoryId !== 'all' &&
+      !activeCategories.some((c) => c.id === selectedCategoryId)
+    ) {
+      setSelectedCategoryId('all');
+      setPage(1);
+    }
+  }, [activeCategories, selectedCategoryId]);
 
   const filteredProducts = useMemo(
     () => filterProducts(products, selectedCategoryId, productSearch),
@@ -160,7 +176,7 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
 
   const handleCategorySearchChange = (value: string) => {
     setCategorySearch(value);
-    const matches = filterCategories(categories, value);
+    const matches = filterCategories(activeCategories, value);
     if (matches.length === 1) {
       setSelectedCategoryId(matches[0].id);
       setPage(1);

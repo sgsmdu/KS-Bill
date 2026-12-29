@@ -80,6 +80,7 @@ export interface KotLocalStaffAccount {
   pinOrPassword?: string;
   role: KotStaffRole;
   servantBillingStyle: KotServantBillingStyle;
+  assignedStation?: string; // Station binding under Kitchen Mail ID (e.g., Main, Side, Gravy, Starters)
   assignedDisplayIds: string[]; // Empty or subset -> all or specific Kitchen Master displays
   active: boolean;
   createdAt: string;
@@ -257,6 +258,8 @@ export interface KotSchedulerSettings {
   secondaryDisplayId?: string;
   deductStockOnKot: boolean; // Default OFF; final bill save deducts unless enabled
   requireRawMaterialForMenuItems: boolean; // Toggle: require raw material when adding new food menu item
+  kotCommonEmail?: string; // Account (c) Common KOT Login Mail ID -> Table Servant local PIN accounts
+  kitchenMailEmail?: string; // Account (d) Kitchen Mail ID -> Station-specific Kitchen Master local accounts
   defaultKitchenPrinter?: string;
   stationPrinters?: Record<string, string>; // Category/station -> Printer name (Tandoor, Juice, Main Kitchen)
 }

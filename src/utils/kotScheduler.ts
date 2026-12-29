@@ -1019,6 +1019,7 @@ export interface CreateKotStaffInput {
   role: KotStaffRole;
   linkedShopEmail?: string;
   servantBillingStyle?: KotServantBillingStyle;
+  assignedStation?: string;
   assignedDisplayIds?: string[];
 }
 
@@ -1088,6 +1089,12 @@ export function createKotLocalStaffAccount(
     pinHash,
     role: input.role,
     servantBillingStyle: input.servantBillingStyle ?? 'touch',
+    assignedStation:
+      input.role === 'kitchen_master'
+        ? input.assignedStation?.trim() ||
+          bucket.displays.find((d) => assignedDisplayIds.includes(d.id))?.station ||
+          'Main'
+        : undefined,
     assignedDisplayIds,
     active: true,
     createdAt: nowIso,
@@ -1131,6 +1138,7 @@ export function updateKotLocalStaffAccount(
       | 'role'
       | 'linkedShopEmail'
       | 'servantBillingStyle'
+      | 'assignedStation'
       | 'assignedDisplayIds'
       | 'active'
     >
@@ -1233,7 +1241,18 @@ export function authenticateKotLocalStaff(params: {
       const userMatches = store.users.some(
         (u) => u.active && normalizeEmail(u.email) === shopEmailNorm,
       );
-      if (!ownerMatches && !userMatches) return false;
+      const kotMailMatches = store.businessUnits.some((u) => {
+        const b =
+          params.bucketsByBusinessId?.[u.businessId] ??
+          loadKotBucket(u.businessId, params.storage);
+        return (
+          (b.settings.kotCommonEmail &&
+            normalizeEmail(b.settings.kotCommonEmail) === shopEmailNorm) ||
+          (b.settings.kitchenMailEmail &&
+            normalizeEmail(b.settings.kitchenMailEmail) === shopEmailNorm)
+        );
+      });
+      if (!ownerMatches && !userMatches && !kotMailMatches) return false;
     }
     return true;
   });
@@ -1251,17 +1270,40 @@ export function authenticateKotLocalStaff(params: {
       const bucket =
         params.bucketsByBusinessId?.[unit.businessId] ??
         loadKotBucket(unit.businessId, params.storage);
-      const match = (bucket.staffAccounts ?? []).find(
-        (acc) =>
-          acc.active &&
-          acc.businessId === unit.businessId &&
-          (!shopEmailNorm ||
-            !acc.linkedShopEmail ||
-            normalizeEmail(acc.linkedShopEmail) === shopEmailNorm) &&
+      const kotCommonNorm = bucket.settings.kotCommonEmail
+        ? normalizeEmail(bucket.settings.kotCommonEmail)
+        : '';
+      const kitchenMailNorm = bucket.settings.kitchenMailEmail
+        ? normalizeEmail(bucket.settings.kitchenMailEmail)
+        : '';
+      const isKotCommonLogin = Boolean(shopEmailNorm && kotCommonNorm === shopEmailNorm);
+      const isKitchenMailLogin = Boolean(shopEmailNorm && kitchenMailNorm === shopEmailNorm);
+
+      const match = (bucket.staffAccounts ?? []).find((acc) => {
+        if (!acc.active || acc.businessId !== unit.businessId) return false;
+        if (shopEmailNorm) {
+          if (isKotCommonLogin && !isKitchenMailLogin && acc.role !== 'table_servant') {
+            return false;
+          }
+          if (isKitchenMailLogin && !isKotCommonLogin && acc.role === 'table_servant') {
+            return false;
+          }
+          const explicitMatch =
+            acc.linkedShopEmail && normalizeEmail(acc.linkedShopEmail) === shopEmailNorm;
+          const groupMatch =
+            (isKotCommonLogin && acc.role === 'table_servant') ||
+            (isKitchenMailLogin &&
+              (acc.role === 'kitchen_master' || acc.role === 'store_keeper'));
+          if (acc.linkedShopEmail && !explicitMatch && !groupMatch) {
+            return false;
+          }
+        }
+        return (
           (acc.username.toLowerCase() === idClean ||
             acc.name.trim().toLowerCase() === idClean) &&
-          verifyStaffPinSync(pinClean, acc),
-      );
+          verifyStaffPinSync(pinClean, acc)
+        );
+      });
       if (match) {
         if (!licenceCheck.allowed) {
           return {
@@ -3198,7 +3240,28 @@ export function deleteDishMasterWithCascade(params: {
       );
     });
 
-    if (referencedInHistory) {
+    const referencedInOpenTickets =
+      bucket.tickets.some(
+        (t) =>
+          !t.voided &&
+          t.items.some(
+            (i) =>
+              (i.dishId === dishId || i.shortCode.toLowerCase() === target.shortCode.toLowerCase()) &&
+              i.status !== 'cancelled',
+          ),
+      ) ||
+      (bucket.seatSessions ?? []).some(
+        (s) =>
+          s.status === 'open' &&
+          s.orders.some(
+            (o) =>
+              o.dishId === dishId ||
+              o.productId === linkedProd.id ||
+              o.shortCode.toLowerCase() === target.shortCode.toLowerCase(),
+          ),
+      );
+
+    if (referencedInHistory || referencedInOpenTickets) {
       catalogAction = 'archived_for_history';
       nextProducts = products.map((p) =>
         p.id === linkedProd.id
@@ -3282,18 +3345,106 @@ export function resolveEmailLinkedSubAccountPrompt(params: {
     };
   }
 
-  const matching = (bucket.staffAccounts ?? []).filter(
-    (acc) =>
-      acc.active &&
-      acc.businessId === bucket.businessId &&
-      (!acc.linkedShopEmail || normalizeEmail(acc.linkedShopEmail) === emailNorm),
-  );
+  const kotCommonNorm = bucket.settings.kotCommonEmail
+    ? normalizeEmail(bucket.settings.kotCommonEmail)
+    : '';
+  const kitchenMailNorm = bucket.settings.kitchenMailEmail
+    ? normalizeEmail(bucket.settings.kitchenMailEmail)
+    : '';
+  const isKotCommonLogin = Boolean(emailNorm && kotCommonNorm === emailNorm);
+  const isKitchenMailLogin = Boolean(emailNorm && kitchenMailNorm === emailNorm);
+
+  const matching = (bucket.staffAccounts ?? []).filter((acc) => {
+    if (!acc.active || acc.businessId !== bucket.businessId) return false;
+    if (isKotCommonLogin && !isKitchenMailLogin) {
+      return acc.role === 'table_servant';
+    }
+    if (isKitchenMailLogin && !isKotCommonLogin) {
+      return acc.role === 'kitchen_master' || acc.role === 'store_keeper';
+    }
+    return !acc.linkedShopEmail || normalizeEmail(acc.linkedShopEmail) === emailNorm;
+  });
 
   return {
     shouldPrompt: matching.length > 0,
     blockedByLicence: false,
     businessId: bucket.businessId,
     accounts: matching,
+  };
+}
+
+export interface FourAccountHierarchySummary {
+  businessId: string;
+  admins: { id: string; name: string; email: string }[];
+  cashiers: { id: string; name: string; email: string }[];
+  kotCommon: {
+    email: string;
+    servants: KotLocalStaffAccount[];
+  };
+  kitchenMail: {
+    email: string;
+    masters: KotLocalStaffAccount[];
+    storeKeepers: KotLocalStaffAccount[];
+    stationBindings: Record<string, string[]>;
+  };
+}
+
+/**
+ * Resolves the 4-account hierarchy for Restaurant KOT:
+ * (a) Admin, (b) Cashier, (c) KOT Common Mail -> Table Servants,
+ * (d) Kitchen Mail -> Station Kitchen Masters & Store Keepers.
+ */
+export function resolveFourAccountHierarchy(
+  store: StoreRecord | null,
+  bucket: KotBusinessBucket,
+): FourAccountHierarchySummary {
+  const businessId = bucket.businessId;
+  const unitIdx = store?.businessUnits.findIndex((b) => b.businessId === businessId) ?? -1;
+  const scopedUsers = (store?.users ?? []).filter(
+    (u) =>
+      u.active &&
+      (u.businessAccess === 'both' ||
+        (unitIdx === 0 && u.businessAccess === 'business_1') ||
+        (unitIdx >= 1 && u.businessAccess === 'business_2')),
+  );
+  const admins = scopedUsers
+    .filter((u) => u.role === 'admin')
+    .map((u) => ({ id: u.id, name: u.name, email: u.email }));
+  const cashiers = scopedUsers
+    .filter((u) => u.role === 'cashier')
+    .map((u) => ({ id: u.id, name: u.name, email: u.email }));
+
+  const activeStaff = (bucket.staffAccounts ?? []).filter(
+    (acc) => acc.active && acc.businessId === businessId,
+  );
+  const servants = activeStaff.filter((acc) => acc.role === 'table_servant');
+  const masters = activeStaff.filter((acc) => acc.role === 'kitchen_master');
+  const storeKeepers = activeStaff.filter((acc) => acc.role === 'store_keeper');
+
+  const stationBindings: Record<string, string[]> = {};
+  for (const m of masters) {
+    const station =
+      m.assignedStation?.trim() ||
+      bucket.displays.find((d) => m.assignedDisplayIds.includes(d.id))?.station ||
+      'Main';
+    if (!stationBindings[station]) stationBindings[station] = [];
+    stationBindings[station].push(m.name);
+  }
+
+  return {
+    businessId,
+    admins,
+    cashiers,
+    kotCommon: {
+      email: (bucket.settings.kotCommonEmail || store?.ownerEmail || '').trim().toLowerCase(),
+      servants,
+    },
+    kitchenMail: {
+      email: (bucket.settings.kitchenMailEmail || store?.ownerEmail || '').trim().toLowerCase(),
+      masters,
+      storeKeepers,
+      stationBindings,
+    },
   };
 }
 
