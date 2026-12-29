@@ -8,7 +8,7 @@ export const BILLING_ZERO_SCROLL_MAIN_CLASS =
   'flex-1 min-h-0 max-w-[1600px] w-full mx-auto px-2 sm:px-4 py-1.5 sm:py-2.5 flex flex-col overflow-hidden pb-[54px] lg:pb-2.5';
 
 export const BILLING_ZERO_SCROLL_GRID_CLASS =
-  'flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-2.5 sm:gap-3 items-stretch overflow-hidden';
+  'flex-1 min-h-0 grid grid-cols-1 grid-rows-[minmax(0,1fr)] lg:grid-rows-1 lg:grid-cols-12 gap-2 sm:gap-3 items-stretch overflow-hidden';
 
 export const BILLING_ZERO_SCROLL_SECTION_CLASS =
   'lg:col-span-8 xl:col-span-8 min-w-0 h-full min-h-0 flex flex-col overflow-hidden';

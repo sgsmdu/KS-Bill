@@ -1,12 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Mic,
   ReceiptText,
   RotateCcw,
   ShoppingBag,
-  Wifi,
-  WifiOff,
   X,
 } from 'lucide-react';
 import {
@@ -250,6 +247,10 @@ import {
   savePurchaseBillDraftAtomic,
   settleVendorBillsAtomic,
 } from './utils/purchaseBillLogic';
+import {
+  VendorBillImportInput,
+  saveVendorBillImportIdempotent,
+} from './utils/vendorBillImporter';
 
 function formatNowTimestamp(): string {
   return new Date().toLocaleString([], {
@@ -2892,6 +2893,65 @@ export default function App() {
     ],
   );
 
+  // Side-by-Side Vendor Bill Stock Entry Importer (strictly idempotent + per-business isolated)
+  const handleImportVendorBill = useCallback(
+    (input: VendorBillImportInput) => {
+      try {
+        const res = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+          const out = saveVendorBillImportIdempotent({
+            input: { ...input, businessId: activeBusinessId },
+            items: tx.getItems(),
+            movements: tx.getMovements(),
+            bills: tx.getPurchaseBills(),
+            vendorLedger: tx.getVendorLedger(),
+            actorName,
+            allowNegativeStock: activeBusinessConfig.featureFlags.allowNegativeStock,
+          });
+          if (!out.ok || out.duplicateBlocked) {
+            return out;
+          }
+          tx.saveItems(out.items);
+          tx.saveMovements(out.movements);
+          tx.savePurchaseBills(out.bills);
+          tx.saveVendorLedger(out.vendorLedger);
+          return out;
+        });
+
+        if (!res.ok) {
+          showToast(res.error || 'Duplicate or invalid vendor bill.');
+          return {
+            ok: false,
+            error: res.error,
+            duplicateBlocked: res.duplicateBlocked,
+          };
+        }
+        if (res.duplicateBlocked) {
+          showToast('Bill already imported — stock was not double-added.');
+          return { ok: true, duplicateBlocked: true };
+        }
+
+        setManagedProducts(res.items);
+        setStockMovements(res.movements);
+        setPurchaseBills(res.bills);
+        setVendorLedger(res.vendorLedger);
+        showToast(
+          `Imported bill ${res.bill?.billNumber ?? ''} (₹${(res.bill?.grandTotal ?? 0).toFixed(2)}) — stock & ledger updated`,
+        );
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to import vendor bill.';
+        showToast(msg);
+        return { ok: false, error: msg };
+      }
+    },
+    [
+      activeBusinessConfig.featureFlags.allowNegativeStock,
+      activeBusinessId,
+      actorName,
+      showToast,
+    ],
+  );
+
   // Cancel Purchase Bill with mandatory reason -> reverses stock & vendor ledger atomically
   const handleCancelPurchaseBill = useCallback(
     (billId: string, reason: string) => {
@@ -3485,6 +3545,7 @@ export default function App() {
               bucket={liveStaffBucket}
               account={staffAccount}
               catalogProducts={staffProducts}
+              billingCategories={loadBusinessCategories(staffBizUnit.businessId)}
               writable={kotStatus.writable}
               readOnlyReason={kotStatus.reason}
               onUpdateBucket={handleUpdateKotBucket}
@@ -3904,6 +3965,11 @@ export default function App() {
               onQuickAddVendor={handleQuickAddVendor}
               onSavePurchaseDraft={handleSavePurchaseDraft}
               onConfirmPurchaseBill={handleConfirmPurchaseBill}
+              onImportVendorBill={handleImportVendorBill}
+              isGstBusiness={
+                activeStore?.businessUnits.find((b) => b.businessId === activeBusinessId)
+                  ?.gstType === 'with_gst'
+              }
               onCancelPurchaseBill={handleCancelPurchaseBill}
               onSettleVendorBills={handleSettleVendorBills}
               onResolvePendingItem={handleResolvePendingItem}
@@ -4217,6 +4283,8 @@ export default function App() {
         onSwitchBusiness={handleSwitchBusiness}
         pendingItemsCount={pendingItemsCount}
         shortcutHints={desktopShortcutHints}
+        hybridOnline={liveHybridStatus !== 'OFFLINE' && hybridState.condition !== 'OFFLINE_INDEPENDENT'}
+        hybridStatusLabel={liveHybridStatus}
       />
 
       {/* Main Responsive Billing Workspace */}
@@ -4297,54 +4365,24 @@ export default function App() {
           </div>
         )}
 
-        {/* Compact Non-Sticky Hybrid Status & Voice Quick Strip (read-only status in shop app) */}
-        <div
-          className={`shrink-0 mb-1.5 sm:mb-2 px-2.5 sm:px-3 py-1 rounded-xl border flex items-center justify-between gap-2 ${hybridBannerTone}`}
-        >
+        {/* Show banner ONLY on unresolved sync conflicts (Online dot & Voice CTA moved to header) */}
+        {(liveHybridStatus === 'CONFLICT NEEDS REVIEW' || unresolvedConflictCount > 0) && (
           <div
             data-testid="billing-hybrid-status-btn"
-            className="flex items-center gap-2 min-w-0 text-left"
+            className={`shrink-0 mb-1.5 sm:mb-2 px-2.5 sm:px-3 py-1 rounded-xl border flex items-center gap-2 ${hybridBannerTone}`}
           >
-            {liveHybridStatus === 'CONFLICT NEEDS REVIEW' ? (
-              <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0" aria-hidden="true" />
-            ) : liveHybridStatus === 'OFFLINE' || liveHybridStatus === 'PENDING SYNC' ? (
-              <WifiOff className="w-3.5 h-3.5 text-amber-700 shrink-0" aria-hidden="true" />
-            ) : (
-              <Wifi className="w-3.5 h-3.5 text-emerald-600 shrink-0" aria-hidden="true" />
-            )}
+            <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0" aria-hidden="true" />
             <span
               data-testid="billing-hybrid-status-text"
               className="font-mono text-[11px] font-bold tracking-tight whitespace-nowrap"
             >
               {liveHybridStatus}
             </span>
-            <span className="hidden sm:inline text-[11px] opacity-80 truncate">
-              {hybridState.condition === 'OFFLINE_INDEPENDENT'
-                ? `Independent offline billing (${invoiceNumber}) · Snapshot stock · ${pendingOfflineCount} pending`
-                : hybridState.condition === 'LAN_ONLY'
-                  ? `Main PC LAN server active · Cloud sync queued (${hybridState.cloudSyncPendingCount})`
-                  : unresolvedConflictCount > 0
-                    ? `${unresolvedConflictCount} sync conflict(s) require Console review`
-                    : `Main PC Server (${currentHybridDevice?.deviceCode ?? 'POS2'}) · Live shared stock`}
+            <span className="text-[11px] opacity-80 truncate">
+              {unresolvedConflictCount} sync conflict(s) require Console review
             </span>
           </div>
-
-          {voiceAllowed && (
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                data-testid="billing-voice-cta"
-                onClick={() => setVoiceModalOpen(true)}
-                className="h-7 px-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                title="Voice Billing · Tamil / EN / Tanglish"
-                aria-label="Voice Billing"
-              >
-                <Mic className="w-3 h-3" aria-hidden="true" />
-                <span>Voice</span>
-              </button>
-            </div>
-          )}
-        </div>
+        )}
 
         <div className={BILLING_ZERO_SCROLL_GRID_CLASS}>
           {/* Primary Billing Canvas (8 cols on desktop) */}
