@@ -11,6 +11,7 @@ import {
 import { TouchQuantityKeypad } from './TouchQuantityKeypad';
 import { playTapCue } from '../utils/soundCues';
 import { getVisibleCategories } from '../utils/inventoryCategories';
+import { classifyTouchKeyboardEvent } from '../utils/touchKeyboardRouting';
 
 interface TouchBillingViewProps {
   categories: Category[];
@@ -49,9 +50,11 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
   // Pointer drag-downward-to-remove state
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragDeltaY, setDragDeltaY] = useState<number>(0);
+  const [asyncKeyError, setAsyncKeyError] = useState<Error | null>(null);
   const dragOriginRef = useRef<{ id: string; startX: number; startY: number } | null>(null);
   const suppressClickIdRef = useRef<string | null>(null);
   const categoryScrollRef = useRef<HTMLDivElement>(null);
+  const productSearchRef = useRef<HTMLInputElement>(null);
 
   const categoryMap = useMemo(() => {
     const map = new Map<string, Category>();
@@ -274,8 +277,6 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
     setQtyMode('DIRECT');
   };
 
-<<<<<<< Updated upstream
-=======
   const latestKeyCtxRef = useRef<{
     soundEnabled: boolean;
     selectedItem: CartItem | null;
@@ -309,72 +310,76 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
   // Main Keyboard (Search: letters & Digit0-9 location=0) vs Side Numpad (Quantity: Numpad0-9 location=3) + Enter confirm
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      const ctx = latestKeyCtxRef.current;
-      if (!ctx) return;
-      const modalOpen = Boolean(document.querySelector('[role="dialog"]'));
-      const activeEl = document.activeElement as HTMLElement | null;
-      const cmd = classifyTouchKeyboardEvent({
-        key: e.key,
-        code: e.code,
-        location: e.location,
-        ctrlKey: e.ctrlKey,
-        altKey: e.altKey,
-        metaKey: e.metaKey,
-        activeElementId: activeEl?.id ?? null,
-        activeElementTag: activeEl?.tagName ?? null,
-        modalOpen,
-      });
+      try {
+        const ctx = latestKeyCtxRef.current;
+        if (!ctx) return;
+        const modalOpen = Boolean(document.querySelector('[role="dialog"]'));
+        const activeEl = document.activeElement as HTMLElement | null;
+        const cmd = classifyTouchKeyboardEvent({
+          key: e.key,
+          code: e.code,
+          location: e.location,
+          ctrlKey: e.ctrlKey,
+          altKey: e.altKey,
+          metaKey: e.metaKey,
+          activeElementId: activeEl?.id ?? null,
+          activeElementTag: activeEl?.tagName ?? null,
+          modalOpen,
+        });
 
-      if (cmd.action === 'none') return;
+        if (cmd.action === 'none') return;
 
-      if (cmd.action === 'numpad_digit') {
-        e.preventDefault();
-        playTapCue(ctx.soundEnabled);
-        ctx.handleKeypadDigit(cmd.digit);
-      } else if (cmd.action === 'numpad_mode') {
-        e.preventDefault();
-        playTapCue(ctx.soundEnabled);
-        ctx.handleKeypadMode(cmd.mode);
-      } else if (cmd.action === 'numpad_confirm') {
-        e.preventDefault();
-        playTapCue(ctx.soundEnabled);
-        if (ctx.selectedItem) {
-          ctx.handleKeypadConfirm();
-        } else if (ctx.filteredProducts.length > 0) {
-          ctx.handleTileClick(ctx.filteredProducts[0]);
-        }
-      } else if (cmd.action === 'search_char') {
-        e.preventDefault();
-        setProductSearch((prev) => prev + cmd.char);
-        setPage(1);
-      } else if (cmd.action === 'search_backspace') {
-        e.preventDefault();
-        if (ctx.productSearch.length > 0) {
-          setProductSearch((prev) => prev.slice(0, -1));
+        if (cmd.action === 'numpad_digit') {
+          e.preventDefault();
+          playTapCue(ctx.soundEnabled);
+          ctx.handleKeypadDigit(cmd.digit);
+        } else if (cmd.action === 'numpad_mode') {
+          e.preventDefault();
+          playTapCue(ctx.soundEnabled);
+          ctx.handleKeypadMode(cmd.mode);
+        } else if (cmd.action === 'numpad_confirm') {
+          e.preventDefault();
+          playTapCue(ctx.soundEnabled);
+          if (ctx.selectedItem) {
+            ctx.handleKeypadConfirm();
+          } else if (ctx.filteredProducts.length > 0) {
+            ctx.handleTileClick(ctx.filteredProducts[0]);
+          }
+        } else if (cmd.action === 'search_char') {
+          e.preventDefault();
+          setProductSearch((prev) => prev + cmd.char);
           setPage(1);
-        } else {
-          ctx.handleKeypadBackspace();
+        } else if (cmd.action === 'search_backspace') {
+          e.preventDefault();
+          if (ctx.productSearch.length > 0) {
+            setProductSearch((prev) => prev.slice(0, -1));
+            setPage(1);
+          } else {
+            ctx.handleKeypadBackspace();
+          }
+        } else if (cmd.action === 'main_enter') {
+          e.preventDefault();
+          playTapCue(ctx.soundEnabled);
+          if (ctx.digitBuffer !== '' || ctx.qtyMode !== 'DIRECT') {
+            ctx.handleKeypadConfirm();
+          } else if (ctx.productSearch.trim() !== '' && ctx.filteredProducts.length > 0) {
+            ctx.handleTileClick(ctx.filteredProducts[0]);
+            setProductSearch('');
+            setPage(1);
+          } else if (ctx.selectedItem) {
+            ctx.handleKeypadConfirm();
+          }
+        } else if (cmd.action === 'escape') {
+          e.preventDefault();
+          if (ctx.digitBuffer !== '' || ctx.qtyMode !== 'DIRECT') {
+            ctx.handleKeypadClear();
+          } else if (ctx.productSearch) {
+            setProductSearch('');
+            setPage(1);
+          }
         }
-      } else if (cmd.action === 'main_enter') {
-        e.preventDefault();
-        playTapCue(ctx.soundEnabled);
-        if (ctx.digitBuffer !== '' || ctx.qtyMode !== 'DIRECT') {
-          ctx.handleKeypadConfirm();
-        } else if (ctx.productSearch.trim() !== '' && ctx.filteredProducts.length > 0) {
-          ctx.handleTileClick(ctx.filteredProducts[0]);
-          setProductSearch('');
-          setPage(1);
-        } else if (ctx.selectedItem) {
-          ctx.handleKeypadConfirm();
-        }
-      } else if (cmd.action === 'escape') {
-        e.preventDefault();
-        if (ctx.digitBuffer !== '' || ctx.qtyMode !== 'DIRECT') {
-          ctx.handleKeypadClear();
-        } else if (ctx.productSearch) {
-          setProductSearch('');
-          setPage(1);
-        }
+      } catch (err) {
+        setAsyncKeyError(err instanceof Error ? err : new Error(String(err)));
       }
     };
 
@@ -382,7 +387,10 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
->>>>>>> Stashed changes
+  if (asyncKeyError) {
+    throw asyncKeyError;
+  }
+
   return (
     <div
       data-testid="touch-billing-view"
@@ -430,7 +438,9 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
               aria-hidden="true"
             />
             <input
+              ref={productSearchRef}
               id="touch-product-search"
+              data-testid="touch-product-search"
               type="text"
               value={productSearch}
               onChange={(e) => {
@@ -681,9 +691,9 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
                         </span>
                       )}
 
-                      {/* Image OR Shortcut Tile */}
+                      {/* Compact Image OR Shortcut Tile */}
                       {showImage ? (
-                        <div className="w-full aspect-[4/3] bg-slate-100 overflow-hidden border-b border-slate-100">
+                        <div className="w-full h-11 sm:h-14 bg-slate-100 overflow-hidden border-b border-slate-100">
                           <img
                             src={product.image}
                             alt={product.shortName}
@@ -698,7 +708,7 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
                         </div>
                       ) : (
                         <div
-                          className={`w-full aspect-[4/3] px-1.5 py-1 flex flex-col items-center justify-center gap-0.5 border-b border-slate-100 ${
+                          className={`w-full h-11 sm:h-14 px-1.5 py-1 flex flex-col items-center justify-center gap-0.5 border-b border-slate-100 ${
                             cat?.accentBg ?? 'bg-slate-100'
                           }`}
                         >

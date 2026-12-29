@@ -250,12 +250,12 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
   return (
     <div
       data-testid="normal-billing-view"
-      className="h-full min-h-0 flex flex-col gap-2 overflow-hidden"
+      className="w-full max-w-full min-w-0 h-full min-h-0 flex flex-col gap-1.5 sm:gap-2 overflow-hidden overflow-x-hidden"
     >
       {/* Fast Keyboard-First Entry Bar */}
       <div
         ref={containerRef}
-        className="shrink-0 bg-white border border-slate-200 rounded-xl p-2.5 sm:p-3.5 space-y-2"
+        className="w-full max-w-full min-w-0 shrink-0 bg-white border border-slate-200 rounded-xl p-2 sm:p-3 space-y-1.5 sm:space-y-2"
       >
         <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2.5">
           {/* Search Input */}
@@ -603,8 +603,8 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
       </div>
 
       {/* Invoice Line Items Table */}
-      <div className="flex-1 min-h-0 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
-        <div className="shrink-0 px-3.5 py-2 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
+      <div className="w-full max-w-full min-w-0 flex-1 min-h-0 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
+        <div className="shrink-0 px-3 sm:px-3.5 py-2 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
           <h2 className="text-xs font-bold text-slate-800 tracking-tight">
             Invoice Line Items
           </h2>
@@ -614,7 +614,7 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
         </div>
 
         {cart.length === 0 ? (
-          <div className="px-4 py-6 text-center flex-1 flex flex-col items-center justify-center">
+          <div className="px-4 py-6 pb-20 lg:pb-6 text-center flex-1 flex flex-col items-center justify-center">
             <p className="text-sm font-semibold text-slate-800">
               Ready for fast keyboard billing
             </p>
@@ -623,18 +623,18 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
             </p>
           </div>
         ) : (
-          <div className="flex-1 min-h-0 overflow-auto ks-scroll-y">
-            <table className="w-full text-left border-collapse">
+          <div className="flex-1 min-h-0 w-full max-w-full overflow-y-auto overflow-x-hidden lg:overflow-x-auto ks-scroll-y pb-20 lg:pb-0">
+            <table className="w-full max-w-full table-fixed sm:table-auto text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/40 text-[11px] font-semibold text-slate-500">
-                  <th className="py-2.5 pl-4 pr-2 w-10">#</th>
-                  <th className="py-2.5 px-2 min-w-[200px]">Item Description</th>
-                  <th className="py-2.5 px-2 text-center w-32">Qty</th>
-                  <th className="py-2.5 px-2 text-right w-28">Rate (₹)</th>
-                  <th className="py-2.5 px-2 text-right w-20">Disc %</th>
-                  <th className="py-2.5 px-2 text-right w-16">GST</th>
-                  <th className="py-2.5 px-2 text-right w-32">Amount</th>
-                  <th className="py-2.5 pl-2 pr-4 text-right w-10">
+                  <th className="hidden sm:table-cell py-2.5 pl-4 pr-2 w-10">#</th>
+                  <th className="py-2 sm:py-2.5 px-2.5 sm:px-2 min-w-0 sm:min-w-[200px]">Item Description</th>
+                  <th className="py-2 sm:py-2.5 px-1.5 sm:px-2 text-center w-24 sm:w-32">Qty</th>
+                  <th className="hidden md:table-cell py-2.5 px-2 text-right w-28">Rate (₹)</th>
+                  <th className="hidden md:table-cell py-2.5 px-2 text-right w-20">Disc %</th>
+                  <th className="hidden md:table-cell py-2.5 px-2 text-right w-16">GST</th>
+                  <th className="py-2 sm:py-2.5 px-2 text-right w-20 sm:w-32">Amount</th>
+                  <th className="py-2 sm:py-2.5 pl-1 pr-2 sm:pl-2 sm:pr-4 text-right w-8 sm:w-10">
                     <span className="sr-only">Remove</span>
                   </th>
                 </tr>
@@ -648,24 +648,24 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
                       key={`${item.productId}-${item.rate}`}
                       className="hover:bg-slate-50/80 transition-colors"
                     >
-                      <td className="py-2.5 pl-4 pr-2 font-mono tabular-nums text-xs text-slate-400">
+                      <td className="hidden sm:table-cell py-2.5 pl-4 pr-2 font-mono tabular-nums text-xs text-slate-400">
                         {idx + 1}
                       </td>
-                      <td className="py-2.5 px-2">
-                        <div className="font-semibold text-slate-900 text-xs sm:text-sm leading-snug">
+                      <td className="py-2 sm:py-2.5 px-2.5 sm:px-2 min-w-0">
+                        <div className="font-semibold text-slate-900 text-xs sm:text-sm leading-snug truncate">
                           {item.name}
                         </div>
-                        <div className="text-[11px] text-slate-500 font-mono">
-                          #{item.plu} · {item.sku} · {item.unit}
+                        <div className="text-[10.5px] sm:text-[11px] text-slate-500 font-mono truncate">
+                          #{item.plu} · <span className="md:hidden">{formatCurrency(item.rate)} · </span>{item.unit}
                         </div>
                       </td>
-                      <td className="py-2.5 px-2">
+                      <td className="py-2 sm:py-2.5 px-1 sm:px-2 text-center">
                         <div className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white">
                           <button
                             type="button"
                             onClick={() => onUpdateQty(item.productId, item.qty - 1, item.rate)}
                             aria-label={`Decrease quantity for ${item.shortName}`}
-                            className="w-7 h-7 flex items-center justify-center text-slate-600 hover:bg-slate-100 rounded-l-lg cursor-pointer"
+                            className="w-6 h-7 sm:w-7 flex items-center justify-center text-slate-600 hover:bg-slate-100 rounded-l-lg cursor-pointer"
                           >
                             <Minus className="w-3 h-3" aria-hidden="true" />
                           </button>
@@ -684,19 +684,19 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
                                 onUpdateQty(item.productId, v, item.rate);
                               }
                             }}
-                            className="w-12 h-7 text-center font-mono tabular-nums text-xs font-semibold text-slate-900 focus:outline-none"
+                            className="w-9 sm:w-12 h-7 text-center font-mono tabular-nums text-xs font-semibold text-slate-900 focus:outline-none"
                           />
                           <button
                             type="button"
                             onClick={() => onUpdateQty(item.productId, item.qty + 1, item.rate)}
                             aria-label={`Increase quantity for ${item.shortName}`}
-                            className="w-7 h-7 flex items-center justify-center text-slate-600 hover:bg-slate-100 rounded-r-lg cursor-pointer"
+                            className="w-6 h-7 sm:w-7 flex items-center justify-center text-slate-600 hover:bg-slate-100 rounded-r-lg cursor-pointer"
                           >
                             <Plus className="w-3 h-3" aria-hidden="true" />
                           </button>
                         </div>
                       </td>
-                      <td className="py-2.5 px-2 text-right">
+                      <td className="hidden md:table-cell py-2.5 px-2 text-right">
                         <input
                           type="number"
                           min={0}
@@ -709,7 +709,7 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
                           className="w-24 h-7 px-2 text-right rounded-md border border-slate-200 bg-white font-mono tabular-nums text-xs font-medium text-slate-900 focus:border-blue-600 focus:outline-none"
                         />
                       </td>
-                      <td className="py-2.5 px-2 text-right">
+                      <td className="hidden md:table-cell py-2.5 px-2 text-right">
                         <input
                           type="number"
                           min={0}
@@ -723,18 +723,18 @@ export const NormalBillingView: React.FC<NormalBillingViewProps> = ({
                           className="w-16 h-7 px-1.5 text-right rounded-md border border-slate-200 bg-white font-mono tabular-nums text-xs text-slate-800 focus:border-blue-600 focus:outline-none"
                         />
                       </td>
-                      <td className="py-2.5 px-2 text-right font-mono tabular-nums text-xs text-slate-500">
+                      <td className="hidden md:table-cell py-2.5 px-2 text-right font-mono tabular-nums text-xs text-slate-500">
                         {taxEnabled ? `${item.taxRate}%` : '0%'}
                       </td>
-                      <td className="py-2.5 px-2 text-right font-mono tabular-nums text-xs sm:text-sm font-bold text-slate-900">
+                      <td className="py-2 sm:py-2.5 px-1.5 sm:px-2 text-right font-mono tabular-nums text-xs sm:text-sm font-bold text-slate-900 whitespace-nowrap">
                         {formatCurrency(metrics.lineTotal)}
                       </td>
-                      <td className="py-2.5 pl-2 pr-4 text-right">
+                      <td className="py-2 sm:py-2.5 pl-1 pr-2 sm:pl-2 sm:pr-4 text-right">
                         <button
                           type="button"
                           onClick={() => onRemoveItem(item.productId, item.rate)}
                           aria-label={`Remove ${item.shortName}`}
-                          className="p-1.5 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
+                          className="p-1 sm:p-1.5 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                         </button>

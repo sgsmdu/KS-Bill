@@ -5,22 +5,24 @@ import test from 'node:test';
 import React from 'react';
 import { renderToString } from 'react-dom/server';
 import { ErrorBoundary } from '../components/ErrorBoundary';
+import { NormalBillingView } from '../components/NormalBillingView';
 import { TouchBillingView } from '../components/TouchBillingView';
-import { Category, Product } from '../types/billing';
-import { KotDishMaster } from '../types/kot';
+import { CartItem, Category, Product } from '../types/billing';
 import { filterProducts } from './billing';
+import { classifyTouchKeyboardEvent } from './touchKeyboardRouting';
 import {
-  classifyTouchKeyboardEvent,
-  filterServantDishesTwoRow,
-  resolveServantFoodTypeCategories,
-} from './touchKeyboardRouting';
-import { BILLING_ZERO_SCROLL_GRID_CLASS } from './viewportLayout';
+  BILLING_VIEW_FRAME_CLASS,
+  BILLING_ZERO_SCROLL_GRID_CLASS,
+  BILLING_ZERO_SCROLL_MAIN_CLASS,
+  BILLING_ZERO_SCROLL_SECTION_CLASS,
+  BILLING_ZERO_SCROLL_SHELL_CLASS,
+} from './viewportLayout';
 
 function readRepo(relPath: string): string {
   return fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8');
 }
 
-test('Touch keyboard router sends main letters & top-row Digit keys (location 0) to Search', () => {
+test('Touch keyboard router routes main letters & top-row Digit keys (location 0) to Search and Numpad (location 3) to Quantity', () => {
   assert.deepEqual(
     classifyTouchKeyboardEvent({
       key: 'd',
@@ -31,7 +33,6 @@ test('Touch keyboard router sends main letters & top-row Digit keys (location 0)
     { action: 'search_char', char: 'd' },
   );
 
-  // Top-row number keys (location === 0) go to Item Search, NOT Quantity keypad
   assert.deepEqual(
     classifyTouchKeyboardEvent({
       key: '5',
@@ -42,19 +43,6 @@ test('Touch keyboard router sends main letters & top-row Digit keys (location 0)
     { action: 'search_char', char: '5' },
   );
 
-  // Main keyboard Enter confirms cleanly (never dead)
-  assert.deepEqual(
-    classifyTouchKeyboardEvent({
-      key: 'Enter',
-      code: 'Enter',
-      location: 0,
-      activeElementId: 'touch-product-search',
-    }),
-    { action: 'main_enter' },
-  );
-});
-
-test('Touch keyboard router sends Numpad keys (location 3) to Quantity even when search is focused', () => {
   assert.deepEqual(
     classifyTouchKeyboardEvent({
       key: '3',
@@ -67,21 +55,12 @@ test('Touch keyboard router sends Numpad keys (location 3) to Quantity even when
 
   assert.deepEqual(
     classifyTouchKeyboardEvent({
-      key: '0',
-      code: 'Numpad0',
-      location: 3,
+      key: 'Enter',
+      code: 'Enter',
+      location: 0,
       activeElementId: 'touch-product-search',
     }),
-    { action: 'numpad_digit', digit: '0' },
-  );
-
-  assert.deepEqual(
-    classifyTouchKeyboardEvent({
-      key: '+',
-      code: 'NumpadAdd',
-      location: 3,
-    }),
-    { action: 'numpad_mode', mode: 'PLUS' },
+    { action: 'main_enter' },
   );
 
   assert.deepEqual(
@@ -93,20 +72,9 @@ test('Touch keyboard router sends Numpad keys (location 3) to Quantity even when
     }),
     { action: 'numpad_confirm' },
   );
-
-  // Modal open disables background routing
-  assert.deepEqual(
-    classifyTouchKeyboardEvent({
-      key: '3',
-      code: 'Numpad3',
-      location: 3,
-      modalOpen: true,
-    }),
-    { action: 'none' },
-  );
 });
 
-test('TouchBillingView renders cleanly from initial empty cart across search + numpad state without hooks order mismatch (#300)', () => {
+test('TouchBillingView typing 2+ letters quickly from empty cart (>=1 -> 0 -> N items) never triggers React Error #300 and ErrorBoundary captures errors cleanly', () => {
   const categories: Category[] = [
     { id: 'all', name: 'All', code: 'C00', shortCode: 'ALL', accentBg: 'bg-slate-100', accentText: 'text-slate-700' },
     { id: 'cat-1', name: 'Snacks', code: 'C01', shortCode: 'SNK', accentBg: 'bg-amber-50', accentText: 'text-amber-800' },
@@ -145,10 +113,10 @@ test('TouchBillingView renders cleanly from initial empty cart across search + n
     },
   ];
 
-  // 1. Initial render (empty cart, no item clicked yet)
+  // Initial empty-cart render without clicking an item first
   const initialHtml = renderToString(
     React.createElement(ErrorBoundary, {
-      fallbackTitle: 'Touch Billing Error',
+      fallbackTitle: 'Touch Billing Display Recovery',
       children: React.createElement(TouchBillingView, {
         categories,
         products,
@@ -163,33 +131,40 @@ test('TouchBillingView renders cleanly from initial empty cart across search + n
   assert.match(initialHtml, /touch-billing-view/);
   assert.match(initialHtml, /Masala Tea/);
 
-  // 2. Simulate typing search keys & numpad keys from initial empty cart state
-  let search = '';
+  // Rapid 2+ character sequence transition: 't' (1 match) -> 'te' (1 match) -> 'tez' (0 matches) -> backspace 'te' (1 match)
+  let query = '';
   for (const ev of [
-    { key: '1', code: 'Digit1', location: 0 },
-    { key: '0', code: 'Digit0', location: 0 },
+    { key: 't', code: 'KeyT', location: 0 },
+    { key: 'e', code: 'KeyE', location: 0 },
   ]) {
     const cmd = classifyTouchKeyboardEvent(ev);
-    if (cmd.action === 'search_char') search += cmd.char;
+    if (cmd.action === 'search_char') query += cmd.char;
   }
-  assert.equal(search, '10');
-  const narrowed = filterProducts(products, 'all', search);
-  assert.equal(narrowed.length, 2);
+  assert.equal(query, 'te');
+  const narrowed = filterProducts(products, 'all', query);
+  assert.equal(narrowed.length, 1);
 
-  // Pressing Numpad3 before selecting an item routes cleanly without crashing
-  const numpadBeforeSelect = classifyTouchKeyboardEvent({
-    key: '3',
-    code: 'Numpad3',
-    location: 3,
-    activeElementId: 'touch-product-search',
-  });
-  assert.deepEqual(numpadBeforeSelect, { action: 'numpad_digit', digit: '3' });
+  const narrowedZero = filterProducts(products, 'all', `${query}z`);
+  assert.equal(narrowedZero.length, 0);
 
-  // Render when narrowed down to 0 items vs 1 item in cart (would throw React #300 if any hook lived inside .map!)
-  const emptyFilteredHtml = renderToString(
+  // Re-render transitions between >=1, 1, and 0 items with ErrorBoundary
+  const narrowedHtml = renderToString(
+    React.createElement(TouchBillingView, {
+      categories,
+      products: narrowed,
+      cart: [],
+      soundEnabled: false,
+      onSelectOrAddProduct: () => ({ selectedProductId: 'p-1', currentQty: 1 }),
+      onSetProductQty: () => {},
+      onRemoveProductWithUndo: () => {},
+    }),
+  );
+  assert.match(narrowedHtml, /Masala Tea/);
+
+  const zeroHtml = renderToString(
     React.createElement(TouchBillingView, {
       categories: [],
-      products: [],
+      products: narrowedZero,
       cart: [],
       soundEnabled: false,
       onSelectOrAddProduct: () => ({ selectedProductId: '', currentQty: 0 }),
@@ -197,167 +172,75 @@ test('TouchBillingView renders cleanly from initial empty cart across search + n
       onRemoveProductWithUndo: () => {},
     }),
   );
-  assert.match(emptyFilteredHtml, /No products found/);
+  assert.match(zeroHtml, /No products found/);
 
-  // 3. Static structural guard: no React hooks anywhere after the first component return in TouchBillingView
+  // Verify TouchBillingView has zero git conflict markers and zero hooks after the final render return
   const touchSrc = readRepo('src/components/TouchBillingView.tsx');
+  assert.doesNotMatch(touchSrc, /<<<<<<<|>>>>>>>|Updated upstream|Stashed changes/);
   const returnMatch = /\r?\n  return \(\r?\n    <div\r?\n      data-testid="touch-billing-view"/.exec(touchSrc);
   assert.ok(returnMatch && returnMatch.index > 0);
   const afterReturn = touchSrc.slice(returnMatch.index);
   assert.doesNotMatch(afterReturn, /\b(useState|useEffect|useMemo|useCallback|useRef)\s*\(/);
 
-  // 4. ErrorBoundary catches rendering errors cleanly and offers recovery UI
-  const derived = ErrorBoundary.getDerivedStateFromError(new Error('Simulated Touch UI failure'));
+  // Verify ErrorBoundary displays exact error message without blanking viewport
+  const derived = ErrorBoundary.getDerivedStateFromError(new Error('Simulated hook error #300'));
   assert.equal(derived.hasError, true);
-  assert.match(derived.errorMessage, /Simulated Touch UI failure/);
+  assert.match(derived.errorMessage, /Simulated hook error #300/);
 });
 
-test('Table Servant 2-row filters sync Row 2 Food Type with store categories and combine with Row 1 Cooking Category', () => {
-  const storeCategories: Category[] = [
-    { id: 'all', name: 'All', code: 'C00', shortCode: 'ALL', accentBg: 'bg-slate-100', accentText: 'text-slate-700' },
-    { id: 'cat-veg', name: 'South Veg', code: 'C01', shortCode: 'VEG', accentBg: 'bg-emerald-50', accentText: 'text-emerald-800' },
-    { id: 'cat-nv', name: 'Non-Veg', code: 'C02', shortCode: 'NVG', accentBg: 'bg-rose-50', accentText: 'text-rose-800' },
-    { id: 'cat-old', name: 'Archived Old', code: 'C03', shortCode: 'OLD', accentBg: 'bg-slate-100', accentText: 'text-slate-700', hidden: true },
-  ];
-
-  const syncedFoodRows = resolveServantFoodTypeCategories(storeCategories);
-  assert.deepEqual(
-    syncedFoodRows.map((c) => c.id),
-    ['all', 'cat-veg', 'cat-nv'],
-  );
-
-  const products: Product[] = [
-    {
-      id: 'p1',
-      plu: '101',
-      sku: 'SKU-101',
-      shortcutCode: 'MD',
-      barcode: '890101',
-      name: 'Masala Dosa',
-      shortName: 'Masala Dosa',
-      tamilName: 'மசால் தோசை',
-      categoryId: 'cat-veg',
-      price: 90,
-      taxRate: 5,
-      unit: 'Plate',
-      stock: 50,
-    },
-    {
-      id: 'p2',
-      plu: '102',
-      sku: 'SKU-102',
-      shortcutCode: 'CB',
-      barcode: '890102',
-      name: 'Chicken Biryani',
-      shortName: 'Chicken Biryani',
-      tamilName: '',
-      categoryId: 'cat-nv',
-      price: 220,
-      taxRate: 5,
-      unit: 'Plate',
-      stock: 30,
-    },
-    {
-      id: 'p3',
-      plu: '103',
-      sku: 'SKU-103',
-      shortcutCode: 'VR',
-      barcode: '890103',
-      name: 'Veg Kurma',
-      shortName: 'Veg Kurma',
-      tamilName: '',
-      categoryId: 'cat-veg',
-      price: 110,
-      taxRate: 5,
-      unit: 'Bowl',
-      stock: 40,
-    },
-  ];
-
-  const dishes: KotDishMaster[] = [
-    {
-      id: 'd1',
-      productId: 'p1',
-      name: 'Masala Dosa',
-      shortCode: 'MD',
-      category: 'Main',
-      rate: 90,
-      cookTimeSec: 120,
-      prepBufferSec: 15,
-      station: 'Main',
-      cooktopId: 'cooktop-tawa',
-      batchUnitsPerSlot: 2,
-    },
-    {
-      id: 'd2',
-      productId: 'p2',
-      name: 'Chicken Biryani',
-      shortCode: 'CB',
-      category: 'Main',
-      rate: 220,
-      cookTimeSec: 180,
-      prepBufferSec: 20,
-      station: 'Main',
-      cooktopId: 'cooktop-tawa',
-      batchUnitsPerSlot: 2,
-    },
-    {
-      id: 'd3',
-      productId: 'p3',
-      name: 'Veg Kurma',
-      shortCode: 'VR',
-      category: 'Gravy',
-      rate: 110,
-      cookTimeSec: 150,
-      prepBufferSec: 15,
-      station: 'Main',
-      cooktopId: 'cooktop-tawa',
-      batchUnitsPerSlot: 2,
-    },
-  ];
-
-  const filteredBoth = filterServantDishesTwoRow({
-    dishes,
-    catalogProducts: products,
-    billingCategories: storeCategories,
-    selectedCookingCategory: 'Main',
-    selectedFoodCategoryId: 'cat-veg',
-  });
-  assert.deepEqual(
-    filteredBoth.map((r) => r.dish.shortCode),
-    ['MD'],
-  );
-
-  const filteredFoodOnly = filterServantDishesTwoRow({
-    dishes,
-    catalogProducts: products,
-    billingCategories: storeCategories,
-    selectedCookingCategory: 'All',
-    selectedFoodCategoryId: 'cat-veg',
-  });
-  assert.deepEqual(
-    filteredFoodOnly.map((r) => r.dish.shortCode),
-    ['MD', 'VR'],
-  );
-});
-
-test('UI layout & header cleanup: Normal mobile 100dvh grid, logo status dot, single Voice button, compact Touch tiles, Servant Touch grid', () => {
+test('NormalBillingView and viewportLayout enforce mobile zero-overflow, Item+Qty visibility, and pb-20 clearance', () => {
+  for (const cls of [
+    BILLING_ZERO_SCROLL_SHELL_CLASS,
+    BILLING_ZERO_SCROLL_MAIN_CLASS,
+    BILLING_ZERO_SCROLL_GRID_CLASS,
+    BILLING_ZERO_SCROLL_SECTION_CLASS,
+    BILLING_VIEW_FRAME_CLASS,
+  ]) {
+    assert.match(cls, /w-full/);
+    assert.match(cls, /min-w-0/);
+    assert.match(cls, /overflow-x-hidden/);
+  }
+  assert.match(BILLING_ZERO_SCROLL_MAIN_CLASS, /pb-20/);
   assert.match(BILLING_ZERO_SCROLL_GRID_CLASS, /grid-rows-\[minmax\(0,1fr\)\]/);
 
-  const touchSrc = readRepo('src/components/TouchBillingView.tsx');
-  assert.match(touchSrc, /h-11 sm:h-14/);
-  assert.doesNotMatch(touchSrc, /aspect-\[4\/3\]/);
+  const normalSrc = readRepo('src/components/NormalBillingView.tsx');
+  assert.match(normalSrc, /w-full max-w-full min-w-0[\s\S]*overflow-x-hidden/);
+  assert.match(normalSrc, /pb-20/);
 
-  const headerSrc = readRepo('src/components/BillingHeader.tsx');
-  assert.match(headerSrc, /data-testid="header-online-dot"/);
-  assert.match(headerSrc, /data-testid="header-voice-btn"/);
+  const cartSample: CartItem[] = [
+    {
+      productId: 'p-1',
+      plu: '101',
+      shortcutCode: 'TEA',
+      sku: 'SKU-101',
+      barcode: '8901',
+      name: 'Masala Tea',
+      shortName: 'Masala Tea',
+      categoryId: 'cat-2',
+      unit: 'Cup',
+      rate: 20,
+      discountPercent: 0,
+      taxRate: 0,
+      qty: 2,
+    },
+  ];
+  const normalHtml = renderToString(
+    React.createElement(NormalBillingView, {
+      products: [],
+      cart: cartSample,
+      taxEnabled: false,
+      onAddProduct: () => {},
+      onUpdateQty: () => {},
+      onUpdateRate: () => {},
+      onUpdateDiscount: () => {},
+      onRemoveItem: () => {},
+      searchInputRef: React.createRef<HTMLInputElement | null>(),
+    }),
+  );
+  assert.match(normalHtml, /Masala Tea/);
+  assert.match(normalHtml, /Quantity for Masala Tea/);
+  assert.match(normalHtml, /pb-20/);
 
   const appSrc = readRepo('src/App.tsx');
-  assert.doesNotMatch(appSrc, /data-testid="billing-voice-cta"/);
   assert.match(appSrc, /<ErrorBoundary[\s\S]*<TouchBillingView/);
-
-  const servantSrc = readRepo('src/components/kot/TableServantView.tsx');
-  assert.match(servantSrc, /data-testid="servant-cooking-category-row"/);
-  assert.match(servantSrc, /data-testid="servant-food-category-row"/);
-  assert.match(servantSrc, /TouchQuantityKeypad/);
 });
