@@ -122,6 +122,8 @@ export interface PrinterSettingsConfig {
   thermal80Printer: string;
   thermal58Printer: string;
   defaultDevicePrinter: string;
+  counterPrinterName?: string;
+  directPrintEnabled?: boolean;
   paperSize: InvoiceFormat;
   orientation: PrintOrientation;
   margins: PrintMarginPreset;

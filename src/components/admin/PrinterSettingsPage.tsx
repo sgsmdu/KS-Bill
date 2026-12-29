@@ -13,6 +13,7 @@ import {
   PrintOrientation,
 } from '../../types/adminSettings';
 import { PRINTER_OPTIONS } from '../../utils/adminSettings';
+import { resolveCounterPrinterName, triggerDirectPrint } from '../../utils/directPrint';
 
 interface PrinterSettingsPageProps {
   config: BusinessInvoiceConfig;
@@ -190,6 +191,55 @@ export const PrinterSettingsPage: React.FC<PrinterSettingsPageProps> = ({
                 </option>
               ))}
             </select>
+          </div>
+        </div>
+
+        {/* Counter Printer Pre-Binding & Direct Print */}
+        <div className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Pre-Configured Counter Printer (Local Direct Print)
+            </label>
+            <input
+              type="text"
+              data-testid="counter-printer-name-input"
+              value={printer.counterPrinterName ?? ''}
+              onChange={(e) => updatePrinter('counterPrinterName', e.target.value)}
+              placeholder={resolveCounterPrinterName(config)}
+              className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-0.5">
+            <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                data-testid="direct-print-enabled-toggle"
+                checked={Boolean(printer.directPrintEnabled)}
+                onChange={(e) => updatePrinter('directPrintEnabled', e.target.checked)}
+              />
+              <span>Direct Print (Bypass Preview)</span>
+            </label>
+            <button
+              type="button"
+              data-testid="counter-direct-print-test-btn"
+              onClick={() => {
+                const res = triggerDirectPrint({
+                  target: 'counter',
+                  printerName: resolveCounterPrinterName(config),
+                  content: `TEST COUNTER RECEIPT\nBusiness: ${config.businessName}\nPrinter: ${resolveCounterPrinterName(config)}`,
+                  directPrintEnabled: printer.directPrintEnabled,
+                });
+                if (!res.ok) {
+                  alert(res.error || 'Counter printer test failed.');
+                } else {
+                  onPrintTest();
+                }
+              }}
+              className="h-8 px-3 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[11px] font-bold text-blue-800 cursor-pointer"
+            >
+              Test Direct Print
+            </button>
           </div>
         </div>
       </section>

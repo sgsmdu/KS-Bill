@@ -9,6 +9,7 @@ export interface Category {
   name: string;
   accentBg: string;
   accentText: string;
+  hidden?: boolean;
 }
 
 export type SellMode = 'direct' | 'recipe' | 'service';
@@ -139,6 +140,12 @@ export interface HeldBill {
 
 export type CompletedBillStatus = 'Confirmed' | 'Cancelled' | 'Returned';
 
+export interface SplitPaymentBreakdown {
+  cash: number;
+  upi: number;
+  extra: number;
+}
+
 export interface CompletedBill {
   id?: string;
   businessId?: string;
@@ -152,6 +159,7 @@ export interface CompletedBill {
   paymentMethod: PaymentMethod;
   amountTendered: number;
   changeDue: number;
+  splitBreakdown?: SplitPaymentBreakdown;
   note: string;
   modeUsed: BillingMode;
   status?: CompletedBillStatus;

@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowDownUp,
+  ArrowUp,
   BarChart3,
   Camera,
   ChefHat,
@@ -9,6 +11,7 @@ import {
   ClipboardList,
   CreditCard,
   Edit3,
+  Eye,
   EyeOff,
   FileSpreadsheet,
   FileText,
@@ -40,8 +43,14 @@ import {
 import { formatCurrency } from '../../utils/billing';
 import {
   addBusinessCategory,
+  countProductsInCategory,
   deleteBusinessCategory,
+  getAssignableCategories,
+  hasDefaultItCategories,
   renameBusinessCategory,
+  reorderBusinessCategory,
+  resetDefaultItCategories,
+  toggleHideBusinessCategory,
 } from '../../utils/inventoryCategories';
 import { isRecipeAndWastageEnabled } from '../../utils/shopGating';
 import { getStockStatus, parseProductCsv } from '../../utils/inventoryLogic';
@@ -138,9 +147,21 @@ interface InventoryModuleProps {
   canUsePurchaseOcr?: boolean;
 }
 
-const SAMPLE_CSV = `Name,SellingPrice,PurchasePrice,Stock,Unit,Barcode,Category
+function getSampleCsvForPreset(presetType?: string): string {
+  if (presetType === 'restaurant') {
+    return `Name,SellingPrice,PurchasePrice,Stock,Unit,Barcode,Category
+Masala Dosa,80.00,30,20,Plate,,main
+Fresh Filter Coffee,35.00,12,50,Cup,,beverages`;
+  }
+  if (presetType === 'retail') {
+    return `Name,SellingPrice,PurchasePrice,Stock,Unit,Barcode,Category
+Ponni Raw Rice 5kg,340.00,290,25,Nos,8904101,groceries
+Toor Dal 1kg,165.00,135,30,Pack,,groceries`;
+  }
+  return `Name,SellingPrice,PurchasePrice,Stock,Unit,Barcode,Category
 Dell Monitor 24 Pro,12450.50,9800,8,Nos,8902101,monitors
 Logitech Wireless Combo,1890.00,1350,15,Set,,accessories`;
+}
 
 export const InventoryModule: React.FC<InventoryModuleProps> = ({
   businessId,
@@ -216,12 +237,16 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
   const [payVendorOpen, setPayVendorOpen] = useState(false);
   const [payVendorInitialId, setPayVendorInitialId] = useState<string | undefined>(undefined);
   const [csvOpen, setCsvOpen] = useState(false);
-  const [csvText, setCsvText] = useState(SAMPLE_CSV);
+  const [csvText, setCsvText] = useState(() =>
+    getSampleCsvForPreset(featureFlags.presetType),
+  );
   const [csvSummary, setCsvSummary] = useState<string | null>(null);
   const [categoriesModalOpen, setCategoriesModalOpen] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState('');
   const [editingCatId, setEditingCatId] = useState<string | null>(null);
   const [editingCatName, setEditingCatName] = useState('');
+  const [deleteConfirmCatId, setDeleteConfirmCatId] = useState<string | null>(null);
+  const [deleteReassignCatId, setDeleteReassignCatId] = useState<string>('');
   const [catError, setCatError] = useState<string | null>(null);
 
   const recipeWastageEnabled = isRecipeAndWastageEnabled(featureFlags);
@@ -593,6 +618,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
             disabled={!permissions.canAdd}
             onClick={() => {
               setCsvSummary(null);
+              setCsvText(getSampleCsvForPreset(featureFlags.presetType));
               setCsvOpen(true);
             }}
             className="h-9 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-45 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
@@ -1711,6 +1737,41 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
               </button>
             </div>
             <div className="p-4 space-y-3 text-xs max-h-[75vh] overflow-y-auto">
+              {hasDefaultItCategories(categories) && featureFlags.presetType !== 'computer_shop' && (
+                <div
+                  data-testid="reset-default-it-categories-banner"
+                  className="p-3 rounded-xl border border-amber-300 bg-amber-50 space-y-2"
+                >
+                  <div className="font-bold text-amber-950">
+                    Default IT categories detected (Laptop, CCTV, Printer, Networking...)
+                  </div>
+                  <p className="text-[11px] text-amber-900">
+                    Remove unused electronics defaults and reassign any linked products safely to your store&rsquo;s clean preset categories.
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="reset-default-it-categories-btn"
+                    onClick={() => {
+                      const res = resetDefaultItCategories(
+                        categories,
+                        products,
+                        featureFlags.presetType,
+                      );
+                      setCatError(null);
+                      setDeleteConfirmCatId(null);
+                      if (categoryFilter !== 'all') setCategoryFilter('all');
+                      onUpdateCategories(
+                        res.categories,
+                        res.reassignedCount > 0 ? res.products : undefined,
+                      );
+                    }}
+                    className="h-8 px-3 rounded-lg bg-amber-800 hover:bg-amber-900 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    Reset / Remove Default IT Categories
+                  </button>
+                </div>
+              )}
+
               <div className="flex gap-2">
                 <input
                   type="text"
@@ -1746,51 +1807,166 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
               <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
                 {categories
                   .filter((c) => c.id !== 'all')
-                  .map((cat) => (
-                    <div key={cat.id} className="px-3 py-2 flex items-center justify-between gap-2">
-                      {editingCatId === cat.id ? (
-                        <div className="flex-1 flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            value={editingCatName}
-                            onChange={(e) => setEditingCatName(e.target.value)}
-                            className="flex-1 h-7 px-2 rounded border border-blue-400 text-xs"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const res = renameBusinessCategory(
-                                categories,
-                                cat.id,
-                                editingCatName,
-                              );
-                              if (!res.ok) {
-                                setCatError(res.error || 'Rename failed.');
-                                return;
-                              }
-                              setCatError(null);
-                              setEditingCatId(null);
-                              onUpdateCategories(res.categories);
-                            }}
-                            className="text-emerald-700 font-bold cursor-pointer"
-                          >
-                            Save
-                          </button>
+                  .map((cat) => {
+                    const refCount = countProductsInCategory(products, cat.id);
+                    const otherTargets = getAssignableCategories(categories).filter(
+                      (c) => c.id !== cat.id,
+                    );
+                    return (
+                      <div key={cat.id} className="px-3 py-2 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          {editingCatId === cat.id ? (
+                            <div className="flex-1 flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={editingCatName}
+                                onChange={(e) => setEditingCatName(e.target.value)}
+                                className="flex-1 h-7 px-2 rounded border border-blue-400 text-xs"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const res = renameBusinessCategory(
+                                    categories,
+                                    cat.id,
+                                    editingCatName,
+                                  );
+                                  if (!res.ok) {
+                                    setCatError(res.error || 'Rename failed.');
+                                    return;
+                                  }
+                                  setCatError(null);
+                                  setEditingCatId(null);
+                                  onUpdateCategories(res.categories);
+                                }}
+                                className="text-emerald-700 font-bold cursor-pointer"
+                              >
+                                Save
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <div className="min-w-0 flex items-center gap-1.5">
+                                <span
+                                  className={`font-semibold truncate ${
+                                    cat.hidden ? 'line-through text-slate-400' : 'text-slate-900'
+                                  }`}
+                                >
+                                  {cat.name}
+                                </span>
+                                <span className="text-[10.5px] font-mono text-slate-400">
+                                  ({refCount} item{refCount === 1 ? '' : 's'})
+                                </span>
+                                {cat.hidden && (
+                                  <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px] font-bold">
+                                    Hidden
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  title="Move up"
+                                  onClick={() => {
+                                    const res = reorderBusinessCategory(categories, cat.id, 'up');
+                                    if (res.ok) onUpdateCategories(res.categories);
+                                  }}
+                                  className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                >
+                                  <ArrowUp className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title="Move down"
+                                  onClick={() => {
+                                    const res = reorderBusinessCategory(categories, cat.id, 'down');
+                                    if (res.ok) onUpdateCategories(res.categories);
+                                  }}
+                                  className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                >
+                                  <ArrowDown className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingCatId(cat.id);
+                                    setEditingCatName(cat.name);
+                                  }}
+                                  className="text-blue-700 hover:underline font-semibold cursor-pointer"
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const res = toggleHideBusinessCategory(
+                                      categories,
+                                      cat.id,
+                                      !cat.hidden,
+                                    );
+                                    if (!res.ok) {
+                                      setCatError(res.error || 'Hide toggle failed.');
+                                      return;
+                                    }
+                                    setCatError(null);
+                                    if (!cat.hidden && categoryFilter === cat.id) {
+                                      setCategoryFilter('all');
+                                    }
+                                    onUpdateCategories(res.categories);
+                                  }}
+                                  className="text-amber-700 hover:underline font-semibold cursor-pointer"
+                                >
+                                  {cat.hidden ? 'Show' : 'Hide'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (refCount > 0) {
+                                      setDeleteConfirmCatId(cat.id);
+                                      setDeleteReassignCatId(otherTargets[0]?.id ?? '');
+                                      return;
+                                    }
+                                    const res = deleteBusinessCategory(
+                                      categories,
+                                      cat.id,
+                                      products,
+                                    );
+                                    if (!res.ok) {
+                                      setCatError(res.error || 'Delete failed.');
+                                      return;
+                                    }
+                                    setCatError(null);
+                                    if (categoryFilter === cat.id) setCategoryFilter('all');
+                                    onUpdateCategories(res.categories, res.products);
+                                  }}
+                                  className="text-rose-600 hover:underline font-semibold cursor-pointer"
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            </>
+                          )}
                         </div>
-                      ) : (
-                        <>
-                          <span className="font-semibold text-slate-900">{cat.name}</span>
-                          <div className="flex items-center gap-2 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingCatId(cat.id);
-                                setEditingCatName(cat.name);
-                              }}
-                              className="text-blue-700 hover:underline font-semibold cursor-pointer"
+
+                        {deleteConfirmCatId === cat.id && (
+                          <div
+                            data-testid={`cat-reassign-prompt-${cat.id}`}
+                            className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 flex flex-wrap items-center gap-2 text-[11px]"
+                          >
+                            <span className="font-semibold text-amber-950">
+                              Reassign {refCount} item(s) to:
+                            </span>
+                            <select
+                              value={deleteReassignCatId}
+                              onChange={(e) => setDeleteReassignCatId(e.target.value)}
+                              className="h-7 px-2 rounded border border-amber-300 bg-white text-xs"
                             >
-                              Edit
-                            </button>
+                              {otherTargets.map((t) => (
+                                <option key={t.id} value={t.id}>
+                                  {t.name}
+                                </option>
+                              ))}
+                            </select>
                             <button
                               type="button"
                               onClick={() => {
@@ -1798,24 +1974,47 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
                                   categories,
                                   cat.id,
                                   products,
+                                  {
+                                    reassignToId: deleteReassignCatId,
+                                    requireExplicitIfReferenced: true,
+                                  },
                                 );
                                 if (!res.ok) {
-                                  setCatError(res.error || 'Delete failed.');
+                                  setCatError(res.error || 'Reassign & delete failed.');
                                   return;
                                 }
+                                setDeleteConfirmCatId(null);
                                 setCatError(null);
                                 if (categoryFilter === cat.id) setCategoryFilter('all');
                                 onUpdateCategories(res.categories, res.products);
                               }}
-                              className="text-rose-600 hover:underline font-semibold cursor-pointer"
+                              className="h-7 px-2.5 rounded bg-rose-600 text-white font-bold cursor-pointer"
                             >
-                              Delete
+                              Reassign &amp; Delete
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const res = toggleHideBusinessCategory(categories, cat.id, true);
+                                setDeleteConfirmCatId(null);
+                                if (res.ok) onUpdateCategories(res.categories);
+                              }}
+                              className="h-7 px-2.5 rounded border border-slate-300 bg-white text-slate-700 font-semibold cursor-pointer"
+                            >
+                              Archive / Hide Instead
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeleteConfirmCatId(null)}
+                              className="text-slate-500 font-semibold ml-auto cursor-pointer"
+                            >
+                              Cancel
                             </button>
                           </div>
-                        </>
-                      )}
-                    </div>
-                  ))}
+                        )}
+                      </div>
+                    );
+                  })}
               </div>
             </div>
           </div>
@@ -1828,6 +2027,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
         businessId={businessId}
         featureFlags={featureFlags}
         categories={categories}
+        onUpdateCategories={onUpdateCategories}
         kotEnabled={kotEnabled}
         kotDishCategories={kotDishCategories}
         existingProducts={products}

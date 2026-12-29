@@ -24,6 +24,7 @@ import { CustomerModal } from './components/CustomerModal';
 import { MachineBillingView } from './components/MachineBillingView';
 import { NormalBillingView } from './components/NormalBillingView';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { PostPayDispatchModal } from './components/PostPayDispatchModal';
 import { ReceiptModal } from './components/ReceiptModal';
 import { ReissueBillModal } from './components/ReissueBillModal';
 import { ScanBillingView } from './components/ScanBillingView';
@@ -75,6 +76,8 @@ import { KotBusinessBucket, KotLocalStaffAccount, KotStaffRole, KotTicket } from
 import {
   authenticateKotLocalStaff,
   deductStockForKotLines,
+  formatSortedPaperKot,
+  getPrinterRoutingForTicket,
   isKotStoreLoginAllowed,
   isParcelKotAllowed,
   resolveEmailLinkedSubAccountPrompt,
@@ -82,6 +85,8 @@ import {
   transferStoreRoomToKitchenStock,
   upsertKotDishFromProduct,
 } from './utils/kotScheduler';
+import { resolveCounterPrinterName, triggerDirectPrint } from './utils/directPrint';
+import { PostPayDispatchAction, resolvePostPayDispatchPlan } from './utils/postPayDispatch';
 import {
   ShiftHandoverBucket,
   recordShiftHandover,
@@ -133,6 +138,7 @@ import {
   HeldBill,
   PaymentMethod,
   Product,
+  SplitPaymentBreakdown,
 } from './types/billing';
 import {
   AuditLogEntry,
@@ -702,6 +708,10 @@ export default function App() {
   // Modal & drawer states
   const [customerModalOpen, setCustomerModalOpen] = useState(false);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [postPayState, setPostPayState] = useState<{
+    bill: CompletedBill;
+    stockAlreadyDeducted: boolean;
+  } | null>(null);
   const [activeReceipt, setActiveReceipt] = useState<CompletedBill | null>(null);
   const [billsDrawerOpen, setBillsDrawerOpen] = useState(false);
   const [billsDrawerTab, setBillsDrawerTab] = useState<'held' | 'recent'>('held');
@@ -1553,7 +1563,11 @@ export default function App() {
 
   // Confirm Sales Invoice -> Atomic stock/recipe deduction via repository; Offline queues collision-proof bill safely
   const handleCompletePayment = useCallback(
-    (paymentMethod: PaymentMethod, amountTendered: number) => {
+    (
+      paymentMethod: PaymentMethod,
+      amountTendered: number,
+      splitBreakdown?: SplitPaymentBreakdown,
+    ) => {
       if (!planBanner.canCreateNewBills) {
         playWarningTone(Boolean(activeBusinessConfig.device.soundFeedback));
         showToast(
@@ -1578,6 +1592,7 @@ export default function App() {
         taxEnabled,
         paymentMethod,
         amountTendered,
+        ...(splitBreakdown ? { splitBreakdown } : {}),
         changeDue: Math.max(0, amountTendered - summary.grandTotal),
         note: billNote,
         modeUsed: mode,
@@ -1730,10 +1745,16 @@ export default function App() {
         handleUpdateQuotations(nextQuotes);
       }
 
+      const stockAlreadyDeductedAtPay =
+        cartStockDeductedOnKot ||
+        activeBusinessConfig.featureFlags.stockDeductionTrigger !== 'kot_confirm';
       playPaymentSuccessChime(Boolean(activeBusinessConfig.device.soundFeedback));
       setCheckoutOpen(false);
       setMobileCartOpen(false);
-      setActiveReceipt(finalCompletedBill);
+      setPostPayState({
+        bill: finalCompletedBill,
+        stockAlreadyDeducted: stockAlreadyDeductedAtPay,
+      });
       resetActiveBill();
     },
     [
@@ -4569,6 +4590,100 @@ export default function App() {
         summary={summary}
         onClose={() => setCheckoutOpen(false)}
         onComplete={handleCompletePayment}
+      />
+
+      <PostPayDispatchModal
+        bill={postPayState?.bill ?? null}
+        kotEnabled={isParcelKotAllowed(activeStore)}
+        counterPrinterName={resolveCounterPrinterName(activeBusinessConfig)}
+        kitchenPrinterSummary={
+          kotBucket.settings.defaultKitchenPrinter || 'Station KOT Printers'
+        }
+        onDispatch={(action: PostPayDispatchAction) => {
+          if (!postPayState) return;
+          const { bill, stockAlreadyDeducted } = postPayState;
+          const plan = resolvePostPayDispatchPlan(action, {
+            kotEnabled: isParcelKotAllowed(activeStore),
+          });
+          if (plan.recordPaymentOnly) {
+            showToast(`Payment saved for ${bill.invoiceNumber} (No print)`);
+            setPostPayState(null);
+            return;
+          }
+
+          if (plan.counterPrint) {
+            const counterPrinter = resolveCounterPrinterName(activeBusinessConfig);
+            const counterRes = triggerDirectPrint({
+              target: 'counter',
+              printerName: counterPrinter,
+              content: `Bill ${bill.invoiceNumber}\nTotal: ₹${bill.summary.grandTotal}\nPayment: ${bill.paymentMethod}`,
+              directPrintEnabled: activeBusinessConfig.printer.directPrintEnabled,
+            });
+            if (!counterRes.ok) {
+              showToast(counterRes.error || 'Counter printer unavailable.');
+            }
+          }
+
+          if (plan.kitchenSend) {
+            const res = sendParcelCartToKitchen(kotBucket, {
+              lines: bill.items,
+              tokenOrBagNo: bill.invoiceNumber.slice(-5),
+              paymentStatus: bill.paymentMethod === 'Credit' ? 'pay_later' : 'paid',
+              customerName: bill.customer.name,
+              customerNotes: bill.note || `Bill ${bill.invoiceNumber}`,
+              actorName,
+            });
+            if (res.ok && res.ticket) {
+              handleUpdateKotBucket(res.bucket);
+              // Idempotency guard: never double-deduct stock if checkout already deducted it
+              if (!stockAlreadyDeducted && res.bucket.settings.deductStockOnKot) {
+                handleDeductStockOnKot(res.ticket, res.bucket);
+              }
+              if (plan.kitchenPrint) {
+                const chunks = getPrinterRoutingForTicket(res.ticket, res.bucket);
+                const targets =
+                  chunks.length > 0
+                    ? chunks
+                    : [
+                        {
+                          printerName:
+                            res.bucket.settings.defaultKitchenPrinter ||
+                            'Main Kitchen Printer',
+                          text: formatSortedPaperKot(res.ticket).text,
+                        },
+                      ];
+                for (const chunk of targets) {
+                  const kRes = triggerDirectPrint({
+                    target: 'kitchen_station',
+                    printerName: chunk.printerName,
+                    content: chunk.text,
+                    directPrintEnabled: true,
+                  });
+                  if (!kRes.ok) {
+                    showToast(kRes.error || 'Kitchen printer unavailable.');
+                    break;
+                  }
+                }
+              }
+              showToast(
+                `${bill.invoiceNumber} dispatched to Kitchen${
+                  plan.kitchenPrint ? ' + Printed' : ''
+                }`,
+              );
+            } else {
+              showToast(res.error || 'Could not dispatch order to Kitchen.');
+            }
+          } else if (plan.counterPrint) {
+            showToast(`Printed bill ${bill.invoiceNumber}`);
+          }
+
+          setPostPayState(null);
+        }}
+        onOpenReceiptPreview={(bill) => {
+          setPostPayState(null);
+          setActiveReceipt(bill);
+        }}
+        onClose={() => setPostPayState(null)}
       />
 
       <ReceiptModal

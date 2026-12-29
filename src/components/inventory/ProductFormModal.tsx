@@ -1,12 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   ChefHat,
   ChevronDown,
   ChevronUp,
   CopyPlus,
+  Eye,
+  EyeOff,
   Plus,
   Save,
+  Tag,
   Trash2,
   Upload,
   X,
@@ -21,7 +26,16 @@ import {
   MarginType,
   RecipeIngredient,
 } from '../../types/inventory';
-import { getAssignableCategories, getDefaultCategoryId } from '../../utils/inventoryCategories';
+import {
+  addBusinessCategory,
+  countProductsInCategory,
+  deleteBusinessCategory,
+  getAssignableCategories,
+  getDefaultCategoryId,
+  renameBusinessCategory,
+  reorderBusinessCategory,
+  toggleHideBusinessCategory,
+} from '../../utils/inventoryCategories';
 import { isRecipeAndWastageEnabled } from '../../utils/shopGating';
 import {
   computeSellingPriceFromMargin,
@@ -45,6 +59,7 @@ interface ProductFormModalProps {
   businessId: string;
   featureFlags: BusinessFeatureFlags;
   categories: Category[];
+  onUpdateCategories?: (next: Category[], updatedProducts?: ManagedProduct[]) => void;
   kotEnabled?: boolean;
   kotDishCategories?: string[];
   existingProducts: ManagedProduct[];
@@ -66,6 +81,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   businessId,
   featureFlags,
   categories,
+  onUpdateCategories,
   kotEnabled = false,
   kotDishCategories = ['Starters', 'Main', 'Side', 'Gravy', 'Pre-Cooked'],
   existingProducts,
@@ -110,6 +126,15 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     () => kotDishCategories[1] || kotDishCategories[0] || 'Main',
   );
   const [kotCookTimeSec, setKotCookTimeSec] = useState<string>('120');
+
+  // Inline Quick Add Category Manager state
+  const [inlineCatOpen, setInlineCatOpen] = useState(false);
+  const [inlineNewCatName, setInlineNewCatName] = useState('');
+  const [inlineEditingCatId, setInlineEditingCatId] = useState<string | null>(null);
+  const [inlineEditingCatName, setInlineEditingCatName] = useState('');
+  const [inlineDeleteCatId, setInlineDeleteCatId] = useState<string | null>(null);
+  const [inlineReassignTargetId, setInlineReassignTargetId] = useState<string>('');
+  const [inlineCatError, setInlineCatError] = useState<string | null>(null);
 
   // Advanced fields
   const [plu, setPlu] = useState('');
@@ -236,6 +261,11 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     setImage(undefined);
     setSupplierId('');
     setError(null);
+    setInlineCatOpen(false);
+    setInlineNewCatName('');
+    setInlineEditingCatId(null);
+    setInlineDeleteCatId(null);
+    setInlineCatError(null);
     applyPresetMode(preset, seedIngredientId);
   };
 
@@ -836,7 +866,11 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                     ? 'e.g. Mutton Biryani (Full)'
                     : !sellable
                       ? 'e.g. Basmati Rice / Fresh Milk'
-                      : 'e.g. Dell Monitor 24 Inch'
+                      : featureFlags.presetType === 'restaurant'
+                        ? 'e.g. Ghee Masala Dosa'
+                        : featureFlags.presetType === 'retail'
+                          ? 'e.g. Ponni Raw Rice 5kg'
+                          : 'e.g. Dell Monitor 24 Inch'
                 }
                 className="w-full h-10 px-3 rounded-lg border border-slate-300 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
               />
@@ -934,6 +968,307 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                   </option>
                 ))}
               </select>
+            </div>
+
+            {/* Category Selector + Inline Add / Edit / Manage Action */}
+            <div className="sm:col-span-2">
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label
+                  htmlFor="prod-category-select"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Category / பிரிவு
+                </label>
+                {onUpdateCategories && (
+                  <button
+                    type="button"
+                    data-testid="product-inline-manage-categories-btn"
+                    onClick={() => {
+                      setInlineCatError(null);
+                      setInlineCatOpen((o) => !o);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-700 hover:underline cursor-pointer"
+                  >
+                    <Tag className="w-3 h-3" />
+                    <span>{inlineCatOpen ? 'Done Managing' : '+ Add / Edit Categories'}</span>
+                  </button>
+                )}
+              </div>
+              <select
+                id="prod-category-select"
+                data-testid="prod-category-select"
+                value={categoryId}
+                onChange={(e) => setCategoryId(e.target.value)}
+                className="w-full h-10 px-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+              >
+                {getAssignableCategories(categories).map((cat) => (
+                  <option key={cat.id} value={cat.id}>
+                    {cat.name}
+                  </option>
+                ))}
+              </select>
+
+              {inlineCatOpen && onUpdateCategories && (
+                <div
+                  data-testid="product-inline-categories-panel"
+                  className="mt-2 p-3 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2.5 text-xs"
+                >
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      data-testid="inline-new-category-input"
+                      value={inlineNewCatName}
+                      onChange={(e) => setInlineNewCatName(e.target.value)}
+                      placeholder="New category name (e.g. Tiffin, Cool Drinks)"
+                      className="flex-1 h-8 px-2.5 rounded-lg border border-slate-300 bg-white text-xs"
+                    />
+                    <button
+                      type="button"
+                      data-testid="inline-add-category-btn"
+                      onClick={() => {
+                        const res = addBusinessCategory(categories, inlineNewCatName);
+                        if (!res.ok || !res.category) {
+                          setInlineCatError(res.error || 'Could not add category.');
+                          return;
+                        }
+                        setInlineCatError(null);
+                        setInlineNewCatName('');
+                        onUpdateCategories(res.categories);
+                        setCategoryId(res.category.id);
+                      }}
+                      className="h-8 px-3 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white font-bold cursor-pointer"
+                    >
+                      Add
+                    </button>
+                  </div>
+
+                  {inlineCatError && (
+                    <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 font-semibold">
+                      {inlineCatError}
+                    </div>
+                  )}
+
+                  <div className="divide-y divide-slate-200/70 bg-white border border-slate-200 rounded-lg max-h-48 overflow-y-auto">
+                    {categories
+                      .filter((c) => c.id !== 'all')
+                      .map((cat) => {
+                        const refCount = countProductsInCategory(existingProducts, cat.id);
+                        const isEditing = inlineEditingCatId === cat.id;
+                        const isConfirmingDelete = inlineDeleteCatId === cat.id;
+                        const otherTargets = getAssignableCategories(categories).filter(
+                          (c) => c.id !== cat.id,
+                        );
+                        return (
+                          <div key={cat.id} className="px-2.5 py-1.5 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              {isEditing ? (
+                                <div className="flex-1 flex items-center gap-1.5">
+                                  <input
+                                    type="text"
+                                    value={inlineEditingCatName}
+                                    onChange={(e) => setInlineEditingCatName(e.target.value)}
+                                    className="flex-1 h-7 px-2 rounded border border-blue-400 text-xs"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const res = renameBusinessCategory(
+                                        categories,
+                                        cat.id,
+                                        inlineEditingCatName,
+                                      );
+                                      if (!res.ok) {
+                                        setInlineCatError(res.error || 'Rename failed.');
+                                        return;
+                                      }
+                                      setInlineCatError(null);
+                                      setInlineEditingCatId(null);
+                                      onUpdateCategories(res.categories);
+                                    }}
+                                    className="text-emerald-700 font-bold cursor-pointer"
+                                  >
+                                    Save
+                                  </button>
+                                </div>
+                              ) : (
+                                <>
+                                  <div className="min-w-0 flex items-center gap-1.5">
+                                    <span
+                                      className={`font-semibold truncate ${
+                                        cat.hidden ? 'line-through text-slate-400' : 'text-slate-900'
+                                      }`}
+                                    >
+                                      {cat.name}
+                                    </span>
+                                    <span className="text-[10px] font-mono text-slate-400">
+                                      ({refCount})
+                                    </span>
+                                    {cat.hidden && (
+                                      <span className="px-1 py-0.5 rounded bg-slate-100 text-slate-500 text-[9.5px] font-bold">
+                                        Hidden
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      title="Move up"
+                                      onClick={() => {
+                                        const res = reorderBusinessCategory(categories, cat.id, 'up');
+                                        if (res.ok) onUpdateCategories(res.categories);
+                                      }}
+                                      className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                    >
+                                      <ArrowUp className="w-3 h-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="Move down"
+                                      onClick={() => {
+                                        const res = reorderBusinessCategory(categories, cat.id, 'down');
+                                        if (res.ok) onUpdateCategories(res.categories);
+                                      }}
+                                      className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                    >
+                                      <ArrowDown className="w-3 h-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setInlineEditingCatId(cat.id);
+                                        setInlineEditingCatName(cat.name);
+                                      }}
+                                      className="text-blue-700 font-semibold hover:underline cursor-pointer"
+                                    >
+                                      Edit
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title={cat.hidden ? 'Show in Touch Billing' : 'Hide from Touch Billing'}
+                                      onClick={() => {
+                                        const res = toggleHideBusinessCategory(
+                                          categories,
+                                          cat.id,
+                                          !cat.hidden,
+                                        );
+                                        if (!res.ok) setInlineCatError(res.error || 'Toggle failed.');
+                                        else {
+                                          setInlineCatError(null);
+                                          onUpdateCategories(res.categories);
+                                        }
+                                      }}
+                                      className="p-0.5 text-slate-500 hover:text-amber-700 cursor-pointer"
+                                    >
+                                      {cat.hidden ? (
+                                        <Eye className="w-3 h-3" />
+                                      ) : (
+                                        <EyeOff className="w-3 h-3" />
+                                      )}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (refCount > 0) {
+                                          setInlineDeleteCatId(cat.id);
+                                          setInlineReassignTargetId(otherTargets[0]?.id ?? '');
+                                          return;
+                                        }
+                                        const res = deleteBusinessCategory(
+                                          categories,
+                                          cat.id,
+                                          existingProducts,
+                                        );
+                                        if (!res.ok) {
+                                          setInlineCatError(res.error || 'Delete failed.');
+                                          return;
+                                        }
+                                        setInlineCatError(null);
+                                        onUpdateCategories(res.categories, res.products);
+                                        if (categoryId === cat.id) {
+                                          setCategoryId(getDefaultCategoryId(res.categories));
+                                        }
+                                      }}
+                                      className="text-rose-600 font-semibold hover:underline cursor-pointer"
+                                    >
+                                      Delete
+                                    </button>
+                                  </div>
+                                </>
+                              )}
+                            </div>
+
+                            {isConfirmingDelete && (
+                              <div className="p-2 rounded bg-amber-50 border border-amber-200 flex flex-wrap items-center gap-1.5 text-[11px]">
+                                <span className="font-semibold text-amber-950">
+                                  {refCount} item(s) use &ldquo;{cat.name}&rdquo;. Reassign to:
+                                </span>
+                                <select
+                                  value={inlineReassignTargetId}
+                                  onChange={(e) => setInlineReassignTargetId(e.target.value)}
+                                  className="h-6 px-1.5 rounded border border-amber-300 bg-white text-[11px]"
+                                >
+                                  {otherTargets.map((t) => (
+                                    <option key={t.id} value={t.id}>
+                                      {t.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const res = deleteBusinessCategory(
+                                      categories,
+                                      cat.id,
+                                      existingProducts,
+                                      {
+                                        reassignToId: inlineReassignTargetId,
+                                        requireExplicitIfReferenced: true,
+                                      },
+                                    );
+                                    if (!res.ok) {
+                                      setInlineCatError(res.error || 'Reassign & delete failed.');
+                                      return;
+                                    }
+                                    setInlineDeleteCatId(null);
+                                    setInlineCatError(null);
+                                    onUpdateCategories(res.categories, res.products);
+                                    if (categoryId === cat.id) {
+                                      setCategoryId(
+                                        inlineReassignTargetId ||
+                                          getDefaultCategoryId(res.categories),
+                                      );
+                                    }
+                                  }}
+                                  className="h-6 px-2 rounded bg-rose-600 text-white font-bold cursor-pointer"
+                                >
+                                  Reassign &amp; Delete
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const res = toggleHideBusinessCategory(categories, cat.id, true);
+                                    setInlineDeleteCatId(null);
+                                    if (res.ok) onUpdateCategories(res.categories);
+                                  }}
+                                  className="h-6 px-2 rounded border border-slate-300 bg-white text-slate-700 font-semibold cursor-pointer"
+                                >
+                                  Hide Instead
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setInlineDeleteCatId(null)}
+                                  className="text-slate-500 font-semibold ml-auto cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
@@ -1341,27 +1676,18 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
-                  <select
-                    value={categoryId}
-                    onChange={(e) => setCategoryId(e.target.value)}
-                    className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
-                  >
-                    {getAssignableCategories(categories).map((cat) => (
-                      <option key={cat.id} value={cat.id}>
-                        {cat.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Brand</label>
                   <input
                     type="text"
                     value={brand}
                     onChange={(e) => setBrand(e.target.value)}
-                    placeholder="e.g. Dell, HP, Local"
+                    placeholder={
+                      featureFlags.presetType === 'restaurant'
+                        ? 'e.g. House Kitchen, Amul, Aachi'
+                        : featureFlags.presetType === 'retail'
+                          ? 'e.g. Aashirvaad, TATA, Local'
+                          : 'e.g. Dell, HP, Local'
+                    }
                     className="w-full h-9 px-2.5 rounded-lg border border-slate-300 text-xs text-slate-900"
                   />
                 </div>
@@ -1512,7 +1838,13 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                     rows={2}
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
-                    placeholder="Optional specifications, warranty or kitchen prep notes..."
+                    placeholder={
+                      featureFlags.presetType === 'restaurant'
+                        ? 'Optional kitchen prep notes, spice level or allergen info...'
+                        : featureFlags.presetType === 'retail'
+                          ? 'Optional pack size, shelf or batch notes...'
+                          : 'Optional hardware specifications or warranty notes...'
+                    }
                     className="w-full p-2.5 rounded-lg border border-slate-300 text-xs text-slate-900"
                   />
                 </div>

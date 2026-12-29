@@ -159,7 +159,7 @@ test('Draft bill does NOT modify stock or vendor ledger; Confirm atomically upda
     billNumber: 'PB-TEST-9001',
     billDate: '2026-12-13',
     entryDate: '2026-12-13',
-    dueDate: '2026-12-28',
+    dueDate: '2099-12-28',
     notes: 'Test purchase bill',
     source: 'Manual',
     pricingModeUsed: 'margin',

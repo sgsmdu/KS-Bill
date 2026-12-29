@@ -50,6 +50,7 @@ import {
   verifyTicketExpo,
   voidKotTicketOrItem,
 } from '../../utils/kotScheduler';
+import { triggerDirectPrint } from '../../utils/directPrint';
 
 interface KitchenMasterViewProps {
   businessName: string;
@@ -1097,10 +1098,35 @@ export const KitchenMasterView: React.FC<KitchenMasterViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => window.print()}
+                data-testid="kitchen-direct-print-routed-btn"
+                onClick={() => {
+                  const targets =
+                    routedPrintChunks.length > 0
+                      ? routedPrintChunks
+                      : [
+                          {
+                            printerName:
+                              bucket.settings.defaultKitchenPrinter || 'Main Kitchen Printer',
+                            text: `${paperKotTicket.kotNumber}`,
+                          },
+                        ];
+                  for (const chunk of targets) {
+                    const res = triggerDirectPrint({
+                      target: 'kitchen_station',
+                      printerName: chunk.printerName,
+                      content: chunk.text,
+                      directPrintEnabled: true,
+                    });
+                    if (!res.ok) {
+                      setInlineWarning(res.error || 'Kitchen printer failed.');
+                      return;
+                    }
+                  }
+                  setPaperKotTicket(null);
+                }}
                 className="h-8 px-3 rounded-lg bg-blue-700 text-white text-xs font-bold cursor-pointer"
               >
-                Print Routed KOTs
+                Direct Print Routed KOTs
               </button>
             </div>
           </div>

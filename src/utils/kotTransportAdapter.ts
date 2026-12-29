@@ -60,3 +60,68 @@ export class LocalKotTransportAdapter implements KotSyncTransportAdapter {
     };
   }
 }
+
+/**
+ * Parked Phase 2 Hotel / Room-Charge features behind clean flags & adapter interface.
+ * All flags default OFF in Phase 1; business-scoped implementations plug in later without
+ * touching Phase 1 billing, cart math, GST exports, or With-GST / Without-GST isolation.
+ */
+export interface Phase2HotelFeatureFlags {
+  folioPosting: boolean;
+  courseFiring: boolean;
+  reservationsWaitlist: boolean;
+  happyHourPaxPricing: boolean;
+  multiOutletApprovals: boolean;
+  tipPools: boolean;
+}
+
+export function createDefaultPhase2HotelFlags(): Phase2HotelFeatureFlags {
+  return {
+    folioPosting: false,
+    courseFiring: false,
+    reservationsWaitlist: false,
+    happyHourPaxPricing: false,
+    multiOutletApprovals: false,
+    tipPools: false,
+  };
+}
+
+export interface Phase2HotelRoomChargeAdapter {
+  readonly flags: Phase2HotelFeatureFlags;
+  postFolioCharge(params: {
+    businessId: string;
+    roomNumber: string;
+    folioId: string;
+    amountInr: number;
+    reference: string;
+  }): { ok: boolean; parked: true; reason: string };
+  fireCourse(params: {
+    businessId: string;
+    ticketId: string;
+    courseName: string;
+  }): { ok: boolean; parked: true; reason: string };
+}
+
+export class ParkedPhase2HotelAdapter implements Phase2HotelRoomChargeAdapter {
+  readonly flags: Phase2HotelFeatureFlags;
+
+  constructor(flags: Phase2HotelFeatureFlags = createDefaultPhase2HotelFlags()) {
+    this.flags = flags;
+  }
+
+  postFolioCharge(): { ok: boolean; parked: true; reason: string } {
+    return {
+      ok: false,
+      parked: true,
+      reason: 'Phase 2 Hotel / Room-Charge folio posting is parked behind adapter.',
+    };
+  }
+
+  fireCourse(): { ok: boolean; parked: true; reason: string } {
+    return {
+      ok: false,
+      parked: true,
+      reason: 'Phase 2 Course Firing is parked behind adapter.',
+    };
+  }
+}

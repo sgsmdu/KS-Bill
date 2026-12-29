@@ -52,6 +52,7 @@ import {
   updateKotLocalStaffAccount,
   verifyTicketExpo,
 } from '../../utils/kotScheduler';
+import { triggerDirectPrint } from '../../utils/directPrint';
 
 interface KotSchedulerModuleProps {
   businessId: string;
@@ -116,6 +117,9 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
   const [staffRole, setStaffRole] = useState<KotStaffRole>('table_servant');
   const [staffLinkedEmail, setStaffLinkedEmail] = useState(shopEmail);
   const [staffStyle, setStaffStyle] = useState<KotServantBillingStyle>('touch');
+  const [staffStation, setStaffStation] = useState<string>(
+    () => bucket.displays[0]?.station ?? 'Main',
+  );
   const [staffDisplays, setStaffDisplays] = useState<string[]>(() =>
     bucket.displays.map((d) => d.id),
   );
@@ -225,14 +229,21 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
       setInlineWarning(readOnlyReason || 'Restaurant KOT setup is read-only.');
       return;
     }
+    const resolvedEmail =
+      staffLinkedEmail.trim() ||
+      (staffRole === 'table_servant'
+        ? bucket.settings.kotCommonEmail?.trim()
+        : bucket.settings.kitchenMailEmail?.trim()) ||
+      undefined;
     const res = createKotLocalStaffAccount(
       bucket,
       {
         name: staffName,
         pinOrPassword: staffPin,
         role: staffRole,
-        linkedShopEmail: staffLinkedEmail.trim() || undefined,
+        linkedShopEmail: resolvedEmail,
         servantBillingStyle: staffStyle,
+        assignedStation: staffRole === 'kitchen_master' ? staffStation : undefined,
         assignedDisplayIds:
           staffRole === 'kitchen_master' ? staffDisplays : bucket.displays.map((d) => d.id),
       },
@@ -611,9 +622,69 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
         </div>
       )}
 
-      {/* TAB 1: UNLIMITED LOCAL SUB-ACCOUNTS (SALTED SHA-256 HASHED) */}
+      {/* TAB 1: 4-ACCOUNT HIERARCHY & UNLIMITED LOCAL SUB-ACCOUNTS (SALTED SHA-256 HASHED) */}
       {activeTab === 'staff' && (
         <div className="space-y-4">
+          <section
+            data-testid="kot-four-account-hierarchy"
+            className="bg-white border border-slate-200 rounded-xl p-4 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600">
+                4-Account Restaurant Access Hierarchy
+              </h2>
+              <span className="text-[11px] text-slate-500">
+                (a) Admin · (b) Cashier · (c) KOT Common Mail → Servants · (d) Kitchen Mail → Station Masters
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="rounded-lg border border-blue-200 bg-blue-50/40 p-3 space-y-1.5">
+                <label className="block text-[11px] font-bold text-blue-950">
+                  (c) KOT Common Mail ID (Table Servant Sub-Accounts)
+                </label>
+                <input
+                  type="email"
+                  data-testid="kot-common-email-input"
+                  disabled={!writable}
+                  value={bucket.settings.kotCommonEmail ?? ''}
+                  onChange={(e) =>
+                    onUpdateBucket({
+                      ...bucket,
+                      settings: { ...bucket.settings, kotCommonEmail: e.target.value },
+                    })
+                  }
+                  placeholder="kot.servants@hotel.com"
+                  className="w-full h-8 px-2.5 rounded border border-blue-300 bg-white text-xs"
+                />
+                <div className="text-[10.5px] text-blue-800">
+                  Signing in with this mail prompts Table Servant local sub-ID / PIN ({servants.length} active).
+                </div>
+              </div>
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-3 space-y-1.5">
+                <label className="block text-[11px] font-bold text-emerald-950">
+                  (d) Kitchen Mail ID (Station Master Displays &amp; Store Keeper)
+                </label>
+                <input
+                  type="email"
+                  data-testid="kitchen-mail-email-input"
+                  disabled={!writable}
+                  value={bucket.settings.kitchenMailEmail ?? ''}
+                  onChange={(e) =>
+                    onUpdateBucket({
+                      ...bucket,
+                      settings: { ...bucket.settings, kitchenMailEmail: e.target.value },
+                    })
+                  }
+                  placeholder="kitchen.displays@hotel.com"
+                  className="w-full h-8 px-2.5 rounded border border-emerald-300 bg-white text-xs"
+                />
+                <div className="text-[10.5px] text-emerald-800">
+                  Signing in with this mail prompts station-specific Kitchen Master / Store Keeper ({masters.length + keepers.length} active).
+                </div>
+              </div>
+            </div>
+          </section>
+
           <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
@@ -706,11 +777,29 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                   </select>
                 </div>
               ) : staffRole === 'kitchen_master' ? (
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                    Assigned Displays
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-slate-700">
+                    Station &amp; Displays
                   </label>
-                  <div className="flex flex-wrap gap-1 pt-1">
+                  <select
+                    data-testid="kot-new-master-station"
+                    disabled={!writable}
+                    value={staffStation}
+                    onChange={(e) => setStaffStation(e.target.value)}
+                    className="w-full h-7 px-2 rounded border border-slate-300 bg-white text-[11px] font-semibold"
+                  >
+                    {Array.from(
+                      new Set([
+                        ...bucket.displays.map((d) => d.station),
+                        ...dishCategories,
+                      ]),
+                    ).map((st) => (
+                      <option key={st} value={st}>
+                        {st} Station
+                      </option>
+                    ))}
+                  </select>
+                  <div className="flex flex-wrap gap-1 pt-0.5">
                     {bucket.displays.map((d) => {
                       const on = staffDisplays.includes(d.id);
                       return (
@@ -862,7 +951,10 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
                         </div>
                         <div className="text-[11px] text-emerald-700 font-semibold flex items-center gap-1 mt-0.5">
                           <KeyRound className="w-3 h-3" />
-                          <span>Salted Hash Protected · {acc.assignedDisplayIds.length} displays</span>
+                          <span>
+                            {acc.assignedStation ? `${acc.assignedStation} Station · ` : ''}
+                            {acc.assignedDisplayIds.length} displays · Salted Hash
+                          </span>
                         </div>
                       </div>
 
@@ -2059,7 +2151,22 @@ export const KotSchedulerModule: React.FC<KotSchedulerModuleProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => window.print()}
+                data-testid="kot-direct-print-thermal-btn"
+                onClick={() => {
+                  if (!formattedPaperKot) return;
+                  const res = triggerDirectPrint({
+                    target: 'kitchen_station',
+                    printerName:
+                      bucket.settings.defaultKitchenPrinter || 'Main Kitchen Printer',
+                    content: formattedPaperKot.text,
+                    directPrintEnabled: true,
+                  });
+                  if (!res.ok) {
+                    setInlineWarning(res.error || 'Unable to print thermal KOT.');
+                  } else {
+                    setPaperKotTicket(null);
+                  }
+                }}
                 className="h-8 px-3 rounded-lg bg-blue-700 text-white text-xs font-bold cursor-pointer"
               >
                 Print Thermal KOT
