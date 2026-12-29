@@ -21,6 +21,7 @@ import { BillsDrawer } from './components/BillsDrawer';
 import { CartPanel } from './components/CartPanel';
 import { CheckoutModal } from './components/CheckoutModal';
 import { CustomerModal } from './components/CustomerModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { MachineBillingView } from './components/MachineBillingView';
 import { NormalBillingView } from './components/NormalBillingView';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -4352,15 +4353,20 @@ export default function App() {
             className={BILLING_ZERO_SCROLL_SECTION_CLASS}
           >
             {mode === 'touch' && (
-              <TouchBillingView
-                categories={businessCategories}
-                products={activeBillingProducts}
-                cart={cart}
-                soundEnabled={Boolean(activeBusinessConfig.device.soundFeedback)}
-                onSelectOrAddProduct={handleTouchSelectOrAdd}
-                onSetProductQty={(productId, qty) => handleUpdateQty(productId, qty)}
-                onRemoveProductWithUndo={(productId) => handleRemoveItem(productId)}
-              />
+              <ErrorBoundary
+                fallbackTitle="Touch Billing Display Recovery"
+                onReset={() => setMode('touch')}
+              >
+                <TouchBillingView
+                  categories={businessCategories}
+                  products={activeBillingProducts}
+                  cart={cart}
+                  soundEnabled={Boolean(activeBusinessConfig.device.soundFeedback)}
+                  onSelectOrAddProduct={handleTouchSelectOrAdd}
+                  onSetProductQty={(productId, qty) => handleUpdateQty(productId, qty)}
+                  onRemoveProductWithUndo={(productId) => handleRemoveItem(productId)}
+                />
+              </ErrorBoundary>
             )}
 
             {mode === 'normal' && (

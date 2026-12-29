@@ -274,6 +274,115 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
     setQtyMode('DIRECT');
   };
 
+<<<<<<< Updated upstream
+=======
+  const latestKeyCtxRef = useRef<{
+    soundEnabled: boolean;
+    selectedItem: CartItem | null;
+    filteredProducts: Product[];
+    productSearch: string;
+    digitBuffer: string;
+    qtyMode: QuantityInputMode;
+    handleKeypadDigit: (digit: string) => void;
+    handleKeypadMode: (nextMode: QuantityInputMode) => void;
+    handleKeypadBackspace: () => void;
+    handleKeypadClear: () => void;
+    handleKeypadConfirm: () => void;
+    handleTileClick: (product: Product) => void;
+  } | null>(null);
+
+  latestKeyCtxRef.current = {
+    soundEnabled,
+    selectedItem,
+    filteredProducts,
+    productSearch,
+    digitBuffer,
+    qtyMode,
+    handleKeypadDigit,
+    handleKeypadMode,
+    handleKeypadBackspace,
+    handleKeypadClear,
+    handleKeypadConfirm,
+    handleTileClick,
+  };
+
+  // Main Keyboard (Search: letters & Digit0-9 location=0) vs Side Numpad (Quantity: Numpad0-9 location=3) + Enter confirm
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const ctx = latestKeyCtxRef.current;
+      if (!ctx) return;
+      const modalOpen = Boolean(document.querySelector('[role="dialog"]'));
+      const activeEl = document.activeElement as HTMLElement | null;
+      const cmd = classifyTouchKeyboardEvent({
+        key: e.key,
+        code: e.code,
+        location: e.location,
+        ctrlKey: e.ctrlKey,
+        altKey: e.altKey,
+        metaKey: e.metaKey,
+        activeElementId: activeEl?.id ?? null,
+        activeElementTag: activeEl?.tagName ?? null,
+        modalOpen,
+      });
+
+      if (cmd.action === 'none') return;
+
+      if (cmd.action === 'numpad_digit') {
+        e.preventDefault();
+        playTapCue(ctx.soundEnabled);
+        ctx.handleKeypadDigit(cmd.digit);
+      } else if (cmd.action === 'numpad_mode') {
+        e.preventDefault();
+        playTapCue(ctx.soundEnabled);
+        ctx.handleKeypadMode(cmd.mode);
+      } else if (cmd.action === 'numpad_confirm') {
+        e.preventDefault();
+        playTapCue(ctx.soundEnabled);
+        if (ctx.selectedItem) {
+          ctx.handleKeypadConfirm();
+        } else if (ctx.filteredProducts.length > 0) {
+          ctx.handleTileClick(ctx.filteredProducts[0]);
+        }
+      } else if (cmd.action === 'search_char') {
+        e.preventDefault();
+        setProductSearch((prev) => prev + cmd.char);
+        setPage(1);
+      } else if (cmd.action === 'search_backspace') {
+        e.preventDefault();
+        if (ctx.productSearch.length > 0) {
+          setProductSearch((prev) => prev.slice(0, -1));
+          setPage(1);
+        } else {
+          ctx.handleKeypadBackspace();
+        }
+      } else if (cmd.action === 'main_enter') {
+        e.preventDefault();
+        playTapCue(ctx.soundEnabled);
+        if (ctx.digitBuffer !== '' || ctx.qtyMode !== 'DIRECT') {
+          ctx.handleKeypadConfirm();
+        } else if (ctx.productSearch.trim() !== '' && ctx.filteredProducts.length > 0) {
+          ctx.handleTileClick(ctx.filteredProducts[0]);
+          setProductSearch('');
+          setPage(1);
+        } else if (ctx.selectedItem) {
+          ctx.handleKeypadConfirm();
+        }
+      } else if (cmd.action === 'escape') {
+        e.preventDefault();
+        if (ctx.digitBuffer !== '' || ctx.qtyMode !== 'DIRECT') {
+          ctx.handleKeypadClear();
+        } else if (ctx.productSearch) {
+          setProductSearch('');
+          setPage(1);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+>>>>>>> Stashed changes
   return (
     <div
       data-testid="touch-billing-view"
