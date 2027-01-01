@@ -84,6 +84,25 @@ export function computeSellingPriceFromMargin(
   return roundMoney(cost + val);
 }
 
+/**
+ * Computes Selling Price from Buying Cost + Margin while respecting GST Mode:
+ * - For GST Inclusive items, adds GST% on top of (Buying Cost + Margin) so the sticker price preserves full net margin.
+ * - For Exclusive / Exempt items, returns Buying Cost + Margin.
+ */
+export function computeSellingPriceForGstMode(
+  purchasePrice: number,
+  marginType: MarginType,
+  marginValue: number,
+  gstMode: 'exclusive' | 'inclusive' | 'exempt',
+  gstRate: number,
+): number {
+  const basePrice = computeSellingPriceFromMargin(purchasePrice, marginType, marginValue);
+  if (gstMode === 'inclusive' && gstRate > 0) {
+    return roundMoney(basePrice * (1 + gstRate / 100));
+  }
+  return basePrice;
+}
+
 export function getStockStatus(stock: number, minStock: number): StockStatus {
   if (stock < 0) return 'Negative Stock';
   if (stock === 0) return 'Out of Stock';

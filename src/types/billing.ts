@@ -14,6 +14,8 @@ export interface Category {
 
 export type SellMode = 'direct' | 'recipe' | 'service';
 
+export type ProductGstMode = 'exclusive' | 'inclusive' | 'exempt';
+
 export interface Product {
   id: string;
   businessId?: string;
@@ -27,6 +29,8 @@ export interface Product {
   categoryId: string;
   price: number;
   taxRate: number;
+  gstMode?: ProductGstMode;
+  taxInclusive?: boolean;
   unit: string;
   stock: number;
   image?: string;
@@ -91,6 +95,8 @@ export interface CartItem {
   qty: number;
   discountPercent: number;
   taxRate: number;
+  gstMode?: ProductGstMode;
+  taxInclusive?: boolean;
   categoryId: string;
   sellMode?: SellMode;
   consumptionSnapshot?: InvoiceLineConsumptionSnapshot;

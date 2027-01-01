@@ -198,7 +198,8 @@ export type PurchasePaymentMode =
   | 'Bank transfer'
   | 'Cheque'
   | 'Card'
-  | 'Credit';
+  | 'Credit'
+  | 'Advance';
 
 export type PurchaseBillStatus = 'Draft' | 'Confirmed' | 'Cancelled';
 

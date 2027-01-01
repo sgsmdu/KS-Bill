@@ -54,6 +54,10 @@ import {
 } from '../../utils/inventoryCategories';
 import { isRecipeAndWastageEnabled } from '../../utils/shopGating';
 import { getStockStatus, parseProductCsv } from '../../utils/inventoryLogic';
+import {
+  buildSimpleStockExcelCsv,
+  downloadExcelCsvFile,
+} from '../../utils/stockExcelExport';
 import { calculateRecipeMetrics } from '../../utils/itemRecipeLogic';
 import {
   PurchaseBillDraftInput,
@@ -137,10 +141,19 @@ interface InventoryModuleProps {
   onSettleVendorBills: (payload: {
     vendorId: string;
     allocations: VendorBillAllocation[];
-    mode: Exclude<PurchasePaymentMode, 'Credit'>;
+    mode: Exclude<PurchasePaymentMode, 'Credit' | 'Advance'>;
     referenceNo: string;
     paidAt: string;
     notes: string;
+  }) => void;
+  onRecordVendorAdvance?: (payload: {
+    vendorId: string;
+    amount: number;
+    mode: Exclude<PurchasePaymentMode, 'Credit' | 'Advance'>;
+    referenceNo: string;
+    paidAt: string;
+    notes: string;
+    autoApplyToOpenBills: boolean;
   }) => void;
   onResolvePendingItem: (payload: {
     purchaseBillId: string;
@@ -205,6 +218,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
   isGstBusiness = false,
   onCancelPurchaseBill,
   onSettleVendorBills,
+  onRecordVendorAdvance,
   onResolvePendingItem,
   onSaveToOfflineOcrQueue,
   onRemoveFromOfflineOcrQueue,
@@ -1267,7 +1281,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
           data-testid="simple-stock-view"
           className="bg-white border border-slate-200 rounded-xl overflow-hidden"
         >
-          <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+          <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-xs font-bold text-slate-900">
                 Simple Stock View / எளிய இருப்பு
@@ -1276,9 +1290,27 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
                 All tracked stock items (direct + raw materials). Every change logs a movement.
               </p>
             </div>
-            <span className="font-mono text-xs text-slate-500">
-              {filteredProducts.length} items
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-xs text-slate-500">
+                {filteredProducts.length} items
+              </span>
+              <button
+                type="button"
+                data-testid="simple-stock-export-excel-btn"
+                onClick={() => {
+                  const csv = buildSimpleStockExcelCsv({
+                    businessId,
+                    products: filteredProducts,
+                  });
+                  const stamp = new Date().toISOString().slice(0, 10);
+                  downloadExcelCsvFile(`simple-stock-${businessId}-${stamp}.csv`, csv);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 text-[11px] font-bold text-emerald-800 cursor-pointer"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>Export Excel</span>
+              </button>
+            </div>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
@@ -2224,6 +2256,7 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
 
       <PayVendorModal
         isOpen={payVendorOpen}
+        businessId={businessId}
         vendors={vendors}
         vendorLedger={vendorLedger}
         bills={purchaseBills}
@@ -2233,6 +2266,15 @@ export const InventoryModule: React.FC<InventoryModuleProps> = ({
           setPayVendorOpen(false);
           setPayVendorInitialId(undefined);
         }}
+        onRecordAdvance={
+          onRecordVendorAdvance
+            ? (payload) => {
+                onRecordVendorAdvance(payload);
+                setPayVendorOpen(false);
+                setPayVendorInitialId(undefined);
+              }
+            : undefined
+        }
         onClose={() => {
           setPayVendorOpen(false);
           setPayVendorInitialId(undefined);

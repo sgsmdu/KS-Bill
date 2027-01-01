@@ -15,6 +15,7 @@ import {
   calculateLineMetrics,
   formatCompactPrice,
   formatCurrency,
+  isItemTaxInclusive,
 } from '../utils/billing';
 
 interface CartPanelProps {
@@ -153,7 +154,9 @@ export const CartPanel: React.FC<CartPanelProps> = ({
                       <p className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
                         {formatCompactPrice(item.rate)} × {item.qty}
                         {item.discountPercent > 0 ? ` · -${item.discountPercent}%` : ''}
-                        {taxEnabled ? ` · GST ${item.taxRate}%` : ''}
+                        {taxEnabled
+                          ? ` · GST ${item.taxRate}%${isItemTaxInclusive(item) ? ' (Incl)' : ''}`
+                          : ''}
                       </p>
                     </div>
                     <div className="font-mono tabular-nums text-xs font-bold text-slate-900 shrink-0">

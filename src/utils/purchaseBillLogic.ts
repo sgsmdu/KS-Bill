@@ -328,9 +328,13 @@ export function collectPendingSetupItems(
 export function calculateVendorPayableBalance(
   vendor: VendorRecord,
   vendorLedger: VendorLedgerEntry[],
+  businessId?: string,
 ): number {
   const entries = vendorLedger.filter(
-    (e) => e.vendorId === vendor.id && e.status === 'Confirmed',
+    (e) =>
+      e.vendorId === vendor.id &&
+      e.status === 'Confirmed' &&
+      (!businessId || !e.businessId || e.businessId === businessId),
   );
   const openingPaise = rupeesToPaise(vendor.openingBalance || 0);
   const deltaPaise = entries.reduce(
@@ -338,6 +342,46 @@ export function calculateVendorPayableBalance(
     0,
   );
   return paiseToRupees(openingPaise + deltaPaise);
+}
+
+/**
+ * Computes remaining unused Vendor Advance balance strictly scoped by `businessId` + `vendorId`.
+ * = sum(Confirmed 'Vendor Advance' debit entries) - sum('Advance' splits applied to non-cancelled bills).
+ */
+export function calculateVendorAdvanceBalance(
+  vendorId: string,
+  businessId: string,
+  vendorLedger: VendorLedgerEntry[],
+  bills: PurchaseBill[],
+): number {
+  if (!vendorId) return 0;
+  const totalAdvancePaise = vendorLedger
+    .filter(
+      (e) =>
+        e.vendorId === vendorId &&
+        e.status === 'Confirmed' &&
+        e.type === 'Vendor Advance' &&
+        (!e.businessId || e.businessId === businessId),
+    )
+    .reduce((sum, e) => sum + rupeesToPaise(e.debit), 0);
+
+  const usedAdvancePaise = bills
+    .filter(
+      (b) =>
+        b.vendorId === vendorId &&
+        b.status !== 'Cancelled' &&
+        (!b.businessId || b.businessId === businessId),
+    )
+    .reduce(
+      (sum, b) =>
+        sum +
+        b.payments
+          .filter((p) => p.mode === 'Advance')
+          .reduce((pSum, p) => pSum + rupeesToPaise(p.amount), 0),
+      0,
+    );
+
+  return Math.max(0, paiseToRupees(totalAdvancePaise - usedAdvancePaise));
 }
 
 function nowTimestamp(): string {
@@ -619,6 +663,12 @@ export function confirmPurchaseBillAtomic(params: {
               ...p,
               purchasePrice: roundMoney(line.purchaseRate),
               price: nextSalePrice,
+              taxRate: line.gstRate >= 0 ? line.gstRate : p.taxRate,
+              gstMode: line.taxInclusive
+                ? 'inclusive'
+                : p.gstMode === 'exempt' && line.gstRate === 0
+                  ? 'exempt'
+                  : 'exclusive',
               hsnCode: line.hsnCode.trim() || p.hsnCode,
               rackNumber: line.rackNumber.trim() || p.rackNumber,
               putAwayLocation: line.putAwayLocation.trim() || p.putAwayLocation,
@@ -708,9 +758,9 @@ export function confirmPurchaseBillAtomic(params: {
     },
   ];
 
-  // Post immediate split payments = debit (reduces payable)
+  // Post immediate split payments = debit (reduces payable; skip 'Advance' because cash left when advance was recorded)
   for (const pay of bill.payments) {
-    if (pay.mode === 'Credit' || pay.amount <= 0) continue;
+    if (pay.mode === 'Credit' || pay.mode === 'Advance' || pay.amount <= 0) continue;
     newLedgerEntries.push({
       id: generateUuid(),
       businessId: input.businessId,
@@ -725,6 +775,69 @@ export function confirmPurchaseBillAtomic(params: {
       status: 'Confirmed',
       notes: `Payment on purchase bill ${bill.billNumber} via ${pay.mode}${pay.referenceNo ? ` (Ref: ${pay.referenceNo})` : ''}`,
     });
+  }
+
+  // Automatically apply remaining vendor advance for this vendor & businessId (only when not editing an already-confirmed bill)
+  if (!existing && bill.balanceDue > 0) {
+    const availableAdvance = calculateVendorAdvanceBalance(
+      bill.vendorId,
+      input.businessId,
+      params.vendorLedger,
+      params.bills,
+    );
+    if (availableAdvance > 0) {
+      const applyPaise = Math.min(
+        rupeesToPaise(availableAdvance),
+        rupeesToPaise(bill.balanceDue),
+      );
+      if (applyPaise > 0) {
+        const applyAmount = paiseToRupees(applyPaise);
+        const remainingAdvanceAfter = Math.max(
+          0,
+          paiseToRupees(rupeesToPaise(availableAdvance) - applyPaise),
+        );
+        const advSplit: PurchasePaymentSplit = {
+          id: generateUuid(),
+          mode: 'Advance',
+          amount: applyAmount,
+          referenceNo: `ADV-AUTO-${bill.billNumber}`,
+          paidAt: bill.billDate,
+          notes: `Auto-applied from Vendor Advance (Remaining: ₹${remainingAdvanceAfter.toFixed(2)})`,
+        };
+        const updatedPayments = [...bill.payments, advSplit];
+        const advSummary = computePurchasePaymentStatus(
+          bill.grandTotal,
+          updatedPayments,
+          bill.dueDate,
+        );
+        bill.payments = updatedPayments;
+        bill.paidAmount = advSummary.paidAmount;
+        bill.balanceDue = advSummary.balanceDue;
+        bill.paymentStatus = advSummary.paymentStatus;
+        bill.auditHistory = [
+          createAuditEntry(
+            actorName,
+            'Payment Recorded',
+            `Auto-applied ₹${applyAmount.toFixed(2)} from Vendor Advance. Balance due: ₹${advSummary.balanceDue.toFixed(2)} · Remaining advance: ₹${remainingAdvanceAfter.toFixed(2)}.`,
+          ),
+          ...bill.auditHistory,
+        ];
+        newLedgerEntries.push({
+          id: generateUuid(),
+          businessId: input.businessId,
+          vendorId: bill.vendorId,
+          purchaseBillId: bill.id,
+          date: bill.billDate,
+          reference: advSplit.referenceNo,
+          type: 'Advance Applied',
+          credit: 0,
+          debit: 0,
+          paymentMode: 'Advance',
+          status: 'Confirmed',
+          notes: `Auto-adjusted ₹${applyAmount.toFixed(2)} advance on ${bill.billNumber}. Remaining advance: ₹${remainingAdvanceAfter.toFixed(2)}`,
+        });
+      }
+    }
   }
 
   const nextBills = existing
@@ -1041,7 +1154,7 @@ export function settleVendorBillsAtomic(params: {
   businessId: string;
   vendorId: string;
   allocations: VendorBillAllocation[];
-  mode: Exclude<PurchasePaymentMode, 'Credit'>;
+  mode: Exclude<PurchasePaymentMode, 'Credit' | 'Advance'>;
   referenceNo: string;
   paidAt: string;
   notes?: string;
@@ -1134,6 +1247,164 @@ export function settleVendorBillsAtomic(params: {
     vendorLedger: [...newLedgerEntries.reverse(), ...params.vendorLedger],
     totalSettled: paiseToRupees(totalSettledPaise),
     settledBillCount,
+  };
+}
+
+/**
+ * Records a Vendor Advance payment (strictly scoped by `businessId` + `vendorId`).
+ * When `autoApplyToOpenBills` is true (default), FIFO-applies available advance against open Confirmed bills
+ * for that vendor + businessId and leaves any excess as Remaining Advance balance for future bills.
+ */
+export function recordVendorAdvanceAtomic(params: {
+  businessId: string;
+  vendorId: string;
+  amount: number;
+  mode: Exclude<PurchasePaymentMode, 'Credit' | 'Advance'>;
+  referenceNo: string;
+  paidAt: string;
+  notes?: string;
+  autoApplyToOpenBills?: boolean;
+  bills: PurchaseBill[];
+  vendorLedger: VendorLedgerEntry[];
+  actorName: string;
+}): {
+  bills: PurchaseBill[];
+  vendorLedger: VendorLedgerEntry[];
+  advanceAmount: number;
+  appliedAmount: number;
+  appliedBillCount: number;
+  remainingAdvanceBalance: number;
+} {
+  if (!params.vendorId) {
+    throw new Error('Select a vendor before recording an advance payment.');
+  }
+  const advancePaise = rupeesToPaise(params.amount);
+  if (advancePaise <= 0) {
+    throw new Error('Enter an advance payment amount greater than ₹0.');
+  }
+
+  const advanceAmount = paiseToRupees(advancePaise);
+  const advanceEntry: VendorLedgerEntry = {
+    id: generateUuid(),
+    businessId: params.businessId,
+    vendorId: params.vendorId,
+    date: params.paidAt,
+    reference: params.referenceNo.trim() || `ADV-${params.paidAt.replace(/-/g, '')}`,
+    type: 'Vendor Advance',
+    credit: 0,
+    debit: advanceAmount,
+    paymentMode: params.mode,
+    status: 'Confirmed',
+    notes:
+      params.notes?.trim() ||
+      `Vendor advance paid via ${params.mode}${params.referenceNo.trim() ? ` (Ref: ${params.referenceNo.trim()})` : ''}`,
+  };
+
+  let workingLedger: VendorLedgerEntry[] = [advanceEntry, ...params.vendorLedger];
+  let workingBills = [...params.bills];
+  let totalAppliedPaise = 0;
+  let appliedBillCount = 0;
+
+  if (params.autoApplyToOpenBills !== false) {
+    const availableAdvanceBefore = calculateVendorAdvanceBalance(
+      params.vendorId,
+      params.businessId,
+      workingLedger,
+      workingBills,
+    );
+    let remainingPoolPaise = rupeesToPaise(availableAdvanceBefore);
+
+    const openBills = workingBills
+      .filter(
+        (b) =>
+          b.vendorId === params.vendorId &&
+          b.status === 'Confirmed' &&
+          b.balanceDue > 0 &&
+          (!b.businessId || b.businessId === params.businessId),
+      )
+      .sort((a, b) => a.billDate.localeCompare(b.billDate) || a.createdAt.localeCompare(b.createdAt));
+
+    const appliedEntries: VendorLedgerEntry[] = [];
+    for (const bill of openBills) {
+      if (remainingPoolPaise <= 0) break;
+      const duePaise = rupeesToPaise(bill.balanceDue);
+      const applyPaise = Math.min(remainingPoolPaise, duePaise);
+      if (applyPaise <= 0) continue;
+
+      const applyAmount = paiseToRupees(applyPaise);
+      remainingPoolPaise -= applyPaise;
+      totalAppliedPaise += applyPaise;
+      appliedBillCount += 1;
+
+      const split: PurchasePaymentSplit = {
+        id: generateUuid(),
+        mode: 'Advance',
+        amount: applyAmount,
+        referenceNo: advanceEntry.reference,
+        paidAt: params.paidAt,
+        notes: params.notes?.trim() || 'Auto-applied from Vendor Advance',
+      };
+
+      const nextPayments = [...bill.payments, split];
+      const paySummary = computePurchasePaymentStatus(
+        bill.grandTotal,
+        nextPayments,
+        bill.dueDate,
+      );
+
+      const updatedBill: PurchaseBill = {
+        ...bill,
+        payments: nextPayments,
+        paidAmount: paySummary.paidAmount,
+        balanceDue: paySummary.balanceDue,
+        paymentStatus: paySummary.paymentStatus,
+        updatedAt: new Date().toISOString(),
+        auditHistory: [
+          createAuditEntry(
+            params.actorName,
+            'Payment Recorded',
+            `Applied ₹${applyAmount.toFixed(2)} from Vendor Advance (${advanceEntry.reference}). Balance due: ₹${paySummary.balanceDue.toFixed(2)}.`,
+          ),
+          ...bill.auditHistory,
+        ],
+      };
+
+      workingBills = workingBills.map((b) => (b.id === bill.id ? updatedBill : b));
+      appliedEntries.push({
+        id: generateUuid(),
+        businessId: params.businessId,
+        vendorId: params.vendorId,
+        purchaseBillId: bill.id,
+        date: params.paidAt,
+        reference: advanceEntry.reference,
+        type: 'Advance Applied',
+        credit: 0,
+        debit: 0,
+        paymentMode: 'Advance',
+        status: 'Confirmed',
+        notes: `Advance adjusted ₹${applyAmount.toFixed(2)} onto bill ${bill.billNumber}`,
+      });
+    }
+
+    if (appliedEntries.length > 0) {
+      workingLedger = [...appliedEntries.reverse(), ...workingLedger];
+    }
+  }
+
+  const remainingAdvanceBalance = calculateVendorAdvanceBalance(
+    params.vendorId,
+    params.businessId,
+    workingLedger,
+    workingBills,
+  );
+
+  return {
+    bills: workingBills,
+    vendorLedger: workingLedger,
+    advanceAmount,
+    appliedAmount: paiseToRupees(totalAppliedPaise),
+    appliedBillCount,
+    remainingAdvanceBalance,
   };
 }
 

@@ -45,6 +45,7 @@ import {
   VendorImporterMergeUndo,
   applyCatalogSelectionOrMergeRow,
   applyRackCodeToRows,
+  applyTaxInclusiveModeToRows,
   buildPurchaseDraftInputFromImport,
   collectStoreRackOptions,
   createEmptyImporterRow,
@@ -119,6 +120,7 @@ export const VendorBillImporterModal: React.FC<VendorBillImporterModalProps> = (
   const [newVendorGstin, setNewVendorGstin] = useState('');
 
   // Bulk Paste + Draft Rows + Merge/Undo State
+  const [billTaxInclusive, setBillTaxInclusive] = useState<boolean>(false);
   const [bulkText, setBulkText] = useState<string>('');
   const [rows, setRows] = useState<VendorImporterDraftRow[]>(() => [createEmptyImporterRow()]);
   const [globalRackCode, setGlobalRackCode] = useState<string>('');
@@ -147,8 +149,9 @@ export const VendorBillImporterModal: React.FC<VendorBillImporterModalProps> = (
     setPaymentMode('Credit');
     setPaidAmount('0');
     setNotes('');
+    setBillTaxInclusive(false);
     setBulkText('');
-    setRows([createEmptyImporterRow({ gstRate: isGstBusiness ? 5 : 0 })]);
+    setRows([createEmptyImporterRow({ gstRate: isGstBusiness ? 5 : 0, taxInclusive: false })]);
     setGlobalRackCode('');
     setOcrRawText('');
     setOcrBusy(false);
@@ -325,6 +328,7 @@ export const VendorBillImporterModal: React.FC<VendorBillImporterModalProps> = (
     if (!bulkText.trim()) return;
     const parsed = parseBulkVendorLinesToRows(bulkText, {
       defaultGstRate: isGstBusiness ? 5 : 0,
+      defaultTaxInclusive: billTaxInclusive,
     });
     if (parsed.length === 0) return;
     setRows((prev) => {
@@ -342,6 +346,7 @@ export const VendorBillImporterModal: React.FC<VendorBillImporterModalProps> = (
       targetRowId: rowId,
       product: prod,
       businessId,
+      defaultTaxInclusive: billTaxInclusive,
     });
     setRows(res.rows);
     setActiveAutocompleteRowId(null);
@@ -405,22 +410,72 @@ export const VendorBillImporterModal: React.FC<VendorBillImporterModalProps> = (
       <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-[1440px] h-[94dvh] flex flex-col shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="shrink-0 px-4 py-3 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
-          <div>
-            <h2 id="vendor-importer-title" className="text-sm sm:text-base font-extrabold text-slate-900">
-              Side-by-Side Vendor Bill OCR &amp; Stock Entry (PC &amp; Tablet)
-            </h2>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 id="vendor-importer-title" className="text-sm sm:text-base font-extrabold text-slate-900">
+                Side-by-Side Vendor Bill OCR &amp; Stock Entry (PC &amp; Tablet)
+              </h2>
+              <span
+                data-testid="importer-gst-mode-badge"
+                className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10.5px] font-bold border ${
+                  isGstBusiness
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-amber-50 border-amber-200 text-amber-800'
+                }`}
+              >
+                {isGstBusiness ? 'With-GST Mode' : 'Without-GST Mode (0% Non-GST)'}
+              </span>
+            </div>
             <p className="text-[11px] text-slate-500">
               Left: Invoice PDF/Image + Selectable OCR Text (copy-paste only, no auto-fill) · Right: Bulk Paste &amp; Line Entry · IndexedDB previews
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close Vendor Bill Importer"
-            className="w-8 h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 flex items-center justify-center text-slate-600 cursor-pointer shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <div
+              role="group"
+              aria-label="Bill Tax Mode"
+              className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5 text-[11px] font-bold"
+            >
+              <button
+                type="button"
+                data-testid="importer-header-tax-exclusive"
+                onClick={() => {
+                  setBillTaxInclusive(false);
+                  setRows((prev) => applyTaxInclusiveModeToRows(prev, false));
+                }}
+                className={`px-2 py-1 rounded-md cursor-pointer ${
+                  !billTaxInclusive
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                Tax Exclusive
+              </button>
+              <button
+                type="button"
+                data-testid="importer-header-tax-inclusive"
+                onClick={() => {
+                  setBillTaxInclusive(true);
+                  setRows((prev) => applyTaxInclusiveModeToRows(prev, true));
+                }}
+                className={`px-2 py-1 rounded-md cursor-pointer ${
+                  billTaxInclusive
+                    ? 'bg-blue-700 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                Tax Inclusive
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close Vendor Bill Importer"
+              className="w-8 h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 flex items-center justify-center text-slate-600 cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Strict Side-by-Side Body (PC & Tablet >= 768px) */}
@@ -835,7 +890,10 @@ export const VendorBillImporterModal: React.FC<VendorBillImporterModalProps> = (
                       onClick={() =>
                         setRows((prev) => [
                           ...prev,
-                          createEmptyImporterRow({ gstRate: isGstBusiness ? 5 : 0 }),
+                          createEmptyImporterRow({
+                            gstRate: isGstBusiness ? 5 : 0,
+                            taxInclusive: billTaxInclusive,
+                          }),
                         ])
                       }
                       className="h-7 px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
@@ -991,12 +1049,14 @@ export const VendorBillImporterModal: React.FC<VendorBillImporterModalProps> = (
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-[10.5px] font-bold text-slate-600 text-left">
                       <th className="py-2 px-2 w-7">#</th>
-                      <th className="py-2 px-2 min-w-[170px]">Item (Catalog Autocomplete) *</th>
-                      <th className="py-2 px-1.5 w-16 text-right">Qty *</th>
+                      <th className="py-2 px-2 min-w-[155px]">Item (Catalog Autocomplete) *</th>
+                      <th className="py-2 px-1.5 w-20">HSN</th>
+                      <th className="py-2 px-1.5 w-14 text-right">Qty *</th>
                       <th className="py-2 px-1.5 w-20 text-right">Rate (₹)</th>
                       <th className="py-2 px-1.5 w-14 text-right">GST%</th>
+                      <th className="py-2 px-1.5 w-14 text-center">Tax</th>
                       <th className="py-2 px-1.5 w-20">Rack (Opt.)</th>
-                      <th className="py-2 px-1.5 w-24">Note</th>
+                      <th className="py-2 px-1.5 w-20">Note</th>
                       <th className="py-2 px-2 w-20 text-right">Total</th>
                       <th className="py-2 px-1.5 w-8" />
                     </tr>
@@ -1083,6 +1143,22 @@ export const VendorBillImporterModal: React.FC<VendorBillImporterModalProps> = (
                           </td>
                           <td className="py-1.5 px-1.5 align-top">
                             <input
+                              type="text"
+                              data-testid={`importer-row-hsn-${idx}`}
+                              value={row.hsnCode}
+                              onChange={(e) =>
+                                setRows((prev) =>
+                                  prev.map((r) =>
+                                    r.id === row.id ? { ...r, hsnCode: e.target.value } : r,
+                                  ),
+                                )
+                              }
+                              placeholder="HSN"
+                              className="w-full h-8 px-1.5 rounded border border-slate-300 bg-white font-mono text-[11px]"
+                            />
+                          </td>
+                          <td className="py-1.5 px-1.5 align-top">
+                            <input
                               type="number"
                               min={0.01}
                               step="any"
@@ -1131,6 +1207,7 @@ export const VendorBillImporterModal: React.FC<VendorBillImporterModalProps> = (
                               min={0}
                               max={40}
                               step="0.5"
+                              data-testid={`importer-row-gst-${idx}`}
                               value={row.gstRate}
                               onChange={(e) => {
                                 const g = parseFloat(e.target.value);
@@ -1144,6 +1221,33 @@ export const VendorBillImporterModal: React.FC<VendorBillImporterModalProps> = (
                               }}
                               className="w-full h-8 px-1.5 rounded border border-slate-300 bg-white font-mono text-right"
                             />
+                          </td>
+                          <td className="py-1.5 px-1.5 align-top text-center">
+                            <button
+                              type="button"
+                              data-testid={`importer-row-tax-mode-${idx}`}
+                              onClick={() =>
+                                setRows((prev) =>
+                                  prev.map((r) =>
+                                    r.id === row.id
+                                      ? { ...r, taxInclusive: !r.taxInclusive }
+                                      : r,
+                                  ),
+                                )
+                              }
+                              title={
+                                row.taxInclusive
+                                  ? 'Rate includes GST (click for Exclusive)'
+                                  : 'GST added on top of Rate (click for Inclusive)'
+                              }
+                              className={`w-full h-8 px-1 rounded border text-[10.5px] font-bold cursor-pointer ${
+                                row.taxInclusive
+                                  ? 'bg-blue-50 border-blue-300 text-blue-800'
+                                  : 'bg-slate-50 border-slate-300 text-slate-700'
+                              }`}
+                            >
+                              {row.taxInclusive ? 'Incl' : 'Excl'}
+                            </button>
                           </td>
                           <td className="py-1.5 px-1.5 align-top">
                             <input

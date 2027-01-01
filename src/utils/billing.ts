@@ -34,7 +34,15 @@ export function addProductToCart(
 
   if (existingIndex >= 0) {
     return cart.map((item, idx) =>
-      idx === existingIndex ? { ...item, qty: item.qty + safeQty } : item,
+      idx === existingIndex
+        ? {
+            ...item,
+            qty: item.qty + safeQty,
+            gstMode: item.gstMode ?? product.gstMode,
+            taxInclusive:
+              item.taxInclusive ?? (product.taxInclusive ?? product.gstMode === 'inclusive'),
+          }
+        : item,
     );
   }
 
@@ -52,7 +60,9 @@ export function addProductToCart(
       rate,
       qty: safeQty,
       discountPercent: 0,
-      taxRate: product.taxRate,
+      taxRate: product.gstMode === 'exempt' ? 0 : product.taxRate,
+      gstMode: product.gstMode,
+      taxInclusive: Boolean(product.taxInclusive || product.gstMode === 'inclusive'),
       categoryId: product.categoryId,
     },
   ];
@@ -173,11 +183,43 @@ export function handleTouchProductSelect(
   };
 }
 
+export function isItemTaxInclusive(
+  item: Pick<CartItem, 'gstMode' | 'taxInclusive'>,
+): boolean {
+  return Boolean(item.taxInclusive || item.gstMode === 'inclusive');
+}
+
 export function calculateLineMetrics(item: CartItem, taxEnabled = true): LineMetrics {
   const grossAmount = round2(item.rate * item.qty);
   const discountAmount = round2(grossAmount * (item.discountPercent / 100));
-  const taxableAmount = round2(Math.max(0, grossAmount - discountAmount));
-  const taxAmount = taxEnabled ? round2(taxableAmount * (item.taxRate / 100)) : 0;
+  const afterDiscount = round2(Math.max(0, grossAmount - discountAmount));
+  const effectiveRate =
+    taxEnabled && item.gstMode !== 'exempt' ? Math.max(0, item.taxRate || 0) : 0;
+
+  if (effectiveRate <= 0) {
+    return {
+      grossAmount,
+      discountAmount,
+      taxableAmount: afterDiscount,
+      taxAmount: 0,
+      lineTotal: afterDiscount,
+    };
+  }
+
+  if (isItemTaxInclusive(item)) {
+    const taxableAmount = round2(afterDiscount / (1 + effectiveRate / 100));
+    const taxAmount = round2(afterDiscount - taxableAmount);
+    return {
+      grossAmount,
+      discountAmount,
+      taxableAmount,
+      taxAmount,
+      lineTotal: round2(taxableAmount + taxAmount),
+    };
+  }
+
+  const taxableAmount = afterDiscount;
+  const taxAmount = round2(taxableAmount * (effectiveRate / 100));
   const lineTotal = round2(taxableAmount + taxAmount);
 
   return {
@@ -228,10 +270,20 @@ export function calculateBillSummary(
   let taxTotal = 0;
 
   for (const { item, metrics } of lineBreakdown) {
-    const adjustedTaxable = round2(metrics.taxableAmount * discountRatio);
-    taxableTotal += adjustedTaxable;
-    if (taxEnabled) {
-      taxTotal += round2(adjustedTaxable * (item.taxRate / 100));
+    const effectiveRate =
+      taxEnabled && item.gstMode !== 'exempt' ? Math.max(0, item.taxRate || 0) : 0;
+    if (effectiveRate > 0 && isItemTaxInclusive(item)) {
+      const adjustedInclusive = round2(metrics.lineTotal * discountRatio);
+      const adjustedTaxable = round2(adjustedInclusive / (1 + effectiveRate / 100));
+      const adjustedTax = round2(adjustedInclusive - adjustedTaxable);
+      taxableTotal += adjustedTaxable;
+      taxTotal += adjustedTax;
+    } else {
+      const adjustedTaxable = round2(metrics.taxableAmount * discountRatio);
+      taxableTotal += adjustedTaxable;
+      if (effectiveRate > 0) {
+        taxTotal += round2(adjustedTaxable * (effectiveRate / 100));
+      }
     }
   }
 

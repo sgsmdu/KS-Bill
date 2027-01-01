@@ -189,6 +189,7 @@ export function parseBulkVendorLinesToRows(
       const rateNum = parts[2] !== undefined ? cleanNumberToken(parts[2]) : null;
       const gstNum = parts[3] !== undefined ? cleanNumberToken(parts[3]) : null;
       const rackText = parts[4] ? parts[4].trim() : '';
+      const hsnText = parts[5] ? parts[5].trim() : '';
 
       const problems: string[] = [];
       if (!itemName) problems.push('Missing item name');
@@ -206,6 +207,7 @@ export function parseBulkVendorLinesToRows(
           gstRate: gstNum !== null && gstNum >= 0 ? gstNum : defaultGst,
           taxInclusive: defaultTaxInc,
           rackNumber: rackText,
+          hsnCode: hsnText,
           rawText: raw,
           ambiguous: problems.length > 0,
           ambiguousReason: problems.length > 0 ? problems.join(' · ') : undefined,
@@ -360,6 +362,7 @@ export function applyCatalogSelectionOrMergeRow(params: {
   qtyToAdd?: number;
   purchaseRateOverride?: number;
   gstRateOverride?: number;
+  defaultTaxInclusive?: boolean;
   allowSplitOnRateDiff?: boolean;
 }): MergeRowResult {
   const { rows, targetRowId, product, businessId, allowSplitOnRateDiff = false } = params;
@@ -477,6 +480,8 @@ export function applyCatalogSelectionOrMergeRow(params: {
             unit: product.unit || r.unit,
             purchaseRate: candidateRate,
             gstRate: candidateGst,
+            taxInclusive:
+              r.taxInclusive || Boolean(params.defaultTaxInclusive) || product.gstMode === 'inclusive',
             hsnCode: product.hsnCode || r.hsnCode,
             barcode: product.barcode || r.barcode,
             rackNumber: r.rackNumber || product.rackNumber || '',
@@ -500,6 +505,7 @@ export function applyCatalogSelectionOrMergeRow(params: {
     unit: product.unit || 'Nos',
     purchaseRate: candidateRate,
     gstRate: candidateGst,
+    taxInclusive: Boolean(params.defaultTaxInclusive) || product.gstMode === 'inclusive',
     hsnCode: product.hsnCode || '',
     barcode: product.barcode || '',
     rackNumber: product.rackNumber || '',
@@ -555,6 +561,13 @@ export function applyRackCodeToRows(
     if (onlyEmpty && r.rackNumber.trim()) return r;
     return { ...r, rackNumber: clean };
   });
+}
+
+export function applyTaxInclusiveModeToRows(
+  rows: VendorImporterDraftRow[],
+  taxInclusive: boolean,
+): VendorImporterDraftRow[] {
+  return rows.map((r) => ({ ...r, taxInclusive }));
 }
 
 export function buildPurchaseDraftInputFromImport(

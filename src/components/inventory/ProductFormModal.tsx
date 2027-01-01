@@ -38,7 +38,7 @@ import {
 } from '../../utils/inventoryCategories';
 import { isRecipeAndWastageEnabled } from '../../utils/shopGating';
 import {
-  computeSellingPriceFromMargin,
+  computeSellingPriceForGstMode,
   isDuplicateBarcode,
   roundMoney,
   suggestNextPlu,
@@ -392,11 +392,23 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     setStockToUsageFactor(String(cfg.stockToUsageFactor));
   };
 
-  const handleApplyMargin = (nextPurchase: string, nextType: MarginType, nextVal: string) => {
+  const handleApplyMargin = (
+    nextPurchase: string,
+    nextType: MarginType,
+    nextVal: string,
+    nextGstMode: GstMode = gstMode,
+    nextGstRate: number = gstRate,
+  ) => {
     const cost = parseFloat(nextPurchase);
     const val = parseFloat(nextVal);
     if (Number.isFinite(cost) && cost > 0 && Number.isFinite(val)) {
-      const computed = computeSellingPriceFromMargin(cost, nextType, val);
+      const computed = computeSellingPriceForGstMode(
+        cost,
+        nextType,
+        val,
+        nextGstMode,
+        nextGstMode === 'exempt' ? 0 : nextGstRate,
+      );
       setSellingPrice(String(computed));
     }
   };
@@ -1762,7 +1774,13 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                   </label>
                   <select
                     value={gstMode}
-                    onChange={(e) => setGstMode(e.target.value as GstMode)}
+                    onChange={(e) => {
+                      const nextMode = e.target.value as GstMode;
+                      setGstMode(nextMode);
+                      if (marginValue) {
+                        handleApplyMargin(purchasePrice, marginType, marginValue, nextMode, gstRate);
+                      }
+                    }}
                     className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
                   >
                     <option value="exclusive">GST Exclusive</option>
@@ -1776,7 +1794,13 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                   <select
                     disabled={gstMode === 'exempt'}
                     value={gstRate}
-                    onChange={(e) => setGstRate(Number(e.target.value))}
+                    onChange={(e) => {
+                      const nextRate = Number(e.target.value);
+                      setGstRate(nextRate);
+                      if (marginValue) {
+                        handleApplyMargin(purchasePrice, marginType, marginValue, gstMode, nextRate);
+                      }
+                    }}
                     className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs font-mono text-slate-900 disabled:bg-slate-100"
                   >
                     {GST_RATES.map((rate) => (
@@ -1785,6 +1809,15 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                       </option>
                     ))}
                   </select>
+                  {sellable && Number(sellingPrice) > 0 && gstMode === 'inclusive' && gstRate > 0 && (
+                    <div className="mt-1 text-[10px] font-mono text-emerald-700">
+                      Incl. GST: Taxable ₹
+                      {roundMoney(Number(sellingPrice) / (1 + gstRate / 100)).toFixed(2)} + Tax ₹
+                      {roundMoney(
+                        Number(sellingPrice) - Number(sellingPrice) / (1 + gstRate / 100),
+                      ).toFixed(2)}
+                    </div>
+                  )}
                 </div>
 
                 <div>

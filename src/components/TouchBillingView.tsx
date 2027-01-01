@@ -41,11 +41,13 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
   const [page, setPage] = useState<number>(1);
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
 
-  // Right-side Quantity Keypad state
+  // Right-side Quantity Keypad & suggestion highlight state
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
   const [qtyMode, setQtyMode] = useState<QuantityInputMode>('DIRECT');
   const [baseQty, setBaseQty] = useState<number>(0);
   const [digitBuffer, setDigitBuffer] = useState<string>('');
+  const [highlightedIndex, setHighlightedIndex] = useState<number>(0);
+  const [suggestionNavActive, setSuggestionNavActive] = useState<boolean>(true);
 
   // Pointer drag-downward-to-remove state
   const [draggingId, setDraggingId] = useState<string | null>(null);
@@ -166,6 +168,11 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
     [filteredProducts, page],
   );
 
+  const clampedHighlightedIndex =
+    pageItems.length > 0 ? Math.min(Math.max(0, highlightedIndex), pageItems.length - 1) : -1;
+  const highlightedProduct =
+    clampedHighlightedIndex >= 0 ? pageItems[clampedHighlightedIndex] : filteredProducts[0] ?? null;
+
   const previewQty = useMemo(() => {
     if (!selectedItem) return 0;
     return computeKeypadQuantity(baseQty, qtyMode, digitBuffer);
@@ -203,6 +210,18 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
     setBaseQty(res.currentQty);
     setQtyMode('DIRECT');
     setDigitBuffer('');
+    setSuggestionNavActive(false);
+  };
+
+  const resetForNextSearch = () => {
+    setProductSearch('');
+    setPage(1);
+    setHighlightedIndex(0);
+    setSelectedProductId(null);
+    setBaseQty(0);
+    setQtyMode('DIRECT');
+    setDigitBuffer('');
+    setSuggestionNavActive(true);
   };
 
   // Keypad handlers
@@ -281,6 +300,10 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
     soundEnabled: boolean;
     selectedItem: CartItem | null;
     filteredProducts: Product[];
+    pageItems: Product[];
+    highlightedProduct: Product | null;
+    clampedHighlightedIndex: number;
+    suggestionNavActive: boolean;
     productSearch: string;
     digitBuffer: string;
     qtyMode: QuantityInputMode;
@@ -290,12 +313,19 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
     handleKeypadClear: () => void;
     handleKeypadConfirm: () => void;
     handleTileClick: (product: Product) => void;
+    resetForNextSearch: () => void;
+    onSelectOrAddProduct: (product: Product) => { selectedProductId: string; currentQty: number };
+    onSetProductQty: (productId: string, newQty: number) => void;
   } | null>(null);
 
   latestKeyCtxRef.current = {
     soundEnabled,
     selectedItem,
     filteredProducts,
+    pageItems,
+    highlightedProduct,
+    clampedHighlightedIndex,
+    suggestionNavActive,
     productSearch,
     digitBuffer,
     qtyMode,
@@ -305,9 +335,13 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
     handleKeypadClear,
     handleKeypadConfirm,
     handleTileClick,
+    resetForNextSearch,
+    onSelectOrAddProduct,
+    onSetProductQty,
   };
 
-  // Main Keyboard (Search: letters & Digit0-9 location=0) vs Side Numpad (Quantity: Numpad0-9 location=3) + Enter confirm
+  // Main Keyboard (Search: letters & Digit0-9 location=0, ArrowUp/ArrowDown highlight)
+  // vs Side Numpad (Quantity: Numpad0-9 location=3 auto-selects highlighted item) + Enter add & advance
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       try {
@@ -329,53 +363,91 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
 
         if (cmd.action === 'none') return;
 
-        if (cmd.action === 'numpad_digit') {
+        if (cmd.action === 'navigate_suggestion') {
+          e.preventDefault();
+          if (ctx.pageItems.length > 0) {
+            const baseIdx = ctx.clampedHighlightedIndex >= 0 ? ctx.clampedHighlightedIndex : 0;
+            const nextIdx = (baseIdx + cmd.delta + ctx.pageItems.length) % ctx.pageItems.length;
+            setHighlightedIndex(nextIdx);
+          }
+          setSelectedProductId(null);
+          setBaseQty(0);
+          setQtyMode('DIRECT');
+          setDigitBuffer('');
+          setSuggestionNavActive(true);
+        } else if (cmd.action === 'numpad_digit') {
           e.preventDefault();
           playTapCue(ctx.soundEnabled);
-          ctx.handleKeypadDigit(cmd.digit);
+          if (ctx.suggestionNavActive || !ctx.selectedItem) {
+            const target = ctx.highlightedProduct;
+            if (!target) return;
+            const res = ctx.onSelectOrAddProduct(target);
+            setSelectedProductId(res.selectedProductId);
+            setSuggestionNavActive(false);
+            setBaseQty(0);
+            setQtyMode('DIRECT');
+            const nextBuf = cmd.digit;
+            setDigitBuffer(nextBuf);
+            const numericQty = parseInt(nextBuf, 10);
+            if (Number.isFinite(numericQty) && numericQty > 0) {
+              ctx.onSetProductQty(res.selectedProductId, numericQty);
+            }
+          } else {
+            ctx.handleKeypadDigit(cmd.digit);
+          }
         } else if (cmd.action === 'numpad_mode') {
           e.preventDefault();
           playTapCue(ctx.soundEnabled);
-          ctx.handleKeypadMode(cmd.mode);
-        } else if (cmd.action === 'numpad_confirm') {
+          if ((ctx.suggestionNavActive || !ctx.selectedItem) && ctx.highlightedProduct) {
+            const res = ctx.onSelectOrAddProduct(ctx.highlightedProduct);
+            setSelectedProductId(res.selectedProductId);
+            setSuggestionNavActive(false);
+            setBaseQty(res.currentQty);
+            setQtyMode(cmd.mode);
+            setDigitBuffer('');
+          } else {
+            ctx.handleKeypadMode(cmd.mode);
+          }
+        } else if (cmd.action === 'numpad_confirm' || cmd.action === 'main_enter') {
           e.preventDefault();
           playTapCue(ctx.soundEnabled);
-          if (ctx.selectedItem) {
+          if (!ctx.suggestionNavActive && ctx.selectedItem) {
             ctx.handleKeypadConfirm();
-          } else if (ctx.filteredProducts.length > 0) {
-            ctx.handleTileClick(ctx.filteredProducts[0]);
+            ctx.resetForNextSearch();
+          } else if (ctx.highlightedProduct) {
+            ctx.onSelectOrAddProduct(ctx.highlightedProduct);
+            ctx.resetForNextSearch();
+          } else if (ctx.selectedItem) {
+            ctx.handleKeypadConfirm();
+            ctx.resetForNextSearch();
           }
         } else if (cmd.action === 'search_char') {
           e.preventDefault();
           setProductSearch((prev) => prev + cmd.char);
           setPage(1);
+          setHighlightedIndex(0);
+          setSelectedProductId(null);
+          setBaseQty(0);
+          setQtyMode('DIRECT');
+          setDigitBuffer('');
+          setSuggestionNavActive(true);
         } else if (cmd.action === 'search_backspace') {
           e.preventDefault();
           if (ctx.productSearch.length > 0) {
             setProductSearch((prev) => prev.slice(0, -1));
             setPage(1);
+            setHighlightedIndex(0);
+            setSelectedProductId(null);
+            setSuggestionNavActive(true);
           } else {
             ctx.handleKeypadBackspace();
-          }
-        } else if (cmd.action === 'main_enter') {
-          e.preventDefault();
-          playTapCue(ctx.soundEnabled);
-          if (ctx.digitBuffer !== '' || ctx.qtyMode !== 'DIRECT') {
-            ctx.handleKeypadConfirm();
-          } else if (ctx.productSearch.trim() !== '' && ctx.filteredProducts.length > 0) {
-            ctx.handleTileClick(ctx.filteredProducts[0]);
-            setProductSearch('');
-            setPage(1);
-          } else if (ctx.selectedItem) {
-            ctx.handleKeypadConfirm();
           }
         } else if (cmd.action === 'escape') {
           e.preventDefault();
           if (ctx.digitBuffer !== '' || ctx.qtyMode !== 'DIRECT') {
             ctx.handleKeypadClear();
           } else if (ctx.productSearch) {
-            setProductSearch('');
-            setPage(1);
+            ctx.resetForNextSearch();
           }
         }
       } catch (err) {
@@ -446,6 +518,12 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
               onChange={(e) => {
                 setProductSearch(e.target.value);
                 setPage(1);
+                setHighlightedIndex(0);
+                setSelectedProductId(null);
+                setBaseQty(0);
+                setQtyMode('DIRECT');
+                setDigitBuffer('');
+                setSuggestionNavActive(true);
               }}
               placeholder="Shortcut, Name, தமிழ், Barcode..."
               className="w-full h-8 sm:h-9 pl-8 pr-7 rounded-lg border border-slate-200 bg-slate-50 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:outline-none transition-colors"
@@ -614,10 +692,14 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
               data-testid="touch-product-grid"
               className="flex-1 min-h-0 overflow-y-auto ks-scroll-y pr-0.5 grid grid-cols-3 sm:grid-cols-5 gap-1.5 sm:gap-2 content-start"
             >
-              {pageItems.map((product) => {
+              {pageItems.map((product, idx) => {
                 const cartItem = cartByProduct.get(product.id);
                 const qtyInCart = cartItem?.qty ?? 0;
                 const isSelected = selectedProductId === product.id && qtyInCart > 0;
+                const isHighlighted =
+                  !isSelected &&
+                  (suggestionNavActive || productSearch.trim() !== '') &&
+                  idx === clampedHighlightedIndex;
                 const cat = categoryMap.get(product.categoryId);
                 const showImage = Boolean(product.image) && !brokenImages[product.id];
                 const isDraggingThis = draggingId === product.id && dragDeltaY > 0;
@@ -650,6 +732,7 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
                         }
                       }}
                       aria-pressed={isSelected}
+                      data-highlighted={isHighlighted ? 'true' : undefined}
                       aria-label={
                         qtyInCart > 0
                           ? `${product.shortName}, Qty: ${qtyInCart}, ${formatCompactPrice(product.price)}. Click to select or drag down to remove.`
@@ -660,9 +743,11 @@ export const TouchBillingView: React.FC<TouchBillingViewProps> = ({
                           ? 'border-red-600 bg-red-50 ring-2 ring-red-500/40'
                           : isSelected
                             ? 'border-blue-700 bg-blue-50/40 ring-2 ring-blue-600/30'
-                            : qtyInCart > 0
-                              ? 'border-blue-400 bg-blue-50/20'
-                              : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/50'
+                            : isHighlighted
+                              ? 'border-indigo-500 bg-indigo-50/40 ring-2 ring-indigo-500/40'
+                              : qtyInCart > 0
+                                ? 'border-blue-400 bg-blue-50/20'
+                                : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/50'
                       }`}
                     >
                       {/* Corner Quantity Badge on every in-cart product tile */}

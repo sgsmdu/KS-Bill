@@ -3,6 +3,11 @@ import { ClipboardCheck, CheckCircle2, History, RotateCcw } from 'lucide-react';
 import { ManagedProduct, PhysicalStockCountRecord } from '../../types/inventory';
 import { formatPaise, rupeesToPaise } from '../../utils/money';
 import { normalizeItemUnitConfig, roundQty } from '../../utils/itemRecipeLogic';
+import {
+  parseIntegerCountValue,
+  sanitizeIntegerCountInput,
+  stepIntegerCountValue,
+} from '../../utils/physicalStockCount';
 
 interface PhysicalStockCountViewProps {
   items: ManagedProduct[];
@@ -44,9 +49,8 @@ export const PhysicalStockCountView: React.FC<PhysicalStockCountViewProps> = ({
     for (const item of stockItems) {
       const raw = countedDraft[item.id];
       if (raw === undefined || raw.trim() === '') continue;
-      const counted = parseFloat(raw);
-      if (!Number.isFinite(counted)) continue;
-      const diff = roundQty(counted - item.stock);
+      const parsed = parseIntegerCountValue(raw, item.stock);
+      const diff = roundQty(parsed - item.stock);
       if (diff !== 0) {
         changedItems++;
         totalVariancePaise += Math.round(diff * rupeesToPaise(item.purchasePrice));
@@ -65,12 +69,9 @@ export const PhysicalStockCountView: React.FC<PhysicalStockCountViewProps> = ({
     for (const item of stockItems) {
       const raw = countedDraft[item.id];
       if (raw !== undefined && raw.trim() !== '') {
-        const parsed = parseFloat(raw);
-        if (Number.isFinite(parsed)) {
-          countedQuantities[item.id] = parsed;
-        }
+        countedQuantities[item.id] = parseIntegerCountValue(raw, item.stock);
       } else {
-        countedQuantities[item.id] = item.stock;
+        countedQuantities[item.id] = Math.round(item.stock);
       }
     }
     onPostCount({ countedQuantities, notes: notes.trim() });
@@ -154,8 +155,8 @@ export const PhysicalStockCountView: React.FC<PhysicalStockCountViewProps> = ({
         {filteredItems.map((item) => {
           const unitConfig = normalizeItemUnitConfig(item.unit, item.unitConfig);
           const rawVal = countedDraft[item.id];
-          const displayVal = rawVal !== undefined ? rawVal : String(item.stock);
-          const parsed = parseFloat(displayVal);
+          const displayVal = rawVal !== undefined ? rawVal : String(Math.round(item.stock));
+          const parsed = parseIntegerCountValue(displayVal, item.stock);
           const variance = Number.isFinite(parsed) ? roundQty(parsed - item.stock) : 0;
 
           return (
@@ -195,10 +196,28 @@ export const PhysicalStockCountView: React.FC<PhysicalStockCountViewProps> = ({
                   </label>
                   <input
                     type="number"
-                    step="0.01"
+                    step="1"
+                    inputMode="numeric"
                     value={displayVal}
+                    onKeyDown={(e) => {
+                      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        const delta = e.key === 'ArrowUp' ? 1 : -1;
+                        setCountedDraft((prev) => ({
+                          ...prev,
+                          [item.id]: stepIntegerCountValue(
+                            prev[item.id] !== undefined ? prev[item.id] : displayVal,
+                            delta,
+                            item.stock,
+                          ),
+                        }));
+                      }
+                    }}
                     onChange={(e) =>
-                      setCountedDraft((prev) => ({ ...prev, [item.id]: e.target.value }))
+                      setCountedDraft((prev) => ({
+                        ...prev,
+                        [item.id]: sanitizeIntegerCountInput(e.target.value),
+                      }))
                     }
                     className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm font-bold text-slate-900 focus:border-blue-500 focus:outline-none"
                   />
@@ -226,8 +245,8 @@ export const PhysicalStockCountView: React.FC<PhysicalStockCountViewProps> = ({
               {filteredItems.map((item) => {
                 const unitConfig = normalizeItemUnitConfig(item.unit, item.unitConfig);
                 const rawVal = countedDraft[item.id];
-                const displayVal = rawVal !== undefined ? rawVal : String(item.stock);
-                const parsed = parseFloat(displayVal);
+                const displayVal = rawVal !== undefined ? rawVal : String(Math.round(item.stock));
+                const parsed = parseIntegerCountValue(displayVal, item.stock);
                 const variance = Number.isFinite(parsed) ? roundQty(parsed - item.stock) : 0;
                 const valuePaise = Math.round(variance * rupeesToPaise(item.purchasePrice));
 
@@ -254,10 +273,28 @@ export const PhysicalStockCountView: React.FC<PhysicalStockCountViewProps> = ({
                     <td className="px-3 py-2.5 text-right">
                       <input
                         type="number"
-                        step="0.01"
+                        step="1"
+                        inputMode="numeric"
                         value={displayVal}
+                        onKeyDown={(e) => {
+                          if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            const delta = e.key === 'ArrowUp' ? 1 : -1;
+                            setCountedDraft((prev) => ({
+                              ...prev,
+                              [item.id]: stepIntegerCountValue(
+                                prev[item.id] !== undefined ? prev[item.id] : displayVal,
+                                delta,
+                                item.stock,
+                              ),
+                            }));
+                          }
+                        }}
                         onChange={(e) =>
-                          setCountedDraft((prev) => ({ ...prev, [item.id]: e.target.value }))
+                          setCountedDraft((prev) => ({
+                            ...prev,
+                            [item.id]: sanitizeIntegerCountInput(e.target.value),
+                          }))
                         }
                         aria-label={`Counted quantity for ${item.name}`}
                         className="w-28 rounded-lg border border-slate-300 px-2.5 py-1.5 text-right font-mono text-xs font-bold text-slate-900 focus:border-blue-500 focus:outline-none"

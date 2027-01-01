@@ -107,6 +107,8 @@ export type VendorLedgerEntryType =
   | 'Opening Balance'
   | 'Purchase Bill'
   | 'Payment Made'
+  | 'Vendor Advance'
+  | 'Advance Applied'
   | 'Purchase Return'
   | 'Debit Note';
 

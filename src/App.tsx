@@ -243,6 +243,7 @@ import {
   confirmPurchaseBillAtomic,
   editConfirmedPurchaseBillAtomic,
   isProductBlockedFromBilling,
+  recordVendorAdvanceAtomic,
   resolvePendingItemSetupAtomic,
   savePurchaseBillDraftAtomic,
   settleVendorBillsAtomic,
@@ -2989,7 +2990,7 @@ export default function App() {
     (payload: {
       vendorId: string;
       allocations: VendorBillAllocation[];
-      mode: Exclude<PurchasePaymentMode, 'Credit'>;
+      mode: Exclude<PurchasePaymentMode, 'Credit' | 'Advance'>;
       referenceNo: string;
       paidAt: string;
       notes: string;
@@ -3019,6 +3020,48 @@ export default function App() {
         );
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Could not record vendor payment.');
+      }
+    },
+    [activeBusinessId, actorName, showToast],
+  );
+
+  // Pay Vendor Advance -> records advance payment, optionally reduces open bills FIFO, and tracks remaining advance
+  const handleRecordVendorAdvance = useCallback(
+    (payload: {
+      vendorId: string;
+      amount: number;
+      mode: Exclude<PurchasePaymentMode, 'Credit' | 'Advance'>;
+      referenceNo: string;
+      paidAt: string;
+      notes: string;
+      autoApplyToOpenBills: boolean;
+    }) => {
+      try {
+        const res = ksBillingRepository.runAtomicTransaction(activeBusinessId, (tx) => {
+          const out = recordVendorAdvanceAtomic({
+            businessId: activeBusinessId,
+            vendorId: payload.vendorId,
+            amount: payload.amount,
+            mode: payload.mode,
+            referenceNo: payload.referenceNo,
+            paidAt: payload.paidAt,
+            notes: payload.notes,
+            autoApplyToOpenBills: payload.autoApplyToOpenBills,
+            bills: tx.getPurchaseBills(),
+            vendorLedger: tx.getVendorLedger(),
+            actorName,
+          });
+          tx.savePurchaseBills(out.bills);
+          tx.saveVendorLedger(out.vendorLedger);
+          return out;
+        });
+        setPurchaseBills(res.bills);
+        setVendorLedger(res.vendorLedger);
+        showToast(
+          `Advance ${formatCurrency(res.advanceAmount)} recorded (${res.appliedBillCount > 0 ? `applied ${formatCurrency(res.appliedAmount)} to ${res.appliedBillCount} open bill(s), ` : ''}remaining advance: ${formatCurrency(res.remainingAdvanceBalance)})`,
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not record vendor advance.');
       }
     },
     [activeBusinessId, actorName, showToast],
@@ -3971,6 +4014,7 @@ export default function App() {
               }
               onCancelPurchaseBill={handleCancelPurchaseBill}
               onSettleVendorBills={handleSettleVendorBills}
+              onRecordVendorAdvance={handleRecordVendorAdvance}
               onResolvePendingItem={handleResolvePendingItem}
               onSaveToOfflineOcrQueue={handleSaveToOfflineOcrQueue}
               onRemoveFromOfflineOcrQueue={handleRemoveFromOfflineOcrQueue}

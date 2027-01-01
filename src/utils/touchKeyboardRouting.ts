@@ -17,6 +17,7 @@ export type TouchKeyboardCommand =
   | { action: 'numpad_digit'; digit: string }
   | { action: 'numpad_mode'; mode: QuantityInputMode }
   | { action: 'numpad_confirm' }
+  | { action: 'navigate_suggestion'; delta: -1 | 1 }
   | { action: 'search_char'; char: string }
   | { action: 'search_backspace' }
   | { action: 'main_enter' }
@@ -38,8 +39,9 @@ const NUMPAD_CODE_DIGIT: Record<string, string> = {
 /**
  * Pure keyboard classifier for Touch Billing mode:
  * - Main keyboard letters and top-row numbers (`Digit0`-`Digit9`, `location === 0`) route to Item Search.
+ * - `ArrowUp` / `ArrowDown` navigate highlighted product suggestions without needing Enter.
  * - Side numeric keypad keys (`Numpad0`-`Numpad9`, `location === 3`) route to the Quantity keypad.
- * - `Enter` / `NumpadEnter` confirm/select cleanly with zero React hooks side effects.
+ * - `Enter` / `NumpadEnter` confirm/add & advance cleanly with zero React hooks side effects.
  */
 export function classifyTouchKeyboardEvent(input: TouchKeyboardInput): TouchKeyboardCommand {
   if (input.modalOpen) return { action: 'none' };
@@ -75,6 +77,13 @@ export function classifyTouchKeyboardEvent(input: TouchKeyboardInput): TouchKeyb
   if (activeId === 'touch-category-search') {
     if (key === 'Escape') return { action: 'escape' };
     return { action: 'none' };
+  }
+
+  if (key === 'ArrowDown' || code === 'ArrowDown') {
+    return { action: 'navigate_suggestion', delta: 1 };
+  }
+  if (key === 'ArrowUp' || code === 'ArrowUp') {
+    return { action: 'navigate_suggestion', delta: -1 };
   }
 
   if (key === 'Escape') {

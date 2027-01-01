@@ -17,6 +17,7 @@ import {
   StockSyncStatus,
 } from '../types/inventory';
 import { computeSellingPriceFromMargin, getStockStatus, roundMoney } from './inventoryLogic';
+import { calculateLineMetrics } from './billing';
 import { generateUuid, paiseToRupees, rupeesToPaise } from './money';
 
 export const STANDARD_UNIT_OPTIONS = ['Nos', 'kg', 'g', 'l', 'ml', 'box', 'Pack', 'Job'] as const;
@@ -986,8 +987,7 @@ export function computeInventoryReports(
         revenuePaise: 0,
         cogsPaise: 0,
       };
-      const gross = line.rate * line.qty;
-      const netRevenue = gross * (1 - (line.discountPercent || 0) / 100);
+      const netRevenue = calculateLineMetrics(line, inv.taxEnabled).taxableAmount;
       historicalByDish.set(line.productId, {
         soldQty: roundQty(prev.soldQty + line.qty),
         revenuePaise: prev.revenuePaise + rupeesToPaise(netRevenue),
